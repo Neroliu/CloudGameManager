@@ -35,8 +35,9 @@ services:
     volumes:
       # 单卷持久化：Manager 配置、轮转日志、共享浏览器登录态 Profile、已安装游戏仓库与独立虚拟环境
       - cgm-data:/app/data
-      # 可选：挂载宿主机已有 ok-wuthering-waves 源码，以便在网页后台使用「关联本地目录」模式调试
+      # 可选：挂载宿主机已有源码，以便在网页后台使用「关联本地目录」模式调试
       # - ../okww/ok-wuthering-waves:/host-repos/ok-wuthering-waves
+      # - ../March7thAssistant/March7thAssistant:/host-repos/March7thAssistant
     healthcheck:
       test:
         - CMD

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Plus, StopCircle, Trash2, CheckCircle2, Clock, X } from 'lucide-vue-next'
 import { apiRequest, withTokenQuery } from '../api/client'
 import { notify, refreshOverview, store } from '../stores/manager'
@@ -10,6 +10,11 @@ let es: EventSource | null = null
 
 const installedGames = computed(() => store.catalog.filter((g) => g.installed))
 
+const DEFAULT_TASK_BY_GAME: Record<string, string> = {
+  okww: 'DailyTask',
+  m7a: 'main',
+}
+
 const enqueueForm = reactive({
   game_id: 'okww',
   kind: 'run_tasks' as 'run_tasks' | 'single_task' | 'login_session',
@@ -18,6 +23,24 @@ const enqueueForm = reactive({
   priority: 0,
   timeout_sec: 1800,
 })
+
+watch(
+  () => enqueueForm.game_id,
+  (gid, prev) => {
+    const prevDef = DEFAULT_TASK_BY_GAME[prev || ''] || 'DailyTask'
+    if (!enqueueForm.tasks_text.trim() || enqueueForm.tasks_text.trim() === prevDef) {
+      enqueueForm.tasks_text = DEFAULT_TASK_BY_GAME[gid] || 'main'
+    }
+  },
+)
+
+function openEnqueueModal() {
+  if (installedGames.value.length > 0 && !installedGames.value.some((g) => g.spec.id === enqueueForm.game_id)) {
+    enqueueForm.game_id = installedGames.value[0].spec.id
+    enqueueForm.tasks_text = DEFAULT_TASK_BY_GAME[enqueueForm.game_id] || 'main'
+  }
+  showEnqueueModal.value = true
+}
 
 function statusTone(st: string): 'ok' | 'warn' | 'err' | 'info' | 'muted' {
   if (st === 'completed') return 'ok'
@@ -134,7 +157,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
-          @click="showEnqueueModal = true"
+          @click="openEnqueueModal"
         >
           <Plus class="h-3.5 w-3.5" /> 手动入队测试
         </button>
@@ -299,7 +322,7 @@ onBeforeUnmount(() => {
           </div>
           <div v-if="enqueueForm.kind !== 'login_session'">
             <label class="mb-1 block text-xs text-muted">任务列表（逗号分隔）</label>
-            <input v-model="enqueueForm.tasks_text" placeholder="DailyTask" class="input-field" />
+            <input v-model="enqueueForm.tasks_text" :placeholder="DEFAULT_TASK_BY_GAME[enqueueForm.game_id] || 'main'" class="input-field" />
           </div>
           <div class="grid grid-cols-2 gap-3">
             <div>
