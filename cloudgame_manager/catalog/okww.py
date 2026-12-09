@@ -33,7 +33,7 @@ class OkwwAdapter(GameAdapter):
         game_name="鸣潮 (Wuthering Waves)",
         description="鸣潮无头云游戏自动化服务（支持共享 Chromium CDP、分步手机号登录、滑块验证、每日/单任务与 LLM 识图）",
         default_repo_url="https://github.com/Neroliu/ok-wuthering-waves.git",
-        default_branch="main",
+        default_branch="master",
         default_port=15074,
         health_path="/api/health",
         supports_cdp=True,
