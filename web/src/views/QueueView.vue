@@ -13,6 +13,8 @@ const installedGames = computed(() => store.catalog.filter((g) => g.installed))
 const DEFAULT_TASK_BY_GAME: Record<string, string> = {
   okww: 'DailyTask',
   m7a: 'main',
+  okef: 'DailyTask',
+  oknte: 'DailyRoutineTask',
 }
 
 const enqueueForm = reactive({

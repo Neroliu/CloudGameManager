@@ -39,6 +39,7 @@ services:
       # - ../okww/ok-wuthering-waves:/host-repos/ok-wuthering-waves
       # - ../March7thAssistant/March7thAssistant:/host-repos/March7thAssistant
       # - ../ok-end/ok-end-field:/host-repos/ok-end-field
+      # - ../ok-nte/ok-nte:/host-repos/ok-nte
     healthcheck:
       test:
         - CMD
