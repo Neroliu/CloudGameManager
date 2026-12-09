@@ -29,6 +29,7 @@ class GameSpec:
     supports_webui_proxy: bool = True
     tags: list[str] = field(default_factory=list)
     capabilities: list[str] = field(default_factory=list)
+    submodule_paths: list[str] = field(default_factory=list)
     docs_url: str = ""
 
     def to_dict(self) -> dict[str, Any]:

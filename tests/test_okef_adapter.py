@@ -1,0 +1,204 @@
+"""Unit tests for OkefAdapter and submodule sync in CloudGameManager."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import httpx
+import pytest
+
+from cloudgame_manager.catalog import GameCatalog
+from cloudgame_manager.catalog.okef import OkefAdapter
+from cloudgame_manager.config import ManagerConfig
+from cloudgame_manager.installer import GameInstaller
+from cloudgame_manager.logging_setup import LogManager
+from cloudgame_manager.models import GameInstanceRecord, JobRecord, ManagerSettings, QueuedTask
+from cloudgame_manager.storage import InstanceStore, SettingsStore
+
+
+def test_catalog_registers_okef_adapter():
+    catalog = GameCatalog()
+    assert "okww" in catalog.list_ids()
+    assert "m7a" in catalog.list_ids()
+    assert "okef" in catalog.list_ids()
+    adapter = catalog.get("okef")
+    assert isinstance(adapter, OkefAdapter)
+    assert adapter.spec.default_port == 15076
+    assert adapter.spec.default_branch == "master"
+    assert adapter.spec.supports_cdp is True
+    assert adapter.spec.supports_webui_proxy is True
+    assert "qrcode_login" in adapter.spec.capabilities
+    assert "shared_browser_cdp" in adapter.spec.capabilities
+
+
+def test_okef_install_launch_and_env(tmp_path: Path):
+    adapter = OkefAdapter()
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    game_dir = tmp_path / "game"
+    profiles_dir = tmp_path / "profiles"
+    venv_python = tmp_path / "venv" / "bin" / "python"
+
+    steps_uv = adapter.build_install_commands(
+        repo_dir=repo_dir,
+        venv_python=venv_python,
+        use_uv=True,
+        pypi_index_url="https://pypi.example/simple",
+    )
+    assert len(steps_uv) == 2
+    assert "requirements.txt" in " ".join(steps_uv[0][1])
+    assert "--index-url" in steps_uv[0][1]
+    assert "ok-script==2.0.22" in steps_uv[1][1]
+    assert "--no-deps" in steps_uv[1][1]
+
+    steps_pip = adapter.build_install_commands(
+        repo_dir=repo_dir,
+        venv_python=venv_python,
+        use_uv=False,
+    )
+    assert "-m" in steps_pip[0][1] and "pip" in steps_pip[0][1]
+    assert "ok-script==2.0.22" in steps_pip[1][1]
+
+    inst = GameInstanceRecord(
+        game_id="okef",
+        port=15076,
+        internal_token="secret-okef-tok",
+        browser_mode="cdp",
+        extra_env={"OKEF_DAILY_TIME": "05:00"},
+    )
+    adapter.post_install(
+        instance=inst,
+        game_dir=game_dir,
+        repo_dir=repo_dir,
+        browser_profiles_dir=profiles_dir,
+    )
+    assert (game_dir / "configs" / "devices.json").is_file()
+    assert (game_dir / "logs").is_dir()
+    assert (profiles_dir / "okef").is_dir()
+    assert (repo_dir / "cache" / "playwright_headless").is_symlink()
+
+    cmd = adapter.build_launch_command(
+        instance=inst,
+        game_dir=game_dir,
+        repo_dir=repo_dir,
+        venv_python=venv_python,
+    )
+    assert cmd[0] == str(venv_python)
+    assert str(repo_dir / "main_headless.py") in cmd
+    assert "--serve" in cmd
+    assert "--no-scheduler" in cmd
+    assert "15076" in cmd
+
+    settings = ManagerSettings(browser_headless=True, browser_path="/usr/bin/chromium")
+    env = adapter.build_launch_env(
+        instance=inst,
+        game_dir=game_dir,
+        repo_dir=repo_dir,
+        settings=settings,
+        browser_cdp_url="http://127.0.0.1:9222",
+        browser_profiles_dir=profiles_dir,
+    )
+    assert env["OKEF_ACCESS_TOKEN"] == "secret-okef-tok"
+    assert env["OKEF_CDP_URL"] == "http://127.0.0.1:9222"
+    assert env["CGM_BROWSER_CDP_URL"] == "http://127.0.0.1:9222"
+    assert env["OKEF_PROFILE_ROOT"] == str(profiles_dir / "okef")
+    assert env["OKEF_ISOLATE_TASK_WORKER"] == "false"
+    assert env["OKEF_BROWSER_PATH"] == "/usr/bin/chromium"
+    assert env["OKEF_DAILY_TIME"] == "05:00"
+    assert env["CGM_GAME_ID"] == "okef"
+
+
+@pytest.mark.asyncio
+async def test_okef_execute_queued_task_and_abort():
+    adapter = OkefAdapter()
+    inst = GameInstanceRecord(game_id="okef", port=15076, internal_token="tok-ef", browser_mode="cdp")
+    poll_count = {"n": 0}
+    stopped = {"called": False}
+    seen_body: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("authorization") == "Bearer tok-ef"
+        if request.url.path == "/api/task/single":
+            import json
+
+            seen_body.update(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"success": True, "message": "started", "data": {"running": True}})
+        if request.url.path == "/api/task/status":
+            poll_count["n"] += 1
+            if poll_count["n"] == 1:
+                return httpx.Response(200, json={"success": True, "data": {"running": True}})
+            return httpx.Response(
+                200,
+                json={"success": True, "data": {"running": False, "last_exit_code": 0, "last_error": ""}},
+            )
+        if request.url.path == "/api/task/stop":
+            stopped["called"] = True
+            return httpx.Response(200, json={"success": True})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        task = QueuedTask(
+            task_id="t-ef-1",
+            game_id="okef",
+            kind="single_task",
+            account_tag="acc-a",
+            payload={"task": "DailyTask", "poll_interval": 0.01},
+        )
+        res = await adapter.execute_queued_task(
+            client=client,
+            base_url="http://127.0.0.1:15076",
+            instance=inst,
+            task=task,
+            stop_event=asyncio.Event(),
+        )
+        assert res["last_exit_code"] == 0
+        assert seen_body["task"] == "DailyTask"
+        assert seen_body["account_tag"] == "acc-a"
+        assert seen_body["isolate_worker"] is False
+        assert poll_count["n"] == 2
+
+        await adapter.abort_running_task(client=client, base_url="http://127.0.0.1:15076", instance=inst)
+        assert stopped["called"] is True
+
+
+@pytest.mark.asyncio
+async def test_installer_sync_submodules_with_mirror_and_fallback(tmp_path: Path):
+    cfg = ManagerConfig(data_dir=tmp_path / "data")
+    cfg.ensure_dirs()
+    settings_store = SettingsStore(cfg)
+    instance_store = InstanceStore(cfg)
+    log_manager = LogManager(cfg)
+    installer = GameInstaller(cfg, GameCatalog(), settings_store, instance_store, log_manager)
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / ".gitmodules").write_text("[submodule \"ok_templates\"]\n\tpath = ok_templates\n", encoding="utf-8")
+
+    job = JobRecord(job_id="j1", game_id="okef", action="install", log_file=str(cfg.job_logs_dir / "j1.log"))
+    commands: list[list[str]] = []
+
+    async def fake_run(j, cmd, cwd=None):
+        commands.append(cmd)
+        # Simulate shallow submodule fetch failing, then full depth succeeding
+        if "--depth" in cmd:
+            return 1, "fatal: shallow fetch rejected"
+        return 0, "ok"
+
+    installer._run_command = fake_run  # type: ignore[method-assign]
+    await installer._sync_submodules(
+        job,
+        "git",
+        repo_dir,
+        mirror_prefix="https://ghproxy.example/",
+        submodule_paths=["assets/nav-grid-data"],
+    )
+
+    assert len(commands) == 3
+    assert commands[0][-5:] == ["submodule", "sync", "--recursive", "--", "assets/nav-grid-data"]
+    assert "url.https://ghproxy.example/https://github.com/.insteadOf=https://github.com/" in commands[1]
+    assert "--depth" in commands[1]
+    assert commands[1][-2:] == ["--", "assets/nav-grid-data"]
+    assert "--depth" not in commands[2]
+    assert commands[2][-5:] == ["update", "--init", "--recursive", "--", "assets/nav-grid-data"]

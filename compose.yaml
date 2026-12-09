@@ -38,6 +38,7 @@ services:
       # 可选：挂载宿主机已有源码，以便在网页后台使用「关联本地目录」模式调试
       # - ../okww/ok-wuthering-waves:/host-repos/ok-wuthering-waves
       # - ../March7thAssistant/March7thAssistant:/host-repos/March7thAssistant
+      # - ../ok-end/ok-end-field:/host-repos/ok-end-field
     healthcheck:
       test:
         - CMD

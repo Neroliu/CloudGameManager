@@ -146,6 +146,77 @@ class GameInstaller:
         rc = await proc.wait()
         return rc, "\n".join(tail_lines)
 
+    async def _sync_submodules(
+        self,
+        job: JobRecord,
+        git_bin: str,
+        repo_dir: Path,
+        *,
+        mirror_prefix: str = "",
+        submodule_paths: list[str] | None = None,
+    ) -> None:
+        if not (repo_dir / ".gitmodules").is_file():
+            return
+        targets = [p.strip() for p in (submodule_paths or []) if p and p.strip()]
+        path_args = ["--", *targets] if targets else []
+        self._emit_job_log(
+            job,
+            f"检测到 .gitmodules，开始同步 Git 子模块 ({', '.join(targets) if targets else '全部'})...",
+        )
+        rc, tail = await self._run_command(
+            job, [git_bin, "-C", str(repo_dir), "submodule", "sync", "--recursive", *path_args]
+        )
+        if rc != 0:
+            raise InstallerError(f"git submodule sync 失败: {tail}")
+
+        mirror_args: list[str] = []
+        prefix = mirror_prefix.strip()
+        if prefix:
+            if not prefix.endswith("/"):
+                prefix += "/"
+            mirror_args = ["-c", f"url.{prefix}https://github.com/.insteadOf=https://github.com/"]
+
+        rc, tail = await self._run_command(
+            job,
+            [
+                git_bin,
+                "-C",
+                str(repo_dir),
+                *mirror_args,
+                "submodule",
+                "update",
+                "--init",
+                "--recursive",
+                "--depth",
+                "1",
+                *path_args,
+            ],
+        )
+        if rc != 0:
+            self._emit_job_log(job, "浅克隆子模块失败，回退完整深度拉取子模块...")
+            rc, tail = await self._run_command(
+                job,
+                [
+                    git_bin,
+                    "-C",
+                    str(repo_dir),
+                    *mirror_args,
+                    "submodule",
+                    "update",
+                    "--init",
+                    "--recursive",
+                    *path_args,
+                ],
+            )
+            if rc != 0:
+                raise InstallerError(f"git submodule update 失败: {tail}")
+
+        if shutil.which("git-lfs"):
+            lfs_dirs = [repo_dir / p for p in targets] if targets else [repo_dir]
+            for lfs_dir in lfs_dirs:
+                if lfs_dir.is_dir():
+                    await self._run_command(job, [git_bin, "-C", str(lfs_dir), "lfs", "pull"])
+
     async def _read_git_sha(self, repo_dir: Path) -> str:
         git_bin = shutil.which("git")
         if not git_bin or not (repo_dir / ".git").exists():
@@ -346,6 +417,16 @@ class GameInstaller:
                         )
                         if rc != 0:
                             raise InstallerError(f"git clone 失败: {tail}")
+                    if (repo_dir / ".gitmodules").is_file():
+                        job.stage = "同步 Git 子模块"
+                        job.progress = 25
+                        await self._sync_submodules(
+                            job,
+                            git_bin,
+                            repo_dir,
+                            mirror_prefix=self.settings_store.get().git_mirror_prefix,
+                            submodule_paths=adapter.spec.submodule_paths,
+                        )
 
                 commit_sha = await self._read_git_sha(repo_dir)
 
@@ -486,6 +567,16 @@ class GameInstaller:
                     )
                     if rc != 0:
                         raise InstallerError(f"git reset 失败: {tail}")
+                    if (repo_dir / ".gitmodules").is_file():
+                        job.stage = "同步 Git 子模块"
+                        job.progress = 35
+                        await self._sync_submodules(
+                            job,
+                            git_bin,
+                            repo_dir,
+                            mirror_prefix=self.settings_store.get().git_mirror_prefix,
+                            submodule_paths=adapter.spec.submodule_paths,
+                        )
 
                 if not skip_deps:
                     use_uv = shutil.which("uv") is not None
