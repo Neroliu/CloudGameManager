@@ -1,0 +1,142 @@
+"""Domain data models for CloudGameManager."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+@dataclass
+class ManagerSettings:
+    """Mutable runtime settings persisted in data/manager/settings.json."""
+
+    pypi_index_url: str = ""
+    git_mirror_prefix: str = ""
+    http_proxy: str = ""
+    https_proxy: str = ""
+    browser_path: str = ""
+    browser_headless: bool = True
+    browser_mute_audio: bool = True
+    browser_cdp_port: int = 9222
+    browser_idle_timeout_sec: int = 300
+    browser_window_width: int = 1280
+    browser_window_height: int = 720
+    browser_extra_args: list[str] = field(default_factory=list)
+    default_task_timeout_sec: int = 1800
+    default_login_ttl_sec: int = 300
+    auto_wake_on_proxy: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> ManagerSettings:
+        valid = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+
+@dataclass
+class GameInstanceRecord:
+    """Persisted metadata & configuration of an installed game backend."""
+
+    game_id: str
+    installed: bool = True
+    install_mode: str = "git"  # "git" | "local"
+    repo_url: str = ""
+    branch: str = "main"
+    commit_sha: str = ""
+    local_source_path: str = ""
+    port: int = 15074
+    internal_token: str = ""
+    transport: str = "tcp"  # "tcp" | "uds"
+    uds_path: str = ""
+    auto_start: bool = False
+    auto_restart: bool = False
+    auto_wake: bool = True
+    browser_mode: str = "cdp"  # "cdp" | "exclusive"
+    extra_env: dict[str, str] = field(default_factory=dict)
+    installed_at: str = field(default_factory=utc_now_iso)
+    updated_at: str = field(default_factory=utc_now_iso)
+
+    def to_dict(self, *, mask_secret: bool = False) -> dict[str, Any]:
+        data = asdict(self)
+        if mask_secret:
+            data["internal_token"] = "***" if self.internal_token else ""
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> GameInstanceRecord:
+        valid = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+
+@dataclass
+class JobRecord:
+    """Background installation / update / uninstall job."""
+
+    job_id: str
+    game_id: str
+    action: str  # "install" | "update" | "reinstall" | "uninstall"
+    status: str = "pending"  # "pending" | "running" | "succeeded" | "failed" | "cancelled"
+    stage: str = "queued"
+    progress: int = 0
+    started_at: str = field(default_factory=utc_now_iso)
+    finished_at: str = ""
+    error: str = ""
+    log_file: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class BrowserLease:
+    """Exclusive lease over the shared BrowserHub instance."""
+
+    lease_id: str
+    game_id: str
+    account_tag: str
+    purpose: str  # "task" | "login" | "manual"
+    profile_dir: str
+    cdp_url: str
+    mode: str  # "cdp" | "exclusive"
+    acquired_at: str = field(default_factory=utc_now_iso)
+    expires_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class QueuedTask:
+    """Unified serialized cloud-game task managed by TaskQueueManager."""
+
+    task_id: str
+    game_id: str
+    kind: str  # "run_tasks" | "single_task" | "login_session" | "custom"
+    account_tag: str = "default"
+    payload: dict[str, Any] = field(default_factory=dict)
+    source: str = "api"  # "cloudgameuid" | "webui" | "scheduler" | "api"
+    requester: dict[str, Any] = field(default_factory=dict)
+    priority: int = 0
+    timeout_sec: int = 1800
+    status: str = "queued"  # "queued" | "preparing" | "running" | "completed" | "failed" | "timeout" | "cancelled"
+    created_at: str = field(default_factory=utc_now_iso)
+    started_at: str = ""
+    finished_at: str = ""
+    result: Any = None
+    error: str = ""
+    lease_id: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> QueuedTask:
+        valid = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)

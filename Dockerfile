@@ -1,0 +1,80 @@
+# CloudGameManager Multi-Stage Docker Image
+# Stage 1: Build Vue 3 + TypeScript + Tailwind CSS Web Console (no Node.js in final image)
+# Stage 2: Python 3.12 runtime with Chromium, chromium-driver, Git, uv, CJK fonts, OpenCV/ONNX libs & tini
+
+FROM node:24-bookworm-slim AS webui
+
+WORKDIR /build/web
+COPY web/package.json web/package-lock.json* ./
+RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
+COPY web/ ./
+RUN npm run build
+
+
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    CGM_HOST=0.0.0.0 \
+    CGM_PORT=5070 \
+    CGM_DATA_DIR=/app/data \
+    CGM_IN_DOCKER=true \
+    CGM_BROWSER_HEADLESS=true \
+    CGM_BROWSER_PATH=/usr/local/bin/chromium-container \
+    TZ=Asia/Shanghai
+
+# Install shared headless Chromium + driver + Git + CJK fonts + OpenCV/ONNX system libraries + tini
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        git \
+        chromium \
+        chromium-driver \
+        fonts-noto-cjk \
+        libatomic1 \
+        libgl1 \
+        libglib2.0-0 \
+        libgomp1 \
+        libnss3 \
+        libatk1.0-0 \
+        libatk-bridge2.0-0 \
+        libcups2 \
+        libdrm2 \
+        libxkbcommon0 \
+        libxcomposite1 \
+        libxdamage1 \
+        libxfixes3 \
+        libxrandr2 \
+        libgbm1 \
+        libasound2 \
+        tini \
+    && rm -rf /var/lib/apt/lists/*
+
+# Wrapper script ensuring container-safe Chromium flags even if a child engine launches Chromium directly
+RUN printf '#!/bin/sh\nexec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage "$@"\n' \
+        > /usr/local/bin/chromium-container \
+    && chmod +x /usr/local/bin/chromium-container
+
+# Install uv for fast isolated per-game virtualenv creation and dependency installation
+RUN pip install --no-cache-dir uv
+
+WORKDIR /app
+
+COPY pyproject.toml requirements.txt main.py README.md ./
+COPY cloudgame_manager ./cloudgame_manager
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy compiled Vue 3 frontend bundle from Stage 1
+COPY --from=webui /build/cloudgame_manager/static /app/cloudgame_manager/static
+
+COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+
+# Single unified persistent volume for manager config, rotating logs, browser profiles, and installed games
+VOLUME ["/app/data"]
+
+EXPOSE 5070
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]

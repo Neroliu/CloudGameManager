@@ -1,0 +1,220 @@
+name: Build Docker Image
+
+# 参考 ok-wuthering-waves (.github/workflows/docker.yml)：
+# 构建 CloudGameManager 多阶段镜像（Vue 3 前端 + Python 3.12 / Chromium / Git / uv 底座）
+# -> 启动容器做 WebUI / HTTP API / 日志落盘 / 共享 Chromium CDP 冒烟测试 -> 全部通过后推送至 GHCR。
+#
+# 镜像地址：ghcr.io/<owner>/cloudgamemanager（全小写）
+# 标签规则：sha-<短哈希> 每次都有；main 分支与 v* 发布 tag 上额外打 :latest（tag 构建额外打 v<tag>）。
+on:
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "Push image to GHCR after smoke tests pass"
+        type: boolean
+        default: true
+  push:
+    branches:
+      - main
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "compose.yaml"
+      - "pyproject.toml"
+      - "requirements.txt"
+      - "main.py"
+      - "scripts/**"
+      - "cloudgame_manager/**"
+      - "web/**"
+      - ".github/workflows/docker.yml"
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build & Publish CloudGameManager Image
+    runs-on: ubuntu-latest
+    env:
+      LOCAL_TAG: cloudgame-manager:ci
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate compose.yaml
+        run: docker compose -f compose.yaml config -q
+
+      - name: Resolve image name and publish channel
+        id: meta
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          PUBLISH_LATEST="false"
+          if [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/tags/v* ]]; then
+            PUBLISH_LATEST="true"
+          fi
+          SHOULD_PUSH="true"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.push }}" == "false" ]]; then
+            SHOULD_PUSH="false"
+          fi
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "publish_latest=$PUBLISH_LATEST" >> "$GITHUB_OUTPUT"
+          echo "should_push=$SHOULD_PUSH" >> "$GITHUB_OUTPUT"
+
+      - name: Generate image metadata and tags
+        id: tags
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.meta.outputs.image }}
+          tags: |
+            type=sha,format=short
+            type=ref,event=tag
+            type=raw,value=latest,enable=${{ steps.meta.outputs.publish_latest == 'true' }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: steps.meta.outputs.should_push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # 先 load 到本地 daemon 做完整冒烟测试，全部通过后再 push 到 GHCR
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          push: false
+          tags: |
+            ${{ steps.tags.outputs.tags }}
+            ${{ env.LOCAL_TAG }}
+          labels: ${{ steps.tags.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Show image size
+        run: docker images "${{ env.LOCAL_TAG }}" --format '{{.Repository}}:{{.Tag}}  {{.Size}}'
+
+      - name: Smoke test container (WebUI + API + Logs + Shared BrowserHub CDP)
+        run: |
+          set -euo pipefail
+          docker run -d --name cgm-smoke \
+            --shm-size=1g \
+            -p 127.0.0.1:5070:5070 \
+            -e CGM_ACCESS_TOKEN="" \
+            "${{ env.LOCAL_TAG }}"
+
+          ready=false
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:5070/api/health > /dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" != "true" ]; then
+            echo "::error::Container failed health check on :5070 within 30s"
+            exit 1
+          fi
+
+          # 1. Built Vue 3 Web Console HTML
+          curl -fsS http://127.0.0.1:5070/ -o "$RUNNER_TEMP/index.html"
+          grep -q 'CloudGameManager' "$RUNNER_TEMP/index.html" || {
+            echo "::error::Web Console HTML not served properly"
+            exit 1
+          }
+          grep -q '/assets/' "$RUNNER_TEMP/index.html" || {
+            echo "::error::Compiled frontend bundle missing from index.html"
+            exit 1
+          }
+
+          # 2. Core Manager, Catalog, Gateway, Queue, and Disk Logs APIs
+          curl -fsS http://127.0.0.1:5070/openapi.json -o "$RUNNER_TEMP/openapi.json"
+          curl -fsS http://127.0.0.1:5070/api/manager/system-info -o "$RUNNER_TEMP/sysinfo.json"
+          curl -fsS http://127.0.0.1:5070/api/manager/catalog -o "$RUNNER_TEMP/catalog.json"
+          curl -fsS http://127.0.0.1:5070/api/gateway/games -o "$RUNNER_TEMP/gateway.json"
+          curl -fsS http://127.0.0.1:5070/api/logs/files -o "$RUNNER_TEMP/logfiles.json"
+
+          python3 - "$RUNNER_TEMP/openapi.json" "$RUNNER_TEMP/sysinfo.json" "$RUNNER_TEMP/catalog.json" "$RUNNER_TEMP/gateway.json" "$RUNNER_TEMP/logfiles.json" <<'PY'
+          import json, sys
+
+          openapi = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert "/api/queue/tasks" in openapi["paths"]
+          assert "/api/browser/status" in openapi["paths"]
+
+          sysinfo = json.load(open(sys.argv[2], encoding="utf-8"))["data"]
+          assert sysinfo["running_in_docker"] is True, sysinfo
+          assert sysinfo["tools"]["git"], f"git missing: {sysinfo['tools']}"
+          assert sysinfo["tools"]["uv"], f"uv missing: {sysinfo['tools']}"
+          assert sysinfo["tools"]["browser"], f"chromium missing: {sysinfo['tools']}"
+
+          catalog = json.load(open(sys.argv[3], encoding="utf-8"))["data"]
+          ids = {item["spec"]["id"] for item in catalog}
+          assert "okww" in ids, f"okww missing from catalog: {ids}"
+
+          gateway = json.load(open(sys.argv[4], encoding="utf-8"))["data"]
+          assert gateway["queue_endpoint"] == "/api/queue/tasks"
+
+          logfiles = json.load(open(sys.argv[5], encoding="utf-8"))["data"]
+          paths = {f["path"] for f in logfiles}
+          assert "logs/manager.log" in paths, f"manager.log not found on disk: {paths}"
+          print("Core HTTP API & disk logging smoke checks passed!")
+          PY
+
+          # 3. Verify Shared Headless Chromium (BrowserHub) launch + CDP screenshot + stop
+          curl -fsS -X POST http://127.0.0.1:5070/api/browser/start \
+            -H "Content-Type: application/json" \
+            -d '{"game_id":"smoke","account_tag":"ci"}' \
+            -o "$RUNNER_TEMP/browser_start.json"
+
+          python3 - "$RUNNER_TEMP/browser_start.json" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))["data"]
+          assert data["running"] is True and data["cdp_ready"] is True, data
+          print("Shared BrowserHub started OK:", data["browser_version"], "pid=", data["pid"])
+          PY
+
+          curl -fsS "http://127.0.0.1:5070/api/browser/screenshot?format=jpeg&quality=70" -o "$RUNNER_TEMP/shot.jpg"
+          python3 - "$RUNNER_TEMP/shot.jpg" <<'PY'
+          import sys
+          raw = open(sys.argv[1], "rb").read()
+          assert len(raw) > 500 and raw.startswith(b"\xff\xd8"), f"Invalid JPEG screenshot ({len(raw)} bytes)"
+          print("CDP screenshot OK:", len(raw), "bytes")
+          PY
+
+          curl -fsS -X POST http://127.0.0.1:5070/api/browser/stop \
+            -H "Content-Type: application/json" \
+            -d '{}' > /dev/null
+
+          echo "--- Container logs (tail) ---"
+          docker logs cgm-smoke 2>&1 | tail -n 30 || true
+
+      - name: Dump container logs on failure
+        if: failure()
+        run: docker logs cgm-smoke 2>&1 | tail -n 100 || true
+
+      - name: Cleanup smoke container
+        if: always()
+        run: docker rm -f cgm-smoke || true
+
+      - name: Push image to GHCR
+        if: steps.meta.outputs.should_push == 'true'
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          set -euo pipefail
+          docker push --all-tags "$IMAGE"
+          echo "Pushed image to $IMAGE:"
+          echo "$TAGS"

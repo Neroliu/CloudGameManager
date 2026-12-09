@@ -1,0 +1,843 @@
+"""Starlette ASGI HTTP server, unified auth, OpenAPI spec, SSE streams, and SPA hosting."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import platform
+import secrets
+import shutil
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
+
+import psutil
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
+
+from cloudgame_manager import __version__
+from cloudgame_manager.browser_hub import BrowserBusyError, BrowserHub, BrowserHubError
+from cloudgame_manager.catalog import GameCatalog
+from cloudgame_manager.config import ManagerConfig, detect_browser_path
+from cloudgame_manager.installer import GameInstaller, InstallerError
+from cloudgame_manager.logging_setup import LogManager
+from cloudgame_manager.models import utc_now_iso
+from cloudgame_manager.process_manager import ProcessManager, ProcessManagerError
+from cloudgame_manager.proxy import GameProxy
+from cloudgame_manager.queue_manager import QueueError, TaskQueueManager
+from cloudgame_manager.storage import InstanceStore, QueueHistoryStore, SettingsStore
+
+logger = logging.getLogger("cloudgame_manager.server")
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def envelope(success: bool, message: str = "ok", data: Any = None, *, code: str = "") -> dict[str, Any]:
+    out: dict[str, Any] = {"success": bool(success), "message": message, "data": data}
+    if code:
+        out["code"] = code
+    return out
+
+
+class ManagerRuntime:
+    """Top-level dependency container for CloudGameManager."""
+
+    def __init__(
+        self,
+        config: ManagerConfig | None = None,
+        *,
+        catalog: GameCatalog | None = None,
+        cdp_probe=None,
+    ):
+        self.config = config or ManagerConfig.from_env()
+        self.config.ensure_dirs()
+        self.log_manager = LogManager(self.config)
+        self.log_manager.setup()
+
+        self.settings_store = SettingsStore(self.config)
+        self.instance_store = InstanceStore(self.config)
+        self.history_store = QueueHistoryStore(self.config)
+        self.catalog = catalog or GameCatalog()
+
+        self.browser_hub = BrowserHub(
+            self.config,
+            self.settings_store,
+            self.log_manager,
+            cdp_probe=cdp_probe,
+        )
+        self.process_manager = ProcessManager(
+            self.config,
+            self.catalog,
+            self.settings_store,
+            self.instance_store,
+            self.browser_hub,
+            self.log_manager,
+        )
+        self.installer = GameInstaller(
+            self.config,
+            self.catalog,
+            self.settings_store,
+            self.instance_store,
+            self.log_manager,
+            stop_game_callback=self.process_manager.stop,
+        )
+        self.queue_manager = TaskQueueManager(
+            self.catalog,
+            self.settings_store,
+            self.instance_store,
+            self.history_store,
+            self.process_manager,
+            self.browser_hub,
+        )
+        self.proxy = GameProxy(
+            self.catalog,
+            self.settings_store,
+            self.instance_store,
+            self.process_manager,
+        )
+
+    async def startup(self) -> None:
+        logger.info(
+            "CloudGameManager v%s starting (docker=%s, data_dir=%s)",
+            __version__,
+            self.config.running_in_docker,
+            self.config.data_dir,
+        )
+        self.browser_hub.start_background_monitor()
+        self.process_manager.start_background_monitor()
+        self.queue_manager.start()
+        await self.process_manager.start_auto_start_games()
+
+    async def shutdown(self) -> None:
+        logger.info("CloudGameManager shutting down...")
+        await self.queue_manager.shutdown()
+        await self.process_manager.shutdown_all()
+        await self.browser_hub.shutdown()
+        self.log_manager.shutdown()
+
+    def build_game_view(self, game_id: str) -> dict[str, Any]:
+        adapter = self.catalog.get(game_id)
+        if adapter is None:
+            raise KeyError(game_id)
+        inst = self.instance_store.get(game_id)
+        proc = self.process_manager.get_status(game_id)
+        active_job = self.installer.get_active_job_for_game(game_id)
+        return {
+            "spec": adapter.spec.to_dict(),
+            "installed": bool(inst and inst.installed),
+            "instance": inst.to_dict(mask_secret=True) if inst else None,
+            "process": proc,
+            "active_job": active_job.to_dict() if active_job else None,
+            "gateway_prefix": f"/api/games/{game_id}",
+            "webui_proxy_url": f"/ui/{game_id}/" if adapter.spec.supports_webui_proxy else "",
+        }
+
+    def get_system_info(self) -> dict[str, Any]:
+        vm = psutil.virtual_memory()
+        disk = psutil.disk_usage(str(self.config.data_dir))
+        settings = self.settings_store.get()
+        return {
+            "version": __version__,
+            "running_in_docker": self.config.running_in_docker,
+            "platform": platform.platform(),
+            "python_version": sys.version.split()[0],
+            "data_dir": str(self.config.data_dir),
+            "auth_required": bool(self.config.access_token),
+            "tools": {
+                "git": shutil.which("git") or "",
+                "uv": shutil.which("uv") or "",
+                "browser": settings.browser_path or self.config.browser_path or detect_browser_path(),
+            },
+            "resources": {
+                "cpu_percent": psutil.cpu_percent(interval=None),
+                "cpu_count": psutil.cpu_count(logical=True) or 1,
+                "memory_total_mb": round(vm.total / (1024 * 1024), 1),
+                "memory_used_mb": round(vm.used / (1024 * 1024), 1),
+                "memory_percent": vm.percent,
+                "disk_total_gb": round(disk.total / (1024**3), 2),
+                "disk_free_gb": round(disk.free / (1024**3), 2),
+                "disk_percent": disk.percent,
+            },
+            "installed_count": len([r for r in self.instance_store.list_all() if r.installed]),
+            "running_count": len([r for r in self.instance_store.list_all() if self.process_manager.is_running(r.game_id)]),
+            "ts": utc_now_iso(),
+        }
+
+
+def build_openapi_spec() -> dict[str, Any]:
+    return {
+        "openapi": "3.0.3",
+        "info": {
+            "title": "CloudGameManager API",
+            "version": __version__,
+            "description": "Unified cloud-game backend manager, shared Chromium BrowserHub, task queue, and HTTP gateway.",
+        },
+        "paths": {
+            "/api/health": {"get": {"summary": "Unauthenticated health check"}},
+            "/api/auth": {"post": {"summary": "Verify manager access token"}},
+            "/api/manager/system-info": {"get": {"summary": "Host/container info and tool availability"}},
+            "/api/manager/catalog": {"get": {"summary": "List supported cloud-game projects and install status"}},
+            "/api/manager/games": {"get": {"summary": "List installed cloud-game instances"}},
+            "/api/manager/games/{game_id}/install": {"post": {"summary": "Install a supported game asynchronously"}},
+            "/api/manager/games/{game_id}/update": {"post": {"summary": "Update an installed game asynchronously"}},
+            "/api/manager/games/{game_id}/start": {"post": {"summary": "Start game subprocess"}},
+            "/api/manager/games/{game_id}/stop": {"post": {"summary": "Stop game subprocess"}},
+            "/api/manager/games/{game_id}/restart": {"post": {"summary": "Restart game subprocess"}},
+            "/api/manager/games/{game_id}/config": {"get": {"summary": "Read instance config"}, "put": {"summary": "Update instance config"}},
+            "/api/browser/status": {"get": {"summary": "Shared BrowserHub status, CDP info, and active lease"}},
+            "/api/browser/start": {"post": {"summary": "Start shared headless Chromium"}},
+            "/api/browser/stop": {"post": {"summary": "Stop shared headless Chromium"}},
+            "/api/browser/restart": {"post": {"summary": "Restart shared headless Chromium"}},
+            "/api/browser/screenshot": {"get": {"summary": "Capture CDP screenshot of shared Chromium"}},
+            "/api/browser/profiles": {"get": {"summary": "List persisted per-(game, account) browser profiles"}},
+            "/api/queue": {"get": {"summary": "Get global serialized task queue snapshot"}},
+            "/api/queue/tasks": {"post": {"summary": "Enqueue a task or exclusive login session"}},
+            "/api/queue/tasks/{task_id}/cancel": {"post": {"summary": "Cancel waiting or abort active task"}},
+            "/api/queue/events/stream": {"get": {"summary": "SSE stream of queue state transitions"}},
+            "/api/logs/{channel}": {"get": {"summary": "Fetch recent logs for manager/browser/queue/game:<id>/job:<id>"}},
+            "/api/logs/{channel}/stream": {"get": {"summary": "SSE real-time log stream"}},
+            "/api/logs/files": {"get": {"summary": "List rotating disk log files"}},
+            "/api/gateway/games": {"get": {"summary": "Unified game discovery list for CloudGameUID"}},
+            "/api/games/{game_id}/{subpath}": {"get": {"summary": "Transparent HTTP/binary/SSE proxy to managed game backend"}},
+            "/ui/{game_id}/": {"get": {"summary": "Reverse proxy for child game native Web Console"}},
+        },
+    }
+
+
+def _extract_token(request: Request, body_token: str = "") -> str:
+    auth = request.headers.get("authorization", "").strip()
+    if auth:
+        parts = auth.split(" ", 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            return parts[1].strip()
+        return auth
+    x_tok = request.headers.get("x-access-token", "").strip()
+    if x_tok:
+        return x_tok
+    q_tok = request.query_params.get("token", "").strip()
+    if q_tok:
+        return q_tok
+    return body_token.strip()
+
+
+async def _read_json_body(request: Request) -> dict[str, Any]:
+    raw = await request.body()
+    if not raw:
+        return {}
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("JSON body must be an object")
+    return data
+
+
+def create_app(runtime: ManagerRuntime) -> Starlette:
+    """Create the Starlette ASGI application."""
+
+    @asynccontextmanager
+    async def lifespan(_app: Starlette):
+        await runtime.startup()
+        try:
+            yield
+        finally:
+            await runtime.shutdown()
+
+    def is_authorized(request: Request, body_token: str = "") -> bool:
+        expected = runtime.config.access_token.strip()
+        if not expected:
+            return True
+        candidate = _extract_token(request, body_token=body_token)
+        return bool(candidate) and secrets.compare_digest(candidate, expected)
+
+    def unauthorized() -> JSONResponse:
+        return JSONResponse(
+            envelope(False, "Unauthorized: invalid or missing access token", code="UNAUTHORIZED"),
+            status_code=401,
+        )
+
+    # ── Unauthenticated & Auth endpoints ──
+
+    async def health(_request: Request) -> Response:
+        return JSONResponse(
+            envelope(
+                True,
+                "healthy",
+                {
+                    "status": "ok",
+                    "version": __version__,
+                    "docker": runtime.config.running_in_docker,
+                },
+            )
+        )
+
+    async def openapi(_request: Request) -> Response:
+        return JSONResponse(build_openapi_spec())
+
+    async def auth_check(request: Request) -> Response:
+        try:
+            body = await _read_json_body(request)
+        except Exception:
+            body = {}
+        ok = is_authorized(request, body_token=str(body.get("token", "")))
+        if not ok:
+            return unauthorized()
+        return JSONResponse(
+            envelope(True, "authorized", {"auth_required": bool(runtime.config.access_token)})
+        )
+
+    # ── Manager system / catalog / games / jobs / settings ──
+
+    async def system_info(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        info = runtime.get_system_info()
+        info["browser"] = await runtime.browser_hub.get_status()
+        info["queue"] = {
+            "running": runtime.queue_manager.get_snapshot(history_limit=0)["current"] is not None,
+            "waiting_count": runtime.queue_manager.get_snapshot(history_limit=0)["waiting_count"],
+        }
+        return JSONResponse(envelope(True, "ok", info))
+
+    async def list_catalog(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        items = [runtime.build_game_view(gid) for gid in runtime.catalog.list_ids()]
+        return JSONResponse(envelope(True, "ok", items))
+
+    async def list_games(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        items = [
+            runtime.build_game_view(rec.game_id)
+            for rec in runtime.instance_store.list_all()
+            if rec.installed and runtime.catalog.get(rec.game_id) is not None
+        ]
+        return JSONResponse(envelope(True, "ok", items))
+
+    async def get_game(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        game_id = request.path_params["game_id"]
+        if runtime.catalog.get(game_id) is None:
+            return JSONResponse(envelope(False, f"不支持的游戏项目: {game_id}", code="GAME_NOT_SUPPORTED"), status_code=404)
+        return JSONResponse(envelope(True, "ok", runtime.build_game_view(game_id)))
+
+    async def install_game(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        game_id = request.path_params["game_id"]
+        reinstall = request.url.path.endswith("/reinstall")
+        try:
+            body = await _read_json_body(request)
+            job = runtime.installer.start_install(
+                game_id,
+                install_mode=str(body.get("install_mode", "git")),
+                repo_url=str(body.get("repo_url", "")),
+                branch=str(body.get("branch", "")),
+                local_source_path=str(body.get("local_source_path", "")),
+                port=int(body["port"]) if body.get("port") else None,
+                auto_start=bool(body.get("auto_start", False)),
+                auto_restart=bool(body.get("auto_restart", False)),
+                auto_wake=bool(body.get("auto_wake", True)),
+                browser_mode=str(body.get("browser_mode", "cdp")),
+                skip_deps=bool(body.get("skip_deps", False)),
+                reinstall=reinstall,
+            )
+            return JSONResponse(envelope(True, f"已创建 {job.action} 任务", job.to_dict()), status_code=202)
+        except (InstallerError, ValueError) as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
+
+    async def update_game(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        game_id = request.path_params["game_id"]
+        try:
+            body = await _read_json_body(request)
+            job = runtime.installer.start_update(game_id, skip_deps=bool(body.get("skip_deps", False)))
+            return JSONResponse(envelope(True, "已创建更新任务", job.to_dict()), status_code=202)
+        except (InstallerError, ValueError) as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
+
+    async def uninstall_game(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        game_id = request.path_params["game_id"]
+        keep_data = request.query_params.get("keep_data", "true").lower() not in ("0", "false", "no")
+        try:
+            job = runtime.installer.start_uninstall(game_id, keep_data=keep_data)
+            return JSONResponse(envelope(True, "已创建卸载任务", job.to_dict()), status_code=202)
+        except InstallerError as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
+
+    async def start_game(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        game_id = request.path_params["game_id"]
+        try:
+            st = await runtime.process_manager.start(game_id)
+            return JSONResponse(envelope(True, f"{game_id} 已启动", st))
+        except ProcessManagerError as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
+
+    async def stop_game(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        game_id = request.path_params["game_id"]
+        st = await runtime.process_manager.stop(game_id)
+        return JSONResponse(envelope(True, f"{game_id} 已停止", st))
+
+    async def restart_game(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        game_id = request.path_params["game_id"]
+        try:
+            st = await runtime.process_manager.restart(game_id)
+            return JSONResponse(envelope(True, f"{game_id} 已重启", st))
+        except ProcessManagerError as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
+
+    async def game_config(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        game_id = request.path_params["game_id"]
+        inst = runtime.instance_store.get(game_id)
+        if inst is None:
+            return JSONResponse(envelope(False, f"游戏 {game_id} 未安装"), status_code=404)
+        if request.method == "GET":
+            return JSONResponse(envelope(True, "ok", inst.to_dict(mask_secret=True)))
+        try:
+            body = await _read_json_body(request)
+            editable = {
+                "port",
+                "branch",
+                "repo_url",
+                "auto_start",
+                "auto_restart",
+                "auto_wake",
+                "browser_mode",
+                "extra_env",
+            }
+            for key, val in body.items():
+                if key in editable and val is not None:
+                    if key == "port":
+                        inst.port = int(val)
+                    elif key == "extra_env" and isinstance(val, dict):
+                        inst.extra_env = {str(k): str(v) for k, v in val.items() if str(k).strip()}
+                    else:
+                        setattr(inst, key, val)
+            inst.updated_at = utc_now_iso()
+            saved = runtime.instance_store.upsert(inst)
+            return JSONResponse(envelope(True, "已保存实例配置（重启该游戏后生效）", saved.to_dict(mask_secret=True)))
+        except ValueError as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
+
+    async def list_jobs(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        game_id = request.query_params.get("game_id", "")
+        limit = int(request.query_params.get("limit", "50"))
+        return JSONResponse(envelope(True, "ok", runtime.installer.list_jobs(game_id=game_id, limit=limit)))
+
+    async def get_job(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        job_id = request.path_params["job_id"]
+        job = runtime.installer.get_job(job_id)
+        if job is None:
+            return JSONResponse(envelope(False, f"任务不存在: {job_id}"), status_code=404)
+        return JSONResponse(envelope(True, "ok", job.to_dict()))
+
+    async def job_logs(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        job_id = request.path_params["job_id"]
+        limit = int(request.query_params.get("limit", "500"))
+        entries = runtime.log_manager.recent(runtime.installer.job_channel(job_id), limit=limit)
+        return JSONResponse(envelope(True, "ok", entries))
+
+    async def job_logs_stream(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        job_id = request.path_params["job_id"]
+        channel = runtime.installer.job_channel(job_id)
+        return _make_log_sse_response(request, runtime.log_manager, channel)
+
+    async def manager_settings(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        if request.method == "GET":
+            return JSONResponse(envelope(True, "ok", runtime.settings_store.get().to_dict()))
+        try:
+            body = await _read_json_body(request)
+            updated = runtime.settings_store.update(body)
+            return JSONResponse(envelope(True, "已保存全局设置", updated.to_dict()))
+        except ValueError as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
+
+    # ── BrowserHub endpoints ──
+
+    async def browser_status(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        return JSONResponse(envelope(True, "ok", await runtime.browser_hub.get_status()))
+
+    async def browser_start(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        try:
+            body = await _read_json_body(request)
+            st = await runtime.browser_hub.start(
+                game_id=str(body.get("game_id", "shared")),
+                account_tag=str(body.get("account_tag", "default")),
+            )
+            return JSONResponse(envelope(True, "共享浏览器已启动", st))
+        except BrowserBusyError as err:
+            return JSONResponse(envelope(False, str(err), code="BROWSER_BUSY"), status_code=409)
+        except (BrowserHubError, ValueError) as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
+
+    async def browser_stop(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        try:
+            body = await _read_json_body(request)
+            st = await runtime.browser_hub.stop(force=bool(body.get("force", False)))
+            return JSONResponse(envelope(True, "共享浏览器已停止", st))
+        except BrowserBusyError as err:
+            return JSONResponse(envelope(False, str(err), code="BROWSER_BUSY"), status_code=409)
+        except (BrowserHubError, ValueError) as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
+
+    async def browser_restart(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        try:
+            body = await _read_json_body(request)
+            st = await runtime.browser_hub.restart(
+                game_id=str(body.get("game_id", "")),
+                account_tag=str(body.get("account_tag", "")),
+                force=bool(body.get("force", False)),
+            )
+            return JSONResponse(envelope(True, "共享浏览器已重启", st))
+        except BrowserBusyError as err:
+            return JSONResponse(envelope(False, str(err), code="BROWSER_BUSY"), status_code=409)
+        except (BrowserHubError, ValueError) as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
+
+    async def browser_screenshot(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        fmt = request.query_params.get("format", "jpeg")
+        quality = int(request.query_params.get("quality", "75"))
+        try:
+            img_bytes, media = await runtime.browser_hub.capture_screenshot(fmt=fmt, quality=quality)
+            return Response(content=img_bytes, media_type=media, headers={"Cache-Control": "no-store"})
+        except BrowserHubError as err:
+            return JSONResponse(envelope(False, str(err)), status_code=404)
+
+    async def browser_profiles(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        return JSONResponse(envelope(True, "ok", runtime.browser_hub.list_profiles()))
+
+    async def delete_browser_profile(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        game_id = unquote(request.path_params["game_id"])
+        account_tag = unquote(request.path_params["account_tag"])
+        try:
+            deleted = await runtime.browser_hub.delete_profile(game_id, account_tag)
+            if not deleted:
+                return JSONResponse(envelope(False, "Profile 不存在"), status_code=404)
+            return JSONResponse(envelope(True, f"已删除 Profile: {game_id}/{account_tag}"))
+        except BrowserBusyError as err:
+            return JSONResponse(envelope(False, str(err)), status_code=409)
+
+    # ── Queue endpoints ──
+
+    async def queue_snapshot(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        limit = int(request.query_params.get("history_limit", "30"))
+        return JSONResponse(envelope(True, "ok", runtime.queue_manager.get_snapshot(history_limit=limit)))
+
+    async def queue_submit(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        try:
+            body = await _read_json_body(request)
+            game_id = str(body.get("game_id", "")).strip()
+            if not game_id:
+                raise ValueError("game_id is required")
+            res = runtime.queue_manager.submit_task(
+                game_id=game_id,
+                kind=str(body.get("kind", "run_tasks")),
+                account_tag=str(body.get("account_tag", "default")),
+                payload=body.get("payload") if isinstance(body.get("payload"), dict) else {},
+                source=str(body.get("source", "api")),
+                requester=body.get("requester") if isinstance(body.get("requester"), dict) else {},
+                priority=int(body["priority"]) if body.get("priority") is not None else None,
+                timeout_sec=int(body["timeout_sec"]) if body.get("timeout_sec") is not None else None,
+            )
+            return JSONResponse(envelope(True, "任务已入队", res), status_code=202)
+        except (QueueError, ValueError) as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
+
+    async def queue_get_task(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        task_id = request.path_params["task_id"]
+        task = runtime.queue_manager.get_task(task_id)
+        if task is None:
+            return JSONResponse(envelope(False, f"任务不存在: {task_id}"), status_code=404)
+        return JSONResponse(envelope(True, "ok", task))
+
+    async def queue_cancel_task(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        task_id = request.path_params["task_id"]
+        try:
+            body = await _read_json_body(request)
+        except Exception:
+            body = {}
+        try:
+            res = await runtime.queue_manager.cancel_task(task_id, reason=str(body.get("reason", "cancelled via API")))
+            return JSONResponse(envelope(True, "任务已取消/中止", res))
+        except QueueError as err:
+            return JSONResponse(envelope(False, str(err)), status_code=404)
+
+    async def queue_complete_session(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        task_id = request.path_params["task_id"]
+        try:
+            body = await _read_json_body(request)
+        except Exception:
+            body = {}
+        ok = await runtime.queue_manager.complete_login_session(task_id, result=body or None)
+        if not ok:
+            return JSONResponse(envelope(False, "未找到对应的活跃登录会话"), status_code=404)
+        return JSONResponse(envelope(True, "登录会话已完成并释放共享浏览器"))
+
+    async def queue_stop_current(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        res = await runtime.queue_manager.stop_current()
+        return JSONResponse(envelope(True, res.get("message", "已请求停止当前任务"), res))
+
+    async def queue_clear(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        cleared = runtime.queue_manager.clear_waiting()
+        return JSONResponse(envelope(True, f"已清空 {cleared} 个等待任务", {"cleared": cleared}))
+
+    async def queue_events_stream(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+
+        async def event_gen():
+            q = runtime.queue_manager.subscribe_events()
+            try:
+                snap = runtime.queue_manager.get_snapshot(history_limit=15)
+                yield f"data: {json.dumps({'event': 'snapshot', 'snapshot': snap}, ensure_ascii=False)}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        evt = await asyncio.wait_for(q.get(), timeout=15.0)
+                        yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+            finally:
+                runtime.queue_manager.unsubscribe_events(q)
+
+        return StreamingResponse(
+            event_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    # ── Log Center endpoints ──
+
+    async def log_channels(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        return JSONResponse(envelope(True, "ok", runtime.log_manager.list_channels()))
+
+    async def log_files(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        return JSONResponse(envelope(True, "ok", runtime.log_manager.list_log_files()))
+
+    async def log_file_download(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        rel_path = unquote(request.path_params["file_path"])
+        resolved = runtime.log_manager.resolve_log_file(rel_path)
+        if resolved is None:
+            return JSONResponse(envelope(False, "日志文件不存在或路径非法"), status_code=404)
+        return FileResponse(resolved, filename=resolved.name, media_type="text/plain; charset=utf-8")
+
+    async def log_recent(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        channel = unquote(request.path_params["channel"])
+        limit = int(request.query_params.get("limit", "200"))
+        level = request.query_params.get("level", "")
+        keyword = request.query_params.get("keyword", "")
+        entries = runtime.log_manager.recent(channel, limit=limit, level=level, keyword=keyword)
+        return JSONResponse(envelope(True, "ok", entries))
+
+    async def log_stream(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        channel = unquote(request.path_params["channel"])
+        return _make_log_sse_response(request, runtime.log_manager, channel)
+
+    # ── Gateway discovery & transparent forwarding ──
+
+    async def gateway_games(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        games = []
+        for gid in runtime.catalog.list_ids():
+            view = runtime.build_game_view(gid)
+            games.append(
+                {
+                    "game_id": gid,
+                    "name": view["spec"]["name"],
+                    "game_name": view["spec"]["game_name"],
+                    "installed": view["installed"],
+                    "running": view["process"]["running"],
+                    "healthy": view["process"]["healthy"],
+                    "state": view["process"]["state"],
+                    "proxy_prefix": view["gateway_prefix"],
+                    "webui_proxy_url": view["webui_proxy_url"],
+                    "capabilities": view["spec"]["capabilities"],
+                }
+            )
+        return JSONResponse(
+            envelope(
+                True,
+                "ok",
+                {
+                    "manager_version": __version__,
+                    "queue_endpoint": "/api/queue/tasks",
+                    "games": games,
+                },
+            )
+        )
+
+    async def proxy_game_api(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        game_id = request.path_params["game_id"]
+        subpath = request.path_params.get("subpath", "")
+        return await runtime.proxy.forward_api(request, game_id, subpath)
+
+    async def proxy_game_ui(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        game_id = request.path_params["game_id"]
+        subpath = request.path_params.get("subpath", "")
+        tok = _extract_token(request)
+        return await runtime.proxy.forward_ui(request, game_id, subpath, manager_token=tok)
+
+    # ── SPA Static hosting ──
+
+    async def spa_serve(request: Request) -> Response:
+        rel = request.path_params.get("path", "").lstrip("/")
+        if rel:
+            candidate = (STATIC_DIR / rel).resolve()
+            if STATIC_DIR.resolve() in candidate.parents and candidate.is_file():
+                return FileResponse(candidate)
+        index = STATIC_DIR / "index.html"
+        if index.is_file():
+            return HTMLResponse(index.read_text(encoding="utf-8"))
+        return HTMLResponse(
+            "<h1>CloudGameManager</h1><p>Frontend assets not built yet. Run <code>cd web && npm install && npm run build</code>.</p>",
+            status_code=200,
+        )
+
+    routes = [
+        Route("/api/health", health, methods=["GET"]),
+        Route("/openapi.json", openapi, methods=["GET"]),
+        Route("/api/auth", auth_check, methods=["POST"]),
+        Route("/api/manager/system-info", system_info, methods=["GET"]),
+        Route("/api/manager/catalog", list_catalog, methods=["GET"]),
+        Route("/api/manager/games", list_games, methods=["GET"]),
+        Route("/api/manager/games/{game_id}", get_game, methods=["GET"]),
+        Route("/api/manager/games/{game_id}", uninstall_game, methods=["DELETE"]),
+        Route("/api/manager/games/{game_id}/install", install_game, methods=["POST"]),
+        Route("/api/manager/games/{game_id}/reinstall", install_game, methods=["POST"]),
+        Route("/api/manager/games/{game_id}/update", update_game, methods=["POST"]),
+        Route("/api/manager/games/{game_id}/start", start_game, methods=["POST"]),
+        Route("/api/manager/games/{game_id}/stop", stop_game, methods=["POST"]),
+        Route("/api/manager/games/{game_id}/restart", restart_game, methods=["POST"]),
+        Route("/api/manager/games/{game_id}/config", game_config, methods=["GET", "PUT"]),
+        Route("/api/manager/jobs", list_jobs, methods=["GET"]),
+        Route("/api/manager/jobs/{job_id}", get_job, methods=["GET"]),
+        Route("/api/manager/jobs/{job_id}/logs", job_logs, methods=["GET"]),
+        Route("/api/manager/jobs/{job_id}/logs/stream", job_logs_stream, methods=["GET"]),
+        Route("/api/manager/settings", manager_settings, methods=["GET", "PUT"]),
+        Route("/api/browser/status", browser_status, methods=["GET"]),
+        Route("/api/browser/start", browser_start, methods=["POST"]),
+        Route("/api/browser/stop", browser_stop, methods=["POST"]),
+        Route("/api/browser/restart", browser_restart, methods=["POST"]),
+        Route("/api/browser/screenshot", browser_screenshot, methods=["GET"]),
+        Route("/api/browser/profiles", browser_profiles, methods=["GET"]),
+        Route("/api/browser/profiles/{game_id}/{account_tag}", delete_browser_profile, methods=["DELETE"]),
+        Route("/api/queue", queue_snapshot, methods=["GET"]),
+        Route("/api/queue/tasks", queue_submit, methods=["POST"]),
+        Route("/api/queue/tasks/{task_id}", queue_get_task, methods=["GET"]),
+        Route("/api/queue/tasks/{task_id}/cancel", queue_cancel_task, methods=["POST"]),
+        Route("/api/queue/tasks/{task_id}/complete", queue_complete_session, methods=["POST"]),
+        Route("/api/queue/stop-current", queue_stop_current, methods=["POST"]),
+        Route("/api/queue/clear", queue_clear, methods=["POST"]),
+        Route("/api/queue/events/stream", queue_events_stream, methods=["GET"]),
+        Route("/api/logs/channels", log_channels, methods=["GET"]),
+        Route("/api/logs/files", log_files, methods=["GET"]),
+        Route("/api/logs/files/{file_path:path}", log_file_download, methods=["GET"]),
+        Route("/api/logs/{channel}/stream", log_stream, methods=["GET"]),
+        Route("/api/logs/{channel}", log_recent, methods=["GET"]),
+        Route("/api/gateway/games", gateway_games, methods=["GET"]),
+        Route(
+            "/api/games/{game_id}/{subpath:path}",
+            proxy_game_api,
+            methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        ),
+        Route("/ui/{game_id}", proxy_game_ui, methods=["GET"]),
+        Route("/ui/{game_id}/{subpath:path}", proxy_game_ui, methods=["GET"]),
+        Route("/", spa_serve, methods=["GET"]),
+        Route("/{path:path}", spa_serve, methods=["GET"]),
+    ]
+
+    return Starlette(routes=routes, lifespan=lifespan)
+
+
+def _make_log_sse_response(request: Request, log_manager: LogManager, channel: str) -> StreamingResponse:
+    async def event_gen():
+        q = log_manager.subscribe(channel)
+        try:
+            for entry in log_manager.recent(channel, limit=120):
+                yield f"data: {json.dumps(entry, ensure_ascii=False)}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    entry = await asyncio.wait_for(q.get(), timeout=15.0)
+                    yield f"data: {json.dumps(entry, ensure_ascii=False)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            log_manager.unsubscribe(channel, q)
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

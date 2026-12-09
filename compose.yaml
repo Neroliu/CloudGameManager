@@ -1,0 +1,52 @@
+# CloudGameManager Docker Compose
+#
+#   docker compose up -d
+#   打开浏览器访问: http://localhost:5070
+#   首次使用请在页面顶部「令牌」输入下方 CGM_ACCESS_TOKEN，
+#   随后即可在「游戏商店」一键安装 OK-WW 等受支持的云游戏项目。
+
+services:
+  cloudgame-manager:
+    # 默认直接拉取 GitHub Actions 构建并推送到 GHCR 的镜像：
+    image: ghcr.io/neroliu/cloudgamemanager:${CGM_IMAGE_TAG:-latest}
+    # 如需本地源码构建，取消下面两行注释并注释掉上面一行：
+    # build: .
+    # image: cloudgame-manager:local
+    container_name: cloudgame-manager
+    restart: unless-stopped
+    shm_size: "1gb"
+    ports:
+      - "5070:5070"
+    environment:
+      TZ: "Asia/Shanghai"
+      CGM_HOST: "0.0.0.0"
+      CGM_PORT: "5070"
+      # 暴露到局域网/公网前务必修改为强随机令牌；留空则关闭鉴权
+      CGM_ACCESS_TOKEN: "change-me"
+      CGM_DATA_DIR: "/app/data"
+      CGM_LOG_LEVEL: "INFO"
+      CGM_BROWSER_HEADLESS: "true"
+      CGM_BROWSER_CDP_PORT: "9222"
+      # 空闲自动关闭共享无头浏览器释放内存（秒）；0 表示常驻不自动关闭
+      CGM_BROWSER_IDLE_TIMEOUT: "300"
+      # 可选：为容器内安装/访问云游戏配置代理
+      # HTTP_PROXY: "http://172.17.0.1:7890"
+      # HTTPS_PROXY: "http://172.17.0.1:7890"
+    volumes:
+      # 单卷持久化：Manager 配置、轮转日志、共享浏览器登录态 Profile、已安装游戏仓库与独立虚拟环境
+      - cgm-data:/app/data
+      # 可选：挂载宿主机已有 ok-wuthering-waves 源码，以便在网页后台使用「关联本地目录」模式调试
+      # - ../okww/ok-wuthering-waves:/host-repos/ok-wuthering-waves
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5070/api/health', timeout=5).status == 200 else 1)"
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
+
+volumes:
+  cgm-data:

@@ -1,0 +1,405 @@
+"""Subprocess lifecycle manager for installed cloud-game backends."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import signal
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+import psutil
+
+from cloudgame_manager.browser_hub import BrowserHub
+from cloudgame_manager.catalog import GameCatalog
+from cloudgame_manager.config import ManagerConfig
+from cloudgame_manager.installer import resolve_venv_python
+from cloudgame_manager.logging_setup import LogManager
+from cloudgame_manager.models import GameInstanceRecord
+from cloudgame_manager.storage import InstanceStore, SettingsStore
+
+logger = logging.getLogger("cloudgame_manager.process")
+
+
+class ProcessManagerError(RuntimeError):
+    """Error raised during game process lifecycle operations."""
+
+
+@dataclass
+class _ManagedProc:
+    game_id: str
+    process: asyncio.subprocess.Process
+    started_at: float
+    stdout_task: asyncio.Task[None] | None = None
+    stderr_task: asyncio.Task[None] | None = None
+    healthy: bool = False
+    last_error: str = ""
+    restart_attempts: int = 0
+    intentional_stop: bool = False
+
+
+class ProcessManager:
+    """Manages child processes, health checks, resource stats, and log piping per game."""
+
+    def __init__(
+        self,
+        config: ManagerConfig,
+        catalog: GameCatalog,
+        settings_store: SettingsStore,
+        instance_store: InstanceStore,
+        browser_hub: BrowserHub,
+        log_manager: LogManager,
+    ):
+        self.config = config
+        self.catalog = catalog
+        self.settings_store = settings_store
+        self.instance_store = instance_store
+        self.browser_hub = browser_hub
+        self.log_manager = log_manager
+
+        self._procs: dict[str, _ManagedProc] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._monitor_task: asyncio.Task[None] | None = None
+        self._stopping = False
+
+    def _lock_for(self, game_id: str) -> asyncio.Lock:
+        lock = self._locks.get(game_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[game_id] = lock
+        return lock
+
+    def game_channel(self, game_id: str) -> str:
+        return f"game:{game_id}"
+
+    def get_upstream_endpoint(self, game_id: str) -> tuple[str, str | None]:
+        """Return (base_url, uds_path_or_none) for transport-agnostic HTTP forwarding."""
+        instance = self.instance_store.get(game_id)
+        if instance is None:
+            raise ProcessManagerError(f"游戏 {game_id} 未安装")
+        if instance.transport == "uds" and instance.uds_path:
+            return "http://localhost", instance.uds_path
+        return f"http://127.0.0.1:{instance.port}", None
+
+    def _resolve_repo_dir(self, instance: GameInstanceRecord) -> Path:
+        if instance.install_mode == "local" and instance.local_source_path:
+            return Path(instance.local_source_path).resolve()
+        return self.config.game_dir(instance.game_id) / "repo"
+
+    def start_background_monitor(self) -> None:
+        if self._monitor_task is None or self._monitor_task.done():
+            self._stopping = False
+            self._monitor_task = asyncio.create_task(self._monitor_loop(), name="ProcessManagerMonitor")
+
+    async def start_auto_start_games(self) -> None:
+        for rec in self.instance_store.list_all():
+            if rec.internal_token:
+                self.log_manager.register_secret(rec.internal_token)
+            if rec.installed and rec.auto_start:
+                logger.info("Auto-starting game backend: %s", rec.game_id)
+                try:
+                    await self.start(rec.game_id)
+                except Exception as err:
+                    logger.error("Failed to auto-start %s: %s", rec.game_id, err)
+
+    async def shutdown_all(self) -> None:
+        self._stopping = True
+        if self._monitor_task is not None:
+            self._monitor_task.cancel()
+            try:
+                await self._monitor_task
+            except asyncio.CancelledError:
+                pass
+            self._monitor_task = None
+        for game_id in list(self._procs.keys()):
+            try:
+                await self.stop(game_id)
+            except Exception as err:
+                logger.warning("Error stopping %s during shutdown: %s", game_id, err)
+
+    async def _probe_health(self, instance: GameInstanceRecord) -> bool:
+        adapter = self.catalog.get(instance.game_id)
+        health_path = adapter.spec.health_path if adapter else "/api/health"
+        base_url, uds_path = self.get_upstream_endpoint(instance.game_id)
+        transport = httpx.AsyncHTTPTransport(uds=uds_path) if uds_path else None
+        try:
+            async with httpx.AsyncClient(transport=transport, timeout=2.5) as client:
+                resp = await client.get(f"{base_url}{health_path}")
+                return 200 <= resp.status_code < 400
+        except Exception:
+            return False
+
+    async def _pipe_output(self, game_id: str, stream: asyncio.StreamReader | None, stream_name: str) -> None:
+        if stream is None:
+            return
+        log_file = self.config.game_dir(game_id) / "logs" / "process.log"
+        channel = self.game_channel(game_id)
+        while True:
+            raw = await stream.readline()
+            if not raw:
+                break
+            text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            if text:
+                lvl = "WARNING" if stream_name == "stderr" else "INFO"
+                self.log_manager.write_channel_line(
+                    channel,
+                    text,
+                    level=lvl,
+                    logger_name=f"game.{game_id}.{stream_name}",
+                    file_path=log_file,
+                )
+
+    async def _monitor_loop(self) -> None:
+        while not self._stopping:
+            try:
+                await asyncio.sleep(10.0)
+                for game_id, mp in list(self._procs.items()):
+                    instance = self.instance_store.get(game_id)
+                    if instance is None:
+                        continue
+                    alive = mp.process.returncode is None
+                    if alive:
+                        mp.healthy = await self._probe_health(instance)
+                    else:
+                        mp.healthy = False
+                        if not mp.intentional_stop and instance.auto_restart and not self._stopping:
+                            mp.restart_attempts += 1
+                            if mp.restart_attempts <= 5:
+                                logger.warning(
+                                    "Game %s exited unexpectedly (rc=%s); auto-restarting (attempt %d)",
+                                    game_id,
+                                    mp.process.returncode,
+                                    mp.restart_attempts,
+                                )
+                                try:
+                                    await self.start(game_id)
+                                except Exception as err:
+                                    logger.error("Auto-restart failed for %s: %s", game_id, err)
+            except asyncio.CancelledError:
+                break
+            except Exception as err:
+                logger.debug("Process monitor error: %s", err)
+
+    async def start(self, game_id: str, *, wait_healthy_sec: float = 30.0) -> dict[str, Any]:
+        adapter = self.catalog.get(game_id)
+        if adapter is None:
+            raise ProcessManagerError(f"不支持的游戏项目: {game_id}")
+        instance = self.instance_store.get(game_id)
+        if instance is None or not instance.installed:
+            raise ProcessManagerError(f"游戏 {game_id} 尚未安装")
+
+        async with self._lock_for(game_id):
+            existing = self._procs.get(game_id)
+            if existing is not None and existing.process.returncode is None:
+                existing.healthy = await self._probe_health(instance)
+                return self.get_status(game_id)
+
+            game_dir = self.config.game_dir(game_id)
+            repo_dir = self._resolve_repo_dir(instance)
+            if not repo_dir.is_dir():
+                raise ProcessManagerError(f"源码目录不存在: {repo_dir}")
+
+            venv_python = resolve_venv_python(game_dir / "venv")
+            if not venv_python.is_file():
+                raise ProcessManagerError(f"虚拟环境不存在，请先安装或重装 {game_id}: {venv_python}")
+
+            if instance.internal_token:
+                self.log_manager.register_secret(instance.internal_token)
+
+            cmd = adapter.build_launch_command(
+                instance=instance,
+                game_dir=game_dir,
+                repo_dir=repo_dir,
+                venv_python=venv_python,
+            )
+            env = adapter.build_launch_env(
+                instance=instance,
+                game_dir=game_dir,
+                repo_dir=repo_dir,
+                settings=self.settings_store.get(),
+                browser_cdp_url=self.browser_hub.cdp_url,
+                browser_profiles_dir=self.config.browser_profiles_dir,
+            )
+
+            logger.info("Starting game backend %s on port %d", game_id, instance.port)
+            kwargs: dict[str, Any] = {
+                "cwd": str(repo_dir),
+                "env": env,
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.PIPE,
+            }
+            if sys.platform != "win32":
+                kwargs["start_new_session"] = True
+
+            proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
+            mp = _ManagedProc(game_id=game_id, process=proc, started_at=time.monotonic())
+            mp.stdout_task = asyncio.create_task(self._pipe_output(game_id, proc.stdout, "stdout"))
+            mp.stderr_task = asyncio.create_task(self._pipe_output(game_id, proc.stderr, "stderr"))
+            self._procs[game_id] = mp
+
+            deadline = time.monotonic() + wait_healthy_sec
+            while time.monotonic() < deadline:
+                if proc.returncode is not None:
+                    mp.last_error = f"进程启动后提前退出 (exit_code={proc.returncode})"
+                    logger.error("Game %s exited early with code %s", game_id, proc.returncode)
+                    raise ProcessManagerError(mp.last_error)
+                if await self._probe_health(instance):
+                    mp.healthy = True
+                    mp.restart_attempts = 0
+                    logger.info("Game %s is healthy on 127.0.0.1:%d (pid=%d)", game_id, instance.port, proc.pid)
+                    return self.get_status(game_id)
+                await asyncio.sleep(0.3)
+
+            logger.warning("Game %s started (pid=%d) but health check did not pass within %.1fs", game_id, proc.pid, wait_healthy_sec)
+            return self.get_status(game_id)
+
+    async def stop(self, game_id: str) -> dict[str, Any]:
+        async with self._lock_for(game_id):
+            mp = self._procs.get(game_id)
+            if mp is None:
+                return self.get_status(game_id)
+            mp.intentional_stop = True
+            proc = mp.process
+            if proc.returncode is None:
+                logger.info("Stopping game backend %s (pid=%d)", game_id, proc.pid)
+                try:
+                    if sys.platform != "win32":
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    else:
+                        proc.terminate()
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=8.0)
+                except asyncio.TimeoutError:
+                    logger.warning("Force killing game backend %s (pid=%d)", game_id, proc.pid)
+                    try:
+                        if sys.platform != "win32":
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        else:
+                            proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=3.0)
+                    except Exception:
+                        pass
+
+            for t in (mp.stdout_task, mp.stderr_task):
+                if t is not None and not t.done():
+                    t.cancel()
+            mp.healthy = False
+            self._procs.pop(game_id, None)
+            return self.get_status(game_id)
+
+    async def restart(self, game_id: str) -> dict[str, Any]:
+        await self.stop(game_id)
+        return await self.start(game_id)
+
+    async def ensure_running(self, game_id: str, *, allow_wake: bool = True) -> GameInstanceRecord:
+        instance = self.instance_store.get(game_id)
+        if instance is None or not instance.installed:
+            raise ProcessManagerError(f"游戏 {game_id} 未安装")
+        mp = self._procs.get(game_id)
+        if mp is not None and mp.process.returncode is None:
+            if mp.healthy or await self._probe_health(instance):
+                mp.healthy = True
+                return instance
+        if allow_wake and instance.auto_wake:
+            await self.start(game_id)
+            return instance
+        raise ProcessManagerError(f"游戏 {game_id} 未运行")
+
+    def is_running(self, game_id: str) -> bool:
+        mp = self._procs.get(game_id)
+        return mp is not None and mp.process.returncode is None
+
+    def _collect_metrics(self, mp: _ManagedProc) -> dict[str, Any]:
+        if mp.process.returncode is not None:
+            return {"pid": None, "process_count": 0, "memory_mb": 0.0, "cpu_percent": 0.0}
+        try:
+            root = psutil.Process(mp.process.pid)
+            all_procs = [root, *root.children(recursive=True)]
+            rss = 0
+            cpu = 0.0
+            for p in all_procs:
+                try:
+                    rss += p.memory_info().rss
+                    cpu += p.cpu_percent(interval=None)
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+            return {
+                "pid": mp.process.pid,
+                "process_count": len(all_procs),
+                "memory_mb": round(rss / (1024 * 1024), 1),
+                "cpu_percent": round(cpu, 1),
+            }
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return {"pid": mp.process.pid, "process_count": 0, "memory_mb": 0.0, "cpu_percent": 0.0}
+
+    def get_status(self, game_id: str) -> dict[str, Any]:
+        instance = self.instance_store.get(game_id)
+        if instance is None or not instance.installed:
+            return {
+                "game_id": game_id,
+                "installed": False,
+                "state": "not_installed",
+                "running": False,
+                "healthy": False,
+                "pid": None,
+                "port": None,
+                "memory_mb": 0.0,
+                "cpu_percent": 0.0,
+                "uptime_seconds": 0.0,
+                "last_error": "",
+            }
+        mp = self._procs.get(game_id)
+        if mp is None:
+            return {
+                "game_id": game_id,
+                "installed": True,
+                "state": "stopped",
+                "running": False,
+                "healthy": False,
+                "pid": None,
+                "port": instance.port,
+                "memory_mb": 0.0,
+                "cpu_percent": 0.0,
+                "uptime_seconds": 0.0,
+                "last_error": "",
+            }
+        alive = mp.process.returncode is None
+        metrics = self._collect_metrics(mp) if alive else {
+            "pid": None,
+            "process_count": 0,
+            "memory_mb": 0.0,
+            "cpu_percent": 0.0,
+        }
+        if alive:
+            state = "running" if mp.healthy else "starting"
+            uptime = round(time.monotonic() - mp.started_at, 1)
+        else:
+            state = "error" if (mp.process.returncode not in (0, None) and not mp.intentional_stop) else "stopped"
+            uptime = 0.0
+        return {
+            "game_id": game_id,
+            "installed": True,
+            "state": state,
+            "running": alive,
+            "healthy": alive and mp.healthy,
+            "port": instance.port,
+            "uptime_seconds": uptime,
+            "last_error": mp.last_error,
+            "exit_code": mp.process.returncode,
+            **metrics,
+        }
