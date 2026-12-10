@@ -192,3 +192,76 @@ async def test_bgi_execute_queued_task_and_abort():
 
         await adapter.abort_running_task(client=client, base_url="http://127.0.0.1:15078", instance=instance)
         assert seen_requests[-1][1] == "/api/task/stop"
+
+
+def test_bgi_release_download_script_uses_safe_tar_extract_and_cleanup(tmp_path: Path):
+    import subprocess
+    import sys
+    import tarfile
+
+    from cloudgame_manager.catalog.bgi import _build_release_download_script
+
+    archive = tmp_path / "bgi-headless-linux-x64.tar.gz"
+    src_exe = tmp_path / "BetterGI.Headless"
+    src_exe.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    with tarfile.open(archive, "w:gz") as tf:
+        tf.add(src_exe, arcname="BetterGI.Headless")
+
+    dest_dir = tmp_path / "extracted"
+    script = _build_release_download_script(archive.as_uri(), dest_dir)
+    assert "filter='data'" in script
+    assert "finally:" in script
+
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+    assert "BetterGI Headless ready" in proc.stdout
+    extracted_exe = dest_dir / "BetterGI.Headless"
+    assert extracted_exe.is_file()
+    assert extracted_exe.stat().st_mode & 0o111
+
+
+@pytest.mark.asyncio
+async def test_bgi_reinstall_and_uninstall_clean_bin_dir(tmp_path: Path):
+    from cloudgame_manager.config import ManagerConfig
+    from cloudgame_manager.installer import GameInstaller
+    from cloudgame_manager.logging_setup import LogManager
+    from cloudgame_manager.storage import InstanceStore, SettingsStore
+
+    cfg = ManagerConfig(data_dir=tmp_path / "data")
+    cfg.ensure_dirs()
+    log_mgr = LogManager(cfg)
+    settings_store = SettingsStore(cfg)
+    instance_store = InstanceStore(cfg)
+    catalog = GameCatalog()
+    installer = GameInstaller(cfg, catalog, settings_store, instance_store, log_mgr)
+
+    local_repo = tmp_path / "bgi-repo"
+    local_repo.mkdir()
+    game_dir = cfg.game_dir("bgi")
+    stale_bin = game_dir / "bin" / "stale.dll"
+    stale_bin.parent.mkdir(parents=True)
+    stale_bin.write_bytes(b"stale")
+    user_file = game_dir / "userdata" / "config.json"
+    user_file.parent.mkdir(parents=True)
+    user_file.write_text("{}", encoding="utf-8")
+
+    job = installer.start_install(
+        "bgi",
+        install_mode="local",
+        local_source_path=str(local_repo),
+        skip_deps=True,
+        reinstall=True,
+    )
+    res = await installer.wait_for_job(job.job_id)
+    assert res.status == "succeeded", res.error
+    assert not stale_bin.exists()
+    assert not (game_dir / "venv").exists()
+    assert user_file.is_file()
+
+    # Now create a binary again and uninstall with keep_data=True -> bin removed, userdata kept
+    new_bin = game_dir / "bin" / "BetterGI.Headless"
+    new_bin.write_bytes(b"bin")
+    u_job = installer.start_uninstall("bgi", keep_data=True)
+    u_res = await installer.wait_for_job(u_job.job_id)
+    assert u_res.status == "succeeded", u_res.error
+    assert not (game_dir / "bin").exists()
+    assert user_file.is_file()

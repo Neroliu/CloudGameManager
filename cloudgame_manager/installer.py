@@ -377,6 +377,10 @@ class GameInstaller:
                 if reinstall and venv_dir.exists():
                     self._emit_job_log(job, f"重装模式：清理旧虚拟环境 {venv_dir}")
                     shutil.rmtree(venv_dir, ignore_errors=True)
+                bin_dir = game_dir / "bin"
+                if reinstall and adapter.spec.runtime_type != "python" and bin_dir.exists():
+                    self._emit_job_log(job, f"重装模式：清理旧运行时目录 {bin_dir}")
+                    shutil.rmtree(bin_dir, ignore_errors=True)
 
                 # Step 1: Prepare source code
                 if install_mode == "local":
@@ -651,6 +655,9 @@ class GameInstaller:
                 venv_dir = game_dir / "venv"
                 if venv_dir.exists():
                     shutil.rmtree(venv_dir, ignore_errors=True)
+                bin_dir = game_dir / "bin"
+                if bin_dir.exists():
+                    shutil.rmtree(bin_dir, ignore_errors=True)
                 if existing.install_mode != "local":
                     repo_dir = game_dir / "repo"
                     if repo_dir.exists():
