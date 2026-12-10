@@ -36,8 +36,11 @@ def test_bgi_dual_mode_install_dotnet_source_vs_release_download(tmp_path: Path)
     csproj.parent.mkdir(parents=True)
     csproj.write_text("<Project />", encoding="utf-8")
 
-    # Mode 1: dotnet SDK available -> dotnet publish from source
-    with patch("cloudgame_manager.catalog.bgi.shutil.which", return_value="/usr/local/bin/dotnet"):
+    # Mode 1: .NET 10 SDK available -> dotnet publish from source
+    with (
+        patch("cloudgame_manager.catalog.bgi.shutil.which", return_value="/usr/local/bin/dotnet"),
+        patch("cloudgame_manager.catalog.bgi._has_dotnet10_sdk", return_value=True),
+    ):
         steps = adapter.build_runtime_install_commands(
             game_dir=game_dir,
             repo_dir=repo_dir,
@@ -50,8 +53,25 @@ def test_bgi_dual_mode_install_dotnet_source_vs_release_download(tmp_path: Path)
     assert cmd[:3] == ["/usr/local/bin/dotnet", "publish", str(csproj)]
     assert str(game_dir / "bin") in cmd
 
-    # Mode 2: no dotnet SDK -> download self-contained GitHub release archive (with mirror prefix)
-    with patch("cloudgame_manager.catalog.bgi.shutil.which", return_value=None):
+    # Mode 2a: dotnet exists but NOT .NET 10 SDK (e.g. .NET 8 or runtime-only) -> fallback to release download
+    with (
+        patch("cloudgame_manager.catalog.bgi.shutil.which", return_value="/usr/local/bin/dotnet"),
+        patch("cloudgame_manager.catalog.bgi._has_dotnet10_sdk", return_value=False),
+        patch("cloudgame_manager.catalog.bgi._detect_linux_arch", return_value="x64"),
+    ):
+        steps_fallback = adapter.build_runtime_install_commands(
+            game_dir=game_dir,
+            repo_dir=repo_dir,
+            venv_python=game_dir / "venv" / "bin" / "python",
+            use_uv=True,
+        )
+    assert "预构建" in steps_fallback[0][0]
+
+    # Mode 2b: no dotnet SDK -> download self-contained GitHub release archive (with mirror prefix)
+    with (
+        patch("cloudgame_manager.catalog.bgi.shutil.which", return_value=None),
+        patch("cloudgame_manager.catalog.bgi._detect_linux_arch", return_value="x64"),
+    ):
         steps = adapter.build_runtime_install_commands(
             game_dir=game_dir,
             repo_dir=repo_dir,
@@ -64,6 +84,20 @@ def test_bgi_dual_mode_install_dotnet_source_vs_release_download(tmp_path: Path)
     assert "预构建" in label
     assert cmd[1] == "-c"
     assert "https://ghproxy.example/https://github.com/Neroliu/better-genshin-impact/releases/download/headless-latest/" in cmd[2]
+
+    # Unsupported arm64 without BGI_RELEASE_ARCHIVE_URL raises clear error
+    with (
+        patch("cloudgame_manager.catalog.bgi.shutil.which", return_value=None),
+        patch("cloudgame_manager.catalog.bgi._detect_linux_arch", return_value="arm64"),
+        patch.dict("os.environ", {"BGI_RELEASE_ARCHIVE_URL": ""}, clear=False),
+    ):
+        with pytest.raises(RuntimeError, match="linux-x64"):
+            adapter.build_runtime_install_commands(
+                game_dir=game_dir,
+                repo_dir=repo_dir,
+                venv_python=game_dir / "venv" / "bin" / "python",
+                use_uv=True,
+            )
 
 
 def test_bgi_launch_command_and_env(tmp_path: Path):
@@ -102,10 +136,33 @@ def test_bgi_launch_command_and_env(tmp_path: Path):
     assert "--port" in cmd and "15078" in cmd
     assert "--no-scheduler" in cmd
 
-    # Fallback to dotnet + dll when native exe absent
-    native_exe.unlink()
+    # Framework-dependent publish (native_exe + dll WITHOUT libhostfxr.so) prefers `dotnet <dll>`
     dll = game_dir / "bin" / "BetterGI.Headless.dll"
     dll.write_bytes(b"dll")
+    with patch("cloudgame_manager.catalog.bgi.shutil.which", return_value="/usr/local/bin/dotnet"):
+        cmd_fd = adapter.build_launch_command(
+            instance=instance,
+            game_dir=game_dir,
+            repo_dir=repo_dir,
+            venv_python=game_dir / "venv" / "bin" / "python",
+        )
+    assert cmd_fd[:2] == ["/usr/local/bin/dotnet", str(dll)]
+
+    # Self-contained publish (with libhostfxr.so) prefers native_exe directly
+    (game_dir / "bin" / "libhostfxr.so").write_bytes(b"so")
+    cmd_sc = adapter.build_launch_command(
+        instance=instance,
+        game_dir=game_dir,
+        repo_dir=repo_dir,
+        venv_python=game_dir / "venv" / "bin" / "python",
+    )
+    assert cmd_sc[0] == str(native_exe)
+    assert adapter.requires_repo_dir(instance=instance, game_dir=game_dir, repo_dir=repo_dir) is False
+    assert adapter.resolve_launch_cwd(instance=instance, game_dir=game_dir, repo_dir=repo_dir) == game_dir / "bin"
+
+    # Fallback to dotnet + dll when native exe absent
+    native_exe.unlink()
+    (game_dir / "bin" / "libhostfxr.so").unlink()
     with patch("cloudgame_manager.catalog.bgi.shutil.which", return_value="/usr/local/bin/dotnet"):
         cmd_dll = adapter.build_launch_command(
             instance=instance,
@@ -121,6 +178,7 @@ def test_bgi_launch_command_and_env(tmp_path: Path):
         browser_path="/usr/bin/chromium",
         https_proxy="http://127.0.0.1:7890",
     )
+    instance.extra_env["BGI_ACCESS_TOKEN"] = "hijacked-token"
     env = adapter.build_launch_env(
         instance=instance,
         game_dir=game_dir,
@@ -130,12 +188,26 @@ def test_bgi_launch_command_and_env(tmp_path: Path):
         browser_profiles_dir=profiles_dir,
     )
     assert env["BGI_PORT"] == "15078"
-    assert env["BGI_ACCESS_TOKEN"] == "bgi-secret"
+    assert env["BGI_ACCESS_TOKEN"] == "bgi-secret"  # protected from extra_env override
     assert env["BGI_CDP_URL"] == "http://127.0.0.1:9222"
     assert env["CGM_BROWSER_CDP_URL"] == "http://127.0.0.1:9222"
     assert env["BGI_NO_SCHEDULER"] == "true"
     assert env["BGI_CUSTOM_FLAG"] == "1"
     assert env["HTTPS_PROXY"] == "http://127.0.0.1:7890"
+    assert "127.0.0.1" in env["NO_PROXY"] and "localhost" in env["no_proxy"]
+
+    # Exclusive mode explicitly sets empty CDP env vars
+    instance.browser_mode = "exclusive"
+    env_excl = adapter.build_launch_env(
+        instance=instance,
+        game_dir=game_dir,
+        repo_dir=repo_dir,
+        settings=settings,
+        browser_cdp_url="http://127.0.0.1:9222",
+        browser_profiles_dir=profiles_dir,
+    )
+    assert env_excl["BGI_CDP_URL"] == ""
+    assert env_excl["CGM_BROWSER_CDP_URL"] == ""
 
 
 @pytest.mark.asyncio
@@ -156,13 +228,15 @@ async def test_bgi_execute_queued_task_and_abort():
 
         if request.url.path == "/api/task/run":
             return httpx.Response(200, json={"success": True, "message": "ok", "data": {"run_id": "r1"}})
+        if request.url.path == "/api/task/single":
+            return httpx.Response(200, json={"success": True, "message": "ok", "data": {"run_id": "r2"}})
         if request.url.path == "/api/task/status":
             poll_count += 1
             if poll_count == 1:
-                return httpx.Response(200, json={"success": True, "data": {"running": True, "current_task": "one_dragon"}})
+                return httpx.Response(200, json={"success": True, "data": {"running": True, "run_id": "r1", "current_task": "one_dragon"}})
             return httpx.Response(
                 200,
-                json={"success": True, "data": {"running": False, "last_exit_code": 0, "last_task": "one_dragon"}},
+                json={"success": True, "data": {"running": False, "run_id": "r1", "last_exit_code": 0, "last_task": "one_dragon"}},
             )
         if request.url.path == "/api/task/stop":
             return httpx.Response(200, json={"success": True, "message": "stopped"})
@@ -190,8 +264,40 @@ async def test_bgi_execute_queued_task_and_abort():
         assert seen_requests[0][2]["account_tag"] == "acc1"
         assert seen_requests[0][2]["tasks"] == ["one_dragon"]
 
+        # Verify single_task passes one_dragon_config
+        single_task = QueuedTask(
+            task_id="t2",
+            game_id="bgi",
+            kind="single_task",
+            account_tag="acc1",
+            payload={"task": "one_dragon", "one_dragon_config": "main_cfg", "poll_interval": 0.01},
+        )
+        # Keep status aligned with r2
         await adapter.abort_running_task(client=client, base_url="http://127.0.0.1:15078", instance=instance)
-        assert seen_requests[-1][1] == "/api/task/stop"
+        assert any(path == "/api/task/stop" for _, path, _ in seen_requests)
+        assert seen_requests[-1][1] == "/api/task/status"
+
+        # Confirm single_task payload builds one_dragon_config
+        poll_count = 10
+        seen_single: list[dict] = []
+
+        def single_handler(request: httpx.Request) -> httpx.Response:
+            import json as _json
+
+            if request.url.path == "/api/task/single":
+                seen_single.append(_json.loads(request.content.decode()))
+                return httpx.Response(200, json={"success": True, "data": {"run_id": "r2"}})
+            return httpx.Response(200, json={"success": True, "data": {"running": False, "run_id": "r2", "last_exit_code": 0}})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(single_handler)) as sclient:
+            await adapter.execute_queued_task(
+                client=sclient,
+                base_url="http://127.0.0.1:15078",
+                instance=instance,
+                task=single_task,
+                stop_event=asyncio.Event(),
+            )
+        assert seen_single[0]["one_dragon_config"] == "main_cfg"
 
 
 def test_bgi_release_download_script_uses_safe_tar_extract_and_cleanup(tmp_path: Path):
@@ -260,6 +366,22 @@ async def test_bgi_reinstall_and_uninstall_clean_bin_dir(tmp_path: Path):
     # Now create a binary again and uninstall with keep_data=True -> bin removed, userdata kept
     new_bin = game_dir / "bin" / "BetterGI.Headless"
     new_bin.write_bytes(b"bin")
+
+    # Verify update cleans stale bin/ files and rolls back cleanly if build fails
+    old_dll = game_dir / "bin" / "old.dll"
+    old_dll.write_bytes(b"old")
+
+    async def fail_run(job, cmd, cwd=None):
+        return 1, "simulated build failure"
+
+    installer._run_command = fail_run  # type: ignore[method-assign]
+    with patch("cloudgame_manager.catalog.bgi.shutil.which", return_value=None):
+        upd_fail = installer.start_update("bgi", skip_deps=False)
+        upd_fail_res = await installer.wait_for_job(upd_fail.job_id)
+    assert upd_fail_res.status == "failed"
+    # Rollback restored previous bin/
+    assert old_dll.is_file()
+
     u_job = installer.start_uninstall("bgi", keep_data=True)
     u_res = await installer.wait_for_job(u_job.job_id)
     assert u_res.status == "succeeded", u_res.error

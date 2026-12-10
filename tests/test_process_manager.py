@@ -111,3 +111,47 @@ HTTPServer(("127.0.0.1", port), H).serve_forever()
         assert stopped["state"] == "stopped"
     finally:
         await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_process_manager_health_timeout_raises_and_auto_restart_caps_at_5(tmp_path: Path):
+    from cloudgame_manager.process_manager import ProcessManagerError
+
+    repo_dir = tmp_path / "bad_repo"
+    repo_dir.mkdir()
+    # Process stays alive without listening on HTTP -> triggers health check timeout
+    (repo_dir / "tiny_server.py").write_text("import time; time.sleep(30)\n", encoding="utf-8")
+
+    cfg = ManagerConfig.from_env(data_dir=tmp_path / "data")
+    runtime = ManagerRuntime(cfg, catalog=GameCatalog([_DummyGameAdapter()]))
+    venv_bin = cfg.game_dir("dummy") / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    (venv_bin / "python").symlink_to(Path(sys.executable))
+
+    runtime.instance_store.upsert(
+        GameInstanceRecord(
+            game_id="dummy",
+            installed=True,
+            install_mode="local",
+            local_source_path=str(repo_dir),
+            port=_free_port(),
+            auto_restart=True,
+            internal_token="tok",
+        )
+    )
+    try:
+        with pytest.raises(ProcessManagerError, match="未通过健康检查"):
+            await runtime.process_manager.start("dummy", wait_healthy_sec=0.6)
+        assert runtime.process_manager.is_running("dummy") is False
+
+        # Now replace with an immediate-crash script and verify auto-restart caps at 5 attempts
+        (repo_dir / "tiny_server.py").write_text("import sys; sys.exit(2)\n", encoding="utf-8")
+        with pytest.raises(ProcessManagerError, match="提前退出"):
+            await runtime.process_manager.start("dummy", wait_healthy_sec=2.0)
+
+        for _ in range(8):
+            await runtime.process_manager._check_auto_restart_tick()
+        assert runtime.process_manager._restart_attempts["dummy"] == 5
+        assert "dummy" in runtime.process_manager._restart_cap_warned
+    finally:
+        await runtime.shutdown()

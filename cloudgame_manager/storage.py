@@ -49,6 +49,10 @@ class SettingsStore:
             merged = {**base.to_dict(), **raw}
             if not merged.get("browser_path") and self._config.browser_path:
                 merged["browser_path"] = self._config.browser_path
+            # Explicit CLI/env overrides take precedence over stale settings.json values
+            for key in self._config.explicit_settings_overrides:
+                if key in merged and hasattr(self._config, key):
+                    merged[key] = getattr(self._config, key)
             return ManagerSettings.from_dict(merged)
         return base
 
@@ -113,13 +117,35 @@ class InstanceStore:
                 self._save_locked()
             return existed
 
-    def allocate_port(self, preferred: int | None = None) -> int:
+    def allocate_port(self, preferred: int | None = None, *, reserved_ports: set[int] | None = None) -> int:
         with self._lock:
             used = {rec.port for rec in self._instances.values() if rec.port > 0}
+            if reserved_ports:
+                used |= {p for p in reserved_ports if p > 0}
             candidate = preferred or self._config.base_game_port
+            if candidate < 1 or candidate > 65535:
+                candidate = self._config.base_game_port
             while candidate in used:
                 candidate += 1
+                if candidate > 65535:
+                    raise ValueError("没有可用的 TCP 端口可供分配")
             return candidate
+
+    def validate_port(
+        self,
+        port: int,
+        *,
+        exclude_game_id: str = "",
+        reserved_ports: set[int] | None = None,
+    ) -> None:
+        if not isinstance(port, int) or port < 1 or port > 65535:
+            raise ValueError(f"端口 {port} 超出有效 TCP 范围 (1-65535)")
+        if reserved_ports and port in reserved_ports:
+            raise ValueError(f"端口 {port} 与 Manager 或共享浏览器 CDP 端口冲突")
+        with self._lock:
+            for rec in self._instances.values():
+                if rec.game_id != exclude_game_id and rec.port == port:
+                    raise ValueError(f"端口 {port} 已被游戏实例 {rec.game_id} 占用")
 
 
 class QueueHistoryStore:

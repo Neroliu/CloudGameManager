@@ -83,6 +83,53 @@ async def test_browser_hub_hot_reuse_switch_and_exclusive_lease(tmp_path: Path):
         assert {(p["game_id"], p["account_tag"]) for p in profiles} == {("okww", "userA"), ("okww", "userB")}
         assert await hub.delete_profile("okww", "userA") is True
         assert {(p["game_id"], p["account_tag"]) for p in hub.list_profiles()} == {("okww", "userB")}
+
+        # 7. Live cdp_url reads updated settings port when stopped
+        settings.update({"browser_cdp_port": 19444})
+        assert hub.cdp_url == "http://127.0.0.1:19444"
+
+        # 8. Viewport / launch fingerprint change invalidates hot-reuse
+        lease5 = await hub.acquire_lease(
+            game_id="okww", account_tag="userB", purpose="task", mode="cdp", viewport=(1280, 720)
+        )
+        pid5 = (await hub.get_status())["pid"]
+        await hub.release_lease(lease5.lease_id)
+
+        lease6 = await hub.acquire_lease(
+            game_id="okww", account_tag="userB", purpose="task", mode="cdp", viewport=(1920, 1080)
+        )
+        pid6 = (await hub.get_status())["pid"]
+        assert pid6 != pid5
+
+        # 9. Force stop notifies on_lease_interrupted callback
+        interrupted: list[tuple[str, str]] = []
+
+        async def on_interrupted(lease, reason):
+            interrupted.append((lease.lease_id, reason))
+
+        hub.set_lease_interrupted_callback(on_interrupted)
+        await hub.stop(force=True)
+        assert len(interrupted) == 1
+        assert interrupted[0][0] == lease6.lease_id
     finally:
         await hub.shutdown()
         lm.shutdown()
+
+
+def test_browser_hub_chromium_args_and_target_selection(tmp_path: Path):
+    from cloudgame_manager.browser_hub import build_shared_chromium_args
+
+    args = build_shared_chromium_args(cdp_port=9222, profile_dir=tmp_path / "p")
+    assert "--disable-blink-features=AutomationControlled" in args
+    assert "--force-device-scale-factor=1" in args
+    assert "--force-color-profile=srgb" in args
+    assert "--webrtc-ip-handling-policy=default" in args
+
+    # Prefer non-about:blank page target for screenshot
+    targets = [
+        {"type": "page", "url": "about:blank", "webSocketDebuggerUrl": "ws://blank"},
+        {"type": "service_worker", "url": "https://game.example/sw.js", "webSocketDebuggerUrl": "ws://sw"},
+        {"type": "page", "url": "https://cg.mihoyo.com/ys", "webSocketDebuggerUrl": "ws://game"},
+    ]
+    chosen = BrowserHub._select_screenshot_target(targets)
+    assert chosen is not None and chosen["webSocketDebuggerUrl"] == "ws://game"

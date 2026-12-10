@@ -6,13 +6,19 @@ import asyncio
 import os
 import platform
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from cloudgame_manager.catalog.base import GameAdapter, GameSpec
+from cloudgame_manager.catalog.base import (
+    GameAdapter,
+    GameSpec,
+    apply_proxy_and_extra_env,
+    resolve_effective_browser_path,
+)
 from cloudgame_manager.models import GameInstanceRecord, ManagerSettings, QueuedTask
 
 DEFAULT_RELEASE_ARCHIVE_TEMPLATE = (
@@ -36,16 +42,41 @@ def _apply_mirror(url: str, mirror_prefix: str) -> str:
     return prefix + url
 
 
+def _has_dotnet10_sdk(dotnet_bin: str) -> bool:
+    """Return True iff `dotnet --list-sdks` reports at least one .NET 10.x SDK."""
+    try:
+        proc = subprocess.run(
+            [dotnet_bin, "--list-sdks"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False
+        for line in proc.stdout.splitlines():
+            ver = line.strip().split(" ", 1)[0]
+            if ver.startswith("10."):
+                return True
+        return False
+    except Exception:
+        return False
+
+
 def _build_release_download_script(url: str, dest_dir: Path) -> str:
-    """Inline Python snippet downloading & extracting the self-contained BGI Headless archive."""
+    """Inline Python snippet downloading, verifying, and atomically swapping the BGI Headless archive."""
     return (
         "import os, shutil, tarfile, tempfile, urllib.request\n"
         f"url = {url!r}\n"
         f"dest = {str(dest_dir)!r}\n"
-        "os.makedirs(dest, exist_ok=True)\n"
+        "parent = os.path.dirname(os.path.abspath(dest))\n"
+        "os.makedirs(parent, exist_ok=True)\n"
         "tmp = tempfile.NamedTemporaryFile(suffix='.tar.gz', delete=False)\n"
         "tmp_path = tmp.name\n"
         "tmp.close()\n"
+        "staging = tempfile.mkdtemp(prefix='.bgi-bin-staging-', dir=parent)\n"
+        "backup = dest + '.bak.' + str(os.getpid())\n"
+        "swapped = False\n"
         "try:\n"
         "    print(f'Downloading BetterGI Headless release: {url}', flush=True)\n"
         "    req = urllib.request.Request(url, headers={'User-Agent': 'CloudGameManager'})\n"
@@ -54,16 +85,32 @@ def _build_release_download_script(url: str, dest_dir: Path) -> str:
         "    print('Extracting BetterGI Headless archive...', flush=True)\n"
         "    with tarfile.open(tmp_path, 'r:gz') as tf:\n"
         "        if hasattr(tarfile, 'data_filter'):\n"
-        "            tf.extractall(dest, filter='data')\n"
+        "            tf.extractall(staging, filter='data')\n"
         "        else:\n"
-        "            tf.extractall(dest)\n"
-        "    exe = os.path.join(dest, 'BetterGI.Headless')\n"
+        "            tf.extractall(staging)\n"
+        "    exe = os.path.join(staging, 'BetterGI.Headless')\n"
+        "    dll = os.path.join(staging, 'BetterGI.Headless.dll')\n"
+        "    if not os.path.isfile(exe) and not os.path.isfile(dll):\n"
+        "        raise RuntimeError('BetterGI release archive missing BetterGI.Headless executable')\n"
         "    if os.path.isfile(exe):\n"
         "        os.chmod(exe, 0o755)\n"
+        "    if os.path.exists(dest):\n"
+        "        os.replace(dest, backup)\n"
+        "    try:\n"
+        "        os.replace(staging, dest)\n"
+        "        swapped = True\n"
+        "    except Exception:\n"
+        "        if os.path.exists(backup) and not os.path.exists(dest):\n"
+        "            os.replace(backup, dest)\n"
+        "        raise\n"
+        "    if os.path.exists(backup):\n"
+        "        shutil.rmtree(backup, ignore_errors=True)\n"
         "    print(f'BetterGI Headless ready at {dest}', flush=True)\n"
         "finally:\n"
         "    if os.path.exists(tmp_path):\n"
         "        os.unlink(tmp_path)\n"
+        "    if not swapped and os.path.exists(staging):\n"
+        "        shutil.rmtree(staging, ignore_errors=True)\n"
     )
 
 
@@ -94,7 +141,9 @@ class BgiAdapter(GameAdapter):
             "shared_browser_cdp",
             "mcp",
         ],
+        sync_submodules=False,
         runtime_type="dotnet",
+        preferred_viewport=(1920, 1080),
         docs_url="https://github.com/Neroliu/better-genshin-impact",
     )
 
@@ -128,8 +177,8 @@ class BgiAdapter(GameAdapter):
         csproj = repo_dir / "BetterGenshinImpact.Headless" / "BetterGenshinImpact.Headless.csproj"
         dotnet_bin = shutil.which("dotnet")
 
-        # 双模策略 1：本机/容器已安装 dotnet SDK 且存在无头工程源码时，直接从源码发布
-        if dotnet_bin and csproj.is_file():
+        # 双模策略 1：本机/容器已安装 .NET 10 SDK 且存在无头工程源码时，直接从源码发布
+        if dotnet_bin and csproj.is_file() and _has_dotnet10_sdk(dotnet_bin):
             return [
                 (
                     "编译发布 BetterGI.Headless (.NET 10 源码构建)",
@@ -145,11 +194,15 @@ class BgiAdapter(GameAdapter):
                 )
             ]
 
-        # 双模策略 2：无 dotnet SDK 时（如轻量 CloudGameManager Docker 镜像），下载自包含 Linux Release 包
+        # 双模策略 2：无 .NET 10 SDK 时（如轻量 CloudGameManager Docker 镜像），下载自包含 Linux Release 包
         arch = _detect_linux_arch()
-        raw_url = os.environ.get("BGI_RELEASE_ARCHIVE_URL", "").strip() or DEFAULT_RELEASE_ARCHIVE_TEMPLATE.format(
-            arch=arch
-        )
+        override_url = os.environ.get("BGI_RELEASE_ARCHIVE_URL", "").strip()
+        if not override_url and arch != "x64":
+            raise RuntimeError(
+                f"BetterGI 预构建 Linux Release 仅支持 linux-x64，当前架构为 linux-{arch}；"
+                "请安装 .NET 10 SDK 从源码构建，或通过 BGI_RELEASE_ARCHIVE_URL 指定自定义构建包。"
+            )
+        raw_url = override_url or DEFAULT_RELEASE_ARCHIVE_TEMPLATE.format(arch=arch)
         effective_url = _apply_mirror(raw_url, git_mirror_prefix)
         return [
             (
@@ -157,6 +210,30 @@ class BgiAdapter(GameAdapter):
                 [sys.executable, "-c", _build_release_download_script(effective_url, bin_dir)],
             )
         ]
+
+    def requires_repo_dir(
+        self,
+        *,
+        instance: GameInstanceRecord,
+        game_dir: Path,
+        repo_dir: Path,
+    ) -> bool:
+        bin_dir = game_dir / "bin"
+        if (bin_dir / "BetterGI.Headless").is_file() or (bin_dir / "BetterGI.Headless.dll").is_file():
+            return False
+        return True
+
+    def resolve_launch_cwd(
+        self,
+        *,
+        instance: GameInstanceRecord,
+        game_dir: Path,
+        repo_dir: Path,
+    ) -> Path:
+        bin_dir = game_dir / "bin"
+        if (bin_dir / "BetterGI.Headless").is_file() or (bin_dir / "BetterGI.Headless.dll").is_file():
+            return bin_dir
+        return repo_dir
 
     def post_install(
         self,
@@ -195,13 +272,22 @@ class BgiAdapter(GameAdapter):
             "--no-scheduler",
         ]
 
-        # 优先运行自包含二进制；若为 framework-dependent 发布则通过 dotnet 运行 dll
-        if native_exe.is_file() and os.access(native_exe, os.X_OK):
+        # 仅当 bin 目录为真正自包含发布（存在 libhostfxr.so 或仅存在单文件二进制）时直接运行 apphost；
+        # framework-dependent 发布（同时有 dll 但无 libhostfxr.so）优先通过 `dotnet <dll>` 启动，避免缺少 DOTNET_ROOT 崩溃。
+        is_self_contained = (
+            native_exe.is_file()
+            and os.access(native_exe, os.X_OK)
+            and ((bin_dir / "libhostfxr.so").is_file() or not dll_path.is_file())
+        )
+        if is_self_contained:
             return [str(native_exe), *common_args]
 
         dotnet_bin = shutil.which("dotnet") or "dotnet"
         if dll_path.is_file():
             return [dotnet_bin, str(dll_path), *common_args]
+
+        if native_exe.is_file() and os.access(native_exe, os.X_OK):
+            return [str(native_exe), *common_args]
 
         # 本地开发回退：尝试直接指向源码 Debug/Release 产物
         for cfg in ("Release", "Debug"):
@@ -237,27 +323,30 @@ class BgiAdapter(GameAdapter):
                 "CGM_GAME_ID": self.spec.id,
             }
         )
-        if settings.browser_path:
-            env["BGI_BROWSER_PATH"] = settings.browser_path
+        dotnet_bin = shutil.which("dotnet")
+        if dotnet_bin and not env.get("DOTNET_ROOT"):
+            try:
+                env["DOTNET_ROOT"] = str(Path(dotnet_bin).resolve().parent)
+            except OSError:
+                pass
+
+        browser_path = resolve_effective_browser_path(settings)
+        if browser_path:
+            env["BGI_BROWSER_PATH"] = browser_path
 
         if instance.browser_mode == "cdp" and browser_cdp_url:
             env["BGI_CDP_URL"] = browser_cdp_url
             env["CGM_BROWSER_CDP_URL"] = browser_cdp_url
         else:
-            env.pop("BGI_CDP_URL", None)
-            env.pop("CGM_BROWSER_CDP_URL", None)
+            env["BGI_CDP_URL"] = ""
+            env["CGM_BROWSER_CDP_URL"] = ""
 
-        if settings.http_proxy:
-            env["HTTP_PROXY"] = settings.http_proxy
-            env["http_proxy"] = settings.http_proxy
-        if settings.https_proxy:
-            env["HTTPS_PROXY"] = settings.https_proxy
-            env["https_proxy"] = settings.https_proxy
-
-        for k, v in (instance.extra_env or {}).items():
-            if k:
-                env[str(k)] = str(v)
-        return env
+        return apply_proxy_and_extra_env(
+            env,
+            settings=settings,
+            instance=instance,
+            protected_keys={"BGI_ACCESS_TOKEN"},
+        )
 
     async def execute_queued_task(
         self,
@@ -268,9 +357,16 @@ class BgiAdapter(GameAdapter):
         task: QueuedTask,
         stop_event: asyncio.Event,
     ) -> dict[str, Any]:
-        headers = self.auth_headers(instance)
         payload = dict(task.payload or {})
         account_tag = task.account_tag or payload.get("account_tag") or "default"
+
+        if task.kind == "custom":
+            return await self._execute_custom_http_task(
+                client=client,
+                base_url=base_url,
+                instance=instance,
+                payload=payload,
+            )
 
         if task.kind == "single_task":
             task_name = payload.get("task") or (payload.get("tasks") or ["one_dragon"])[0]
@@ -280,24 +376,11 @@ class BgiAdapter(GameAdapter):
                 "exit_browser_after": bool(payload.get("exit_browser_after", True)),
                 "notify": bool(payload.get("notify", False)),
             }
+            if payload.get("one_dragon_config"):
+                body["one_dragon_config"] = str(payload["one_dragon_config"])
             if payload.get("parameters"):
                 body["parameters"] = payload["parameters"]
-            start_resp = await client.post(f"{base_url}/api/task/single", json=body, headers=headers, timeout=30.0)
-        elif task.kind == "custom":
-            method = str(payload.get("method", "POST")).upper()
-            path = "/" + str(payload.get("path", "/api/task/run")).lstrip("/")
-            req_body = payload.get("body")
-            resp = await client.request(method, f"{base_url}{path}", json=req_body, headers=headers, timeout=60.0)
-            data = (
-                resp.json()
-                if resp.headers.get("content-type", "").startswith("application/json")
-                else {"text": resp.text}
-            )
-            if resp.status_code >= 400:
-                raise RuntimeError(
-                    data.get("message", f"HTTP {resp.status_code}") if isinstance(data, dict) else str(data)
-                )
-            return data
+            start_path = "/api/task/single"
         else:
             body = {
                 "account_tag": account_tag,
@@ -312,34 +395,18 @@ class BgiAdapter(GameAdapter):
                 body["one_dragon_config"] = str(payload["one_dragon_config"])
             if payload.get("parameters"):
                 body["parameters"] = payload["parameters"]
-            start_resp = await client.post(f"{base_url}/api/task/run", json=body, headers=headers, timeout=30.0)
+            start_path = "/api/task/run"
 
-        start_json = start_resp.json()
-        if start_resp.status_code >= 400 or not start_json.get("success", False):
-            raise RuntimeError(start_json.get("message") or f"启动 BetterGI 任务失败 (HTTP {start_resp.status_code})")
-
-        poll_interval = float(payload.get("poll_interval", 2.0))
-        last_status: dict[str, Any] = start_json.get("data") or {}
-        while True:
-            if stop_event.is_set():
-                await self.abort_running_task(client=client, base_url=base_url, instance=instance)
-                return {"aborted": True, "status": last_status}
-            await asyncio.sleep(poll_interval)
-            if stop_event.is_set():
-                await self.abort_running_task(client=client, base_url=base_url, instance=instance)
-                return {"aborted": True, "status": last_status}
-
-            st_resp = await client.get(f"{base_url}/api/task/status", headers=headers, timeout=15.0)
-            st_json = st_resp.json()
-            data = st_json.get("data") if isinstance(st_json, dict) else {}
-            if isinstance(data, dict):
-                last_status = data
-                if not data.get("running", False):
-                    err_msg = data.get("last_error") or data.get("error")
-                    exit_code = data.get("last_exit_code")
-                    if exit_code not in (None, 0) or err_msg:
-                        raise RuntimeError(str(err_msg or f"BetterGI 任务执行失败 (exit_code={exit_code})"))
-                    return data
+        return await self._dispatch_and_poll_http_task(
+            client=client,
+            base_url=base_url,
+            instance=instance,
+            payload=payload,
+            stop_event=stop_event,
+            start_path=start_path,
+            start_body=body,
+            error_prefix="BetterGI 任务执行失败",
+        )
 
     async def abort_running_task(
         self,
@@ -348,8 +415,4 @@ class BgiAdapter(GameAdapter):
         base_url: str,
         instance: GameInstanceRecord,
     ) -> None:
-        headers = self.auth_headers(instance)
-        try:
-            await client.post(f"{base_url}/api/task/stop", json={}, headers=headers, timeout=10.0)
-        except Exception:
-            pass
+        await self._abort_http_task(client=client, base_url=base_url, instance=instance)

@@ -36,6 +36,7 @@ const installForm = reactive({
 
 const configForm = reactive({
   port: 15074,
+  repo_url: '',
   branch: 'main',
   browser_mode: 'cdp' as 'cdp' | 'exclusive',
   auto_start: false,
@@ -110,6 +111,7 @@ function openConfigModal(game: GameView) {
   if (!game.instance) return
   configModalGame.value = game
   configForm.port = game.instance.port
+  configForm.repo_url = game.instance.repo_url || game.spec.default_repo_url
   configForm.branch = game.instance.branch
   configForm.browser_mode = game.instance.browser_mode
   configForm.auto_start = game.instance.auto_start
@@ -137,7 +139,8 @@ async function saveConfig() {
       method: 'PUT',
       body: {
         port: configForm.port,
-        branch: configForm.branch,
+        repo_url: configForm.repo_url.trim(),
+        branch: configForm.branch.trim(),
         browser_mode: configForm.browser_mode,
         auto_start: configForm.auto_start,
         auto_restart: configForm.auto_restart,
@@ -175,7 +178,7 @@ function openNativeConsole(url: string) {
       <div>
         <h2 class="text-base font-semibold">支持的云游戏项目目录</h2>
         <p class="mt-0.5 text-xs text-muted">
-          每个项目使用独立 Python 虚拟环境隔离依赖，并接入共享无头浏览器中心与全局任务队列。
+          每个项目使用独立运行时环境（Python 虚拟环境或原生 .NET/二进制目录）隔离依赖，并接入共享无头浏览器中心与全局任务队列。
         </p>
       </div>
     </div>
@@ -431,6 +434,17 @@ function openNativeConsole(url: string) {
           </div>
         </div>
 
+        <div class="grid grid-cols-3 gap-3">
+          <div class="col-span-2">
+            <label class="mb-1 block text-xs text-muted">Git 仓库地址</label>
+            <input v-model="configForm.repo_url" class="input-field font-mono text-xs" />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs text-muted">分支</label>
+            <input v-model="configForm.branch" class="input-field font-mono text-xs" />
+          </div>
+        </div>
+
         <div class="flex flex-wrap gap-4 text-xs">
           <label class="inline-flex items-center gap-2 cursor-pointer">
             <input v-model="configForm.auto_start" type="checkbox" class="accent-sky-500" /> 开机自启
@@ -476,7 +490,7 @@ function openNativeConsole(url: string) {
     >
       <div class="surface-card w-full max-w-md rounded-2xl p-5 shadow-2xl space-y-4">
         <h3 class="text-base font-semibold text-rose-400">确认卸载 {{ uninstallTarget.spec.name }}？</h3>
-        <p class="text-xs text-muted">将停止运行中的进程并移除独立虚拟环境与托管源码。</p>
+        <p class="text-xs text-muted">将停止运行中的进程并移除独立运行时环境（venv / bin）与托管源码。</p>
         <label class="inline-flex items-center gap-2 text-xs cursor-pointer">
           <input v-model="keepDataOnUninstall" type="checkbox" class="accent-sky-500" />
           保留配置、日志与浏览器登录态 Profile（推荐）

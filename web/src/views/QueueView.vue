@@ -61,7 +61,7 @@ async function submitEnqueue() {
       .map((s) => s.trim())
       .filter(Boolean)
   } else if (enqueueForm.kind === 'single_task') {
-    payload.task = enqueueForm.tasks_text.trim() || 'DailyTask'
+    payload.task = enqueueForm.tasks_text.trim() || DEFAULT_TASK_BY_GAME[enqueueForm.game_id] || 'DailyTask'
   }
   try {
     const res = await apiRequest('/api/queue/tasks', {

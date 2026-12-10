@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from cloudgame_manager.catalog import GameCatalog
-from cloudgame_manager.config import ManagerConfig
+from cloudgame_manager.config import ManagerConfig, sanitize_account_tag
 from cloudgame_manager.logging_setup import LogManager
 from cloudgame_manager.models import GameInstanceRecord, JobRecord, utc_now_iso
 from cloudgame_manager.storage import InstanceStore, SettingsStore
@@ -38,6 +38,25 @@ def apply_git_mirror(repo_url: str, mirror_prefix: str) -> str:
     if not prefix.endswith("/"):
         prefix += "/"
     return prefix + repo_url
+
+
+def _git_mirror_config_args(mirror_prefix: str) -> list[str]:
+    prefix = (mirror_prefix or "").strip()
+    if not prefix:
+        return []
+    if not prefix.endswith("/"):
+        prefix += "/"
+    return ["-c", f"url.{prefix}https://github.com/.insteadOf=https://github.com/"]
+
+
+def _dir_uses_git_lfs(target_dir: Path) -> bool:
+    gitattributes = target_dir / ".gitattributes"
+    if not gitattributes.is_file():
+        return False
+    try:
+        return "filter=lfs" in gitattributes.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
 
 
 class GameInstaller:
@@ -146,6 +165,49 @@ class GameInstaller:
         rc = await proc.wait()
         return rc, "\n".join(tail_lines)
 
+    async def _sync_origin_remote(self, job: JobRecord, git_bin: str, repo_dir: Path, effective_url: str) -> None:
+        if not effective_url:
+            return
+        rc, tail = await self._run_command(
+            job,
+            [git_bin, "-C", str(repo_dir), "remote", "set-url", "origin", effective_url],
+        )
+        if rc != 0:
+            self._emit_job_log(job, f"更新 origin 远程地址失败（继续使用现有 remote）: {tail}", level="WARNING")
+
+    async def _sync_git_lfs(
+        self,
+        job: JobRecord,
+        git_bin: str,
+        repo_dir: Path,
+        *,
+        mirror_prefix: str = "",
+        submodule_paths: list[str] | None = None,
+    ) -> None:
+        candidate_dirs: list[Path] = [repo_dir]
+        for sub in submodule_paths or []:
+            cleaned = sub.strip()
+            if cleaned:
+                sub_dir = repo_dir / cleaned
+                if sub_dir not in candidate_dirs:
+                    candidate_dirs.append(sub_dir)
+
+        lfs_dirs = [d for d in candidate_dirs if d.is_dir() and _dir_uses_git_lfs(d)]
+        if not lfs_dirs:
+            return
+        if not shutil.which("git-lfs"):
+            raise InstallerError("检测到仓库依赖 Git LFS 大文件，但系统未安装 git-lfs，请先安装 git-lfs")
+
+        mirror_args = _git_mirror_config_args(mirror_prefix)
+        for lfs_dir in lfs_dirs:
+            self._emit_job_log(job, f"拉取 Git LFS 资源 ({lfs_dir.name})...")
+            rc, tail = await self._run_command(
+                job,
+                [git_bin, "-C", str(lfs_dir), *mirror_args, "lfs", "pull"],
+            )
+            if rc != 0:
+                raise InstallerError(f"git lfs pull 失败 ({lfs_dir.name}): {tail}")
+
     async def _sync_submodules(
         self,
         job: JobRecord,
@@ -169,12 +231,7 @@ class GameInstaller:
         if rc != 0:
             raise InstallerError(f"git submodule sync 失败: {tail}")
 
-        mirror_args: list[str] = []
-        prefix = mirror_prefix.strip()
-        if prefix:
-            if not prefix.endswith("/"):
-                prefix += "/"
-            mirror_args = ["-c", f"url.{prefix}https://github.com/.insteadOf=https://github.com/"]
+        mirror_args = _git_mirror_config_args(mirror_prefix)
 
         rc, tail = await self._run_command(
             job,
@@ -210,12 +267,6 @@ class GameInstaller:
             )
             if rc != 0:
                 raise InstallerError(f"git submodule update 失败: {tail}")
-
-        if shutil.which("git-lfs"):
-            lfs_dirs = [repo_dir / p for p in targets] if targets else [repo_dir]
-            for lfs_dir in lfs_dirs:
-                if lfs_dir.is_dir():
-                    await self._run_command(job, [git_bin, "-C", str(lfs_dir), "lfs", "pull"])
 
     async def _read_git_sha(self, repo_dir: Path) -> str:
         git_bin = shutil.which("git")
@@ -259,6 +310,13 @@ class GameInstaller:
         active = self.get_active_job_for_game(game_id)
         if active is not None:
             raise InstallerError(f"游戏 {game_id} 正在执行 {active.action} 任务 ({active.job_id})，请稍候")
+
+        if port is not None:
+            reserved_ports = {self.config.port, self.settings_store.get().browser_cdp_port}
+            try:
+                self.instance_store.validate_port(port, exclude_game_id=game_id, reserved_ports=reserved_ports)
+            except ValueError as err:
+                raise InstallerError(str(err)) from err
 
         action = "reinstall" if reinstall else "install"
         job_id = uuid.uuid4().hex[:12]
@@ -398,17 +456,19 @@ class GameInstaller:
                     git_bin = shutil.which("git")
                     if not git_bin:
                         raise InstallerError("未找到 git 命令，请先安装 git")
-                    effective_url = apply_git_mirror(repo_url, self.settings_store.get().git_mirror_prefix)
+                    mirror_prefix = self.settings_store.get().git_mirror_prefix
+                    effective_url = apply_git_mirror(repo_url, mirror_prefix)
                     if reinstall and repo_dir.exists():
                         self._emit_job_log(job, f"重装模式：清理旧仓库目录 {repo_dir}")
                         shutil.rmtree(repo_dir, ignore_errors=True)
                     if (repo_dir / ".git").exists():
-                        self._emit_job_log(job, f"仓库已存在，拉取最新代码 ({branch})...")
+                        self._emit_job_log(job, f"仓库已存在，同步远程地址并拉取最新代码 ({branch})...")
+                        await self._sync_origin_remote(job, git_bin, repo_dir, effective_url)
                         rc, tail = await self._run_command(job, [git_bin, "-C", str(repo_dir), "fetch", "origin", branch])
                         if rc != 0:
                             raise InstallerError(f"git fetch 失败: {tail}")
                         rc, tail = await self._run_command(
-                            job, [git_bin, "-C", str(repo_dir), "checkout", "-B", branch, f"origin/{branch}"]
+                            job, [git_bin, "-C", str(repo_dir), "checkout", "-B", branch, f"origin/{branch}", "--force"]
                         )
                         if rc != 0:
                             raise InstallerError(f"git checkout 失败: {tail}")
@@ -421,16 +481,29 @@ class GameInstaller:
                         )
                         if rc != 0:
                             raise InstallerError(f"git clone 失败: {tail}")
-                    if (repo_dir / ".gitmodules").is_file():
+
+                    synced_submodules: list[str] = []
+                    if (repo_dir / ".gitmodules").is_file() and (
+                        adapter.spec.sync_submodules or bool(adapter.spec.submodule_paths)
+                    ):
                         job.stage = "同步 Git 子模块"
                         job.progress = 25
                         await self._sync_submodules(
                             job,
                             git_bin,
                             repo_dir,
-                            mirror_prefix=self.settings_store.get().git_mirror_prefix,
+                            mirror_prefix=mirror_prefix,
                             submodule_paths=adapter.spec.submodule_paths,
                         )
+                        synced_submodules = list(adapter.spec.submodule_paths)
+
+                    await self._sync_git_lfs(
+                        job,
+                        git_bin,
+                        repo_dir,
+                        mirror_prefix=mirror_prefix,
+                        submodule_paths=synced_submodules,
+                    )
 
                 commit_sha = await self._read_git_sha(repo_dir)
 
@@ -481,10 +554,11 @@ class GameInstaller:
                 job.stage = "初始化配置与持久化状态"
                 job.progress = 90
                 existing = self.instance_store.get(job.game_id)
+                reserved_ports = {self.config.port, self.settings_store.get().browser_cdp_port}
                 assigned_port = (
                     port
                     or (existing.port if existing and existing.port else None)
-                    or self.instance_store.allocate_port(adapter.spec.default_port)
+                    or self.instance_store.allocate_port(adapter.spec.default_port, reserved_ports=reserved_ports)
                 )
                 internal_token = (
                     existing.internal_token
@@ -568,6 +642,12 @@ class GameInstaller:
                         raise InstallerError("未找到 git 命令")
                     job.stage = "拉取最新代码"
                     job.progress = 25
+                    mirror_prefix = self.settings_store.get().git_mirror_prefix
+                    effective_url = apply_git_mirror(
+                        existing.repo_url or adapter.spec.default_repo_url,
+                        mirror_prefix,
+                    )
+                    await self._sync_origin_remote(job, git_bin, repo_dir, effective_url)
                     rc, tail = await self._run_command(
                         job, [git_bin, "-C", str(repo_dir), "fetch", "origin", existing.branch]
                     )
@@ -578,35 +658,68 @@ class GameInstaller:
                     )
                     if rc != 0:
                         raise InstallerError(f"git reset 失败: {tail}")
-                    if (repo_dir / ".gitmodules").is_file():
+
+                    synced_submodules: list[str] = []
+                    if (repo_dir / ".gitmodules").is_file() and (
+                        adapter.spec.sync_submodules or bool(adapter.spec.submodule_paths)
+                    ):
                         job.stage = "同步 Git 子模块"
                         job.progress = 35
                         await self._sync_submodules(
                             job,
                             git_bin,
                             repo_dir,
-                            mirror_prefix=self.settings_store.get().git_mirror_prefix,
+                            mirror_prefix=mirror_prefix,
                             submodule_paths=adapter.spec.submodule_paths,
                         )
+                        synced_submodules = list(adapter.spec.submodule_paths)
+
+                    await self._sync_git_lfs(
+                        job,
+                        git_bin,
+                        repo_dir,
+                        mirror_prefix=mirror_prefix,
+                        submodule_paths=synced_submodules,
+                    )
 
                 if not skip_deps:
                     use_uv = shutil.which("uv") is not None
                     mgr_settings = self.settings_store.get()
-                    steps = adapter.build_runtime_install_commands(
-                        game_dir=game_dir,
-                        repo_dir=repo_dir,
-                        venv_python=venv_python,
-                        use_uv=use_uv,
-                        pypi_index_url=mgr_settings.pypi_index_url,
-                        git_mirror_prefix=mgr_settings.git_mirror_prefix,
-                    )
-                    total = max(1, len(steps))
-                    for idx, (label, cmd) in enumerate(steps):
-                        job.stage = label
-                        job.progress = 45 + int((idx / total) * 45)
-                        rc, tail = await self._run_command(job, cmd, cwd=repo_dir)
-                        if rc != 0:
-                            raise InstallerError(f"{label} 失败: {tail}")
+                    bin_dir = game_dir / "bin"
+                    bin_backup = game_dir / "bin.prev"
+                    backed_up_bin = False
+                    if adapter.spec.runtime_type != "python" and bin_dir.exists():
+                        if bin_backup.exists():
+                            shutil.rmtree(bin_backup, ignore_errors=True)
+                        self._emit_job_log(job, f"更新非 Python 运行时：暂存旧目录 {bin_dir} 以便原子替换")
+                        os.replace(bin_dir, bin_backup)
+                        backed_up_bin = True
+
+                    try:
+                        steps = adapter.build_runtime_install_commands(
+                            game_dir=game_dir,
+                            repo_dir=repo_dir,
+                            venv_python=venv_python,
+                            use_uv=use_uv,
+                            pypi_index_url=mgr_settings.pypi_index_url,
+                            git_mirror_prefix=mgr_settings.git_mirror_prefix,
+                        )
+                        total = max(1, len(steps))
+                        for idx, (label, cmd) in enumerate(steps):
+                            job.stage = label
+                            job.progress = 45 + int((idx / total) * 45)
+                            rc, tail = await self._run_command(job, cmd, cwd=repo_dir)
+                            if rc != 0:
+                                raise InstallerError(f"{label} 失败: {tail}")
+                    except Exception:
+                        if backed_up_bin and bin_backup.exists():
+                            if bin_dir.exists():
+                                shutil.rmtree(bin_dir, ignore_errors=True)
+                            os.replace(bin_backup, bin_dir)
+                        raise
+                    else:
+                        if backed_up_bin and bin_backup.exists():
+                            shutil.rmtree(bin_backup, ignore_errors=True)
 
                 existing.commit_sha = await self._read_git_sha(repo_dir)
                 existing.updated_at = utc_now_iso()
@@ -668,7 +781,7 @@ class GameInstaller:
                     job.progress = 85
                     if game_dir.exists():
                         shutil.rmtree(game_dir, ignore_errors=True)
-                    prof = self.config.browser_profiles_dir / job.game_id
+                    prof = self.config.browser_profiles_dir / sanitize_account_tag(job.game_id)
                     if prof.exists():
                         shutil.rmtree(prof, ignore_errors=True)
                 else:

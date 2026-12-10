@@ -155,12 +155,24 @@ function openNativeConsole(url: string) {
           Git {{ store.systemInfo?.tools.git ? '已就绪' : '未找到' }}
         </span>
         <span class="inline-flex items-center gap-1.5">
+          <component :is="store.systemInfo?.tools.git_lfs ? CheckCircle2 : XCircle" class="h-3.5 w-3.5" :class="store.systemInfo?.tools.git_lfs ? 'text-emerald-400' : 'text-amber-400'" />
+          git-lfs {{ store.systemInfo?.tools.git_lfs ? '已就绪' : '未安装' }}
+        </span>
+        <span class="inline-flex items-center gap-1.5">
           <component :is="store.systemInfo?.tools.uv ? CheckCircle2 : XCircle" class="h-3.5 w-3.5" :class="store.systemInfo?.tools.uv ? 'text-emerald-400' : 'text-amber-400'" />
           uv {{ store.systemInfo?.tools.uv ? '已就绪（极速安装）' : '未安装（回退 pip）' }}
         </span>
         <span class="inline-flex items-center gap-1.5">
           <component :is="store.systemInfo?.tools.browser ? CheckCircle2 : XCircle" class="h-3.5 w-3.5" :class="store.systemInfo?.tools.browser ? 'text-emerald-400' : 'text-rose-400'" />
           Chromium {{ store.systemInfo?.tools.browser ? store.systemInfo.tools.browser : '未检测到' }}
+        </span>
+        <span class="inline-flex items-center gap-1.5">
+          <component :is="store.systemInfo?.tools.chromedriver ? CheckCircle2 : XCircle" class="h-3.5 w-3.5" :class="store.systemInfo?.tools.chromedriver ? 'text-emerald-400' : 'text-amber-400'" />
+          chromedriver {{ store.systemInfo?.tools.chromedriver ? '已就绪' : '未检测到' }}
+        </span>
+        <span class="inline-flex items-center gap-1.5">
+          <component :is="store.systemInfo?.tools.dotnet ? CheckCircle2 : XCircle" class="h-3.5 w-3.5" :class="store.systemInfo?.tools.dotnet ? 'text-emerald-400' : 'text-slate-400'" />
+          dotnet {{ store.systemInfo?.tools.dotnet ? '已就绪' : '未安装（BGI 使用预构建包）' }}
         </span>
       </div>
       <span class="text-muted">数据目录：{{ store.systemInfo?.data_dir }}</span>

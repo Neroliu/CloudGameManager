@@ -10,7 +10,12 @@ from typing import Any
 
 import httpx
 
-from cloudgame_manager.catalog.base import GameAdapter, GameSpec
+from cloudgame_manager.catalog.base import (
+    GameAdapter,
+    GameSpec,
+    apply_proxy_and_extra_env,
+    resolve_effective_browser_path,
+)
 from cloudgame_manager.models import GameInstanceRecord, ManagerSettings, QueuedTask
 
 
@@ -54,6 +59,8 @@ class M7aAdapter(GameAdapter):
             "webui_proxy",
             "shared_browser_cdp",
         ],
+        sync_submodules=False,
+        preferred_viewport=(1920, 1080),
         docs_url="https://github.com/Neroliu/March7thAssistant",
     )
 
@@ -165,9 +172,10 @@ class M7aAdapter(GameAdapter):
                 "CGM_GAME_ID": self.spec.id,
             }
         )
-        if settings.browser_path:
-            env["M7A_BROWSER_PATH"] = settings.browser_path
-            env["MARCH7TH_BROWSER_PATH"] = settings.browser_path
+        browser_path = resolve_effective_browser_path(settings)
+        if browser_path:
+            env["M7A_BROWSER_PATH"] = browser_path
+            env["MARCH7TH_BROWSER_PATH"] = browser_path
         driver_path = _detect_driver_path()
         if driver_path:
             env["M7A_DRIVER_PATH"] = driver_path
@@ -177,20 +185,15 @@ class M7aAdapter(GameAdapter):
             env["M7A_CDP_URL"] = browser_cdp_url
             env["CGM_BROWSER_CDP_URL"] = browser_cdp_url
         else:
-            env.pop("M7A_CDP_URL", None)
-            env.pop("CGM_BROWSER_CDP_URL", None)
+            env["M7A_CDP_URL"] = ""
+            env["CGM_BROWSER_CDP_URL"] = ""
 
-        if settings.http_proxy:
-            env["HTTP_PROXY"] = settings.http_proxy
-            env["http_proxy"] = settings.http_proxy
-        if settings.https_proxy:
-            env["HTTPS_PROXY"] = settings.https_proxy
-            env["https_proxy"] = settings.https_proxy
-
-        for k, v in (instance.extra_env or {}).items():
-            if k:
-                env[str(k)] = str(v)
-        return env
+        return apply_proxy_and_extra_env(
+            env,
+            settings=settings,
+            instance=instance,
+            protected_keys={"M7A_ACCESS_TOKEN"},
+        )
 
     async def execute_queued_task(
         self,
@@ -201,9 +204,16 @@ class M7aAdapter(GameAdapter):
         task: QueuedTask,
         stop_event: asyncio.Event,
     ) -> dict[str, Any]:
-        headers = self.auth_headers(instance)
         payload = dict(task.payload or {})
         account_tag = task.account_tag or payload.get("account_tag") or "default"
+
+        if task.kind == "custom":
+            return await self._execute_custom_http_task(
+                client=client,
+                base_url=base_url,
+                instance=instance,
+                payload=payload,
+            )
 
         if task.kind == "single_task":
             task_name = payload.get("task") or (payload.get("tasks") or ["main"])[0]
@@ -211,30 +221,15 @@ class M7aAdapter(GameAdapter):
                 "task": task_name,
                 "account_tag": account_tag,
                 "exit_browser_after": bool(payload.get("exit_browser_after", True)),
-                "notify": bool(payload.get("notify", True)),
+                "notify": bool(payload.get("notify", False)),
             }
-            start_resp = await client.post(f"{base_url}/api/task/single", json=body, headers=headers, timeout=30.0)
-        elif task.kind == "custom":
-            method = str(payload.get("method", "POST")).upper()
-            path = "/" + str(payload.get("path", "/api/task/run")).lstrip("/")
-            req_body = payload.get("body")
-            resp = await client.request(method, f"{base_url}{path}", json=req_body, headers=headers, timeout=60.0)
-            data = (
-                resp.json()
-                if resp.headers.get("content-type", "").startswith("application/json")
-                else {"text": resp.text}
-            )
-            if resp.status_code >= 400:
-                raise RuntimeError(
-                    data.get("message", f"HTTP {resp.status_code}") if isinstance(data, dict) else str(data)
-                )
-            return data
+            start_path = "/api/task/single"
         else:
             workflow_name = str(payload.get("workflow_name") or "").strip()
             body = {
                 "account_tag": account_tag,
                 "exit_browser_after": bool(payload.get("exit_browser_after", True)),
-                "notify": bool(payload.get("notify", True)),
+                "notify": bool(payload.get("notify", False)),
             }
             if workflow_name:
                 body["workflow_name"] = workflow_name
@@ -242,34 +237,17 @@ class M7aAdapter(GameAdapter):
                     body["workflow_step_path"] = str(payload["workflow_step_path"])
             else:
                 body["tasks"] = payload.get("tasks") or ["main"]
-            start_resp = await client.post(f"{base_url}/api/task/run", json=body, headers=headers, timeout=30.0)
+            start_path = "/api/task/run"
 
-        start_json = start_resp.json()
-        if start_resp.status_code >= 400 or not start_json.get("success", False):
-            raise RuntimeError(start_json.get("message") or f"启动任务失败 (HTTP {start_resp.status_code})")
-
-        poll_interval = float(payload.get("poll_interval", 2.0))
-        last_status: dict[str, Any] = start_json.get("data") or {}
-        while True:
-            if stop_event.is_set():
-                await self.abort_running_task(client=client, base_url=base_url, instance=instance)
-                return {"aborted": True, "status": last_status}
-            await asyncio.sleep(poll_interval)
-            if stop_event.is_set():
-                await self.abort_running_task(client=client, base_url=base_url, instance=instance)
-                return {"aborted": True, "status": last_status}
-
-            st_resp = await client.get(f"{base_url}/api/task/status", headers=headers, timeout=15.0)
-            st_json = st_resp.json()
-            data = st_json.get("data") if isinstance(st_json, dict) else {}
-            if isinstance(data, dict):
-                last_status = data
-                if not data.get("running", False):
-                    err_msg = data.get("last_error") or data.get("error")
-                    exit_code = data.get("last_exit_code")
-                    if exit_code not in (None, 0) or err_msg:
-                        raise RuntimeError(str(err_msg or f"任务执行失败 (exit_code={exit_code})"))
-                    return data
+        return await self._dispatch_and_poll_http_task(
+            client=client,
+            base_url=base_url,
+            instance=instance,
+            payload=payload,
+            stop_event=stop_event,
+            start_path=start_path,
+            start_body=body,
+        )
 
     async def abort_running_task(
         self,
@@ -278,8 +256,4 @@ class M7aAdapter(GameAdapter):
         base_url: str,
         instance: GameInstanceRecord,
     ) -> None:
-        headers = self.auth_headers(instance)
-        try:
-            await client.post(f"{base_url}/api/task/stop", json={}, headers=headers, timeout=10.0)
-        except Exception:
-            pass
+        await self._abort_http_task(client=client, base_url=base_url, instance=instance)

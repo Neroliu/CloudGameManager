@@ -61,6 +61,10 @@ def build_shared_chromium_args(
         "--disable-backgrounding-occluded-windows",
         "--disable-dev-shm-usage",
         "--autoplay-policy=no-user-gesture-required",
+        "--disable-blink-features=AutomationControlled",
+        "--force-device-scale-factor=1",
+        "--force-color-profile=srgb",
+        "--webrtc-ip-handling-policy=default",
         "--lang=zh-CN",
     ]
     if sys.platform != "win32":
@@ -96,11 +100,13 @@ class BrowserHub:
         log_manager: LogManager,
         *,
         cdp_probe: Callable[[str], Any] | None = None,
+        on_lease_interrupted: Callable[[BrowserLease, str], Any] | None = None,
     ):
         self.config = config
         self.settings_store = settings_store
         self.log_manager = log_manager
         self._cdp_probe = cdp_probe
+        self._on_lease_interrupted = on_lease_interrupted
 
         self._lock = asyncio.Lock()
         self._process: asyncio.subprocess.Process | None = None
@@ -110,6 +116,7 @@ class BrowserHub:
         self._active_profile_dir: Path | None = None
         self._active_game_id: str = ""
         self._active_account_tag: str = ""
+        self._active_launch_fingerprint: tuple[Any, ...] | None = None
         self._started_at: float = 0.0
         self._last_activity_at: float = 0.0
         self._lease: BrowserLease | None = None
@@ -117,9 +124,29 @@ class BrowserHub:
         self._cdp_port: int = config.browser_cdp_port
         self._stopping = False
 
+    def set_lease_interrupted_callback(self, callback: Callable[[BrowserLease, str], Any] | None) -> None:
+        self._on_lease_interrupted = callback
+
+    async def _notify_lease_interrupted(self, lease: BrowserLease | None, reason: str) -> None:
+        if lease is None or self._on_lease_interrupted is None:
+            return
+        try:
+            res = self._on_lease_interrupted(lease, reason)
+            if asyncio.iscoroutine(res):
+                await res
+        except Exception as err:
+            logger.warning("on_lease_interrupted callback failed (%s): %s", reason, err)
+
+    @property
+    def cdp_port(self) -> int:
+        if self._is_process_alive_locked():
+            return self._cdp_port
+        settings = self.settings_store.get()
+        return int(settings.browser_cdp_port or self.config.browser_cdp_port or 9222)
+
     @property
     def cdp_url(self) -> str:
-        return f"http://127.0.0.1:{self._cdp_port}"
+        return f"http://127.0.0.1:{self.cdp_port}"
 
     def start_background_monitor(self) -> None:
         if self._monitor_task is None or self._monitor_task.done():
@@ -143,6 +170,7 @@ class BrowserHub:
         while not self._stopping:
             try:
                 await asyncio.sleep(10.0)
+                expired_lease: BrowserLease | None = None
                 async with self._lock:
                     now = time.monotonic()
                     if self._lease is not None and self._lease_expires_monotonic > 0:
@@ -154,6 +182,7 @@ class BrowserHub:
                                 self._lease.account_tag,
                                 self._lease.purpose,
                             )
+                            expired_lease = self._lease
                             self._lease = None
                             self._lease_expires_monotonic = 0.0
                             self._last_activity_at = now
@@ -166,6 +195,8 @@ class BrowserHub:
                     ):
                         logger.info("Shared browser idle for %ds; stopping to reclaim RAM", idle_timeout)
                         await self._stop_process_locked(reason="idle timeout")
+                if expired_lease is not None:
+                    await self._notify_lease_interrupted(expired_lease, "browser lease expired")
             except asyncio.CancelledError:
                 break
             except Exception as err:
@@ -192,7 +223,7 @@ class BrowserHub:
                 return await res
             return res
         try:
-            async with httpx.AsyncClient(timeout=2.0) as client:
+            async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
                 resp = await client.get(f"{cdp_url}/json/version")
                 if resp.status_code == 200:
                     return resp.json()
@@ -219,10 +250,38 @@ class BrowserHub:
                     file_path=log_file,
                 )
 
-    async def _launch_process_locked(self, game_id: str, account_tag: str, profile_dir: Path) -> None:
+    def _resolve_launch_spec(
+        self,
+        *,
+        viewport: tuple[int, int] | None = None,
+    ) -> tuple[str, int, bool, bool, int, int, tuple[str, ...]]:
         binary = self._resolve_browser_binary()
         settings = self.settings_store.get()
-        self._cdp_port = int(settings.browser_cdp_port or self.config.browser_cdp_port or 9222)
+        cdp_port = int(settings.browser_cdp_port or self.config.browser_cdp_port or 9222)
+        width = int(viewport[0]) if viewport and viewport[0] > 0 else int(settings.browser_window_width or 1280)
+        height = int(viewport[1]) if viewport and viewport[1] > 0 else int(settings.browser_window_height or 720)
+        extra_args = tuple(str(x).strip() for x in (settings.browser_extra_args or []) if str(x).strip())
+        return (
+            binary,
+            cdp_port,
+            bool(settings.browser_headless),
+            bool(settings.browser_mute_audio),
+            width,
+            height,
+            extra_args,
+        )
+
+    async def _launch_process_locked(
+        self,
+        game_id: str,
+        account_tag: str,
+        profile_dir: Path,
+        *,
+        viewport: tuple[int, int] | None = None,
+    ) -> None:
+        spec = self._resolve_launch_spec(viewport=viewport)
+        binary, cdp_port, headless, mute_audio, width, height, extra_args = spec
+        self._cdp_port = cdp_port
 
         profile_dir.mkdir(parents=True, exist_ok=True)
         _clean_profile_locks(profile_dir)
@@ -230,19 +289,21 @@ class BrowserHub:
         args = build_shared_chromium_args(
             cdp_port=self._cdp_port,
             profile_dir=profile_dir,
-            headless=settings.browser_headless,
-            mute_audio=settings.browser_mute_audio,
-            width=settings.browser_window_width,
-            height=settings.browser_window_height,
-            extra_args=settings.browser_extra_args,
+            headless=headless,
+            mute_audio=mute_audio,
+            width=width,
+            height=height,
+            extra_args=list(extra_args),
         )
         cmd = [binary, *args, "about:blank"]
         logger.info(
-            "Launching shared Chromium for %s/%s on CDP :%d (headless=%s)",
+            "Launching shared Chromium for %s/%s on CDP :%d (headless=%s, viewport=%dx%d)",
             game_id,
             account_tag,
             self._cdp_port,
-            settings.browser_headless,
+            headless,
+            width,
+            height,
         )
 
         kwargs: dict[str, Any] = {
@@ -256,6 +317,7 @@ class BrowserHub:
         self._active_profile_dir = profile_dir
         self._active_game_id = game_id
         self._active_account_tag = account_tag
+        self._active_launch_fingerprint = spec
         self._started_at = time.monotonic()
         self._last_activity_at = self._started_at
         self._stdout_task = asyncio.create_task(self._pipe_stream(self._process.stdout, "stdout"))
@@ -322,9 +384,16 @@ class BrowserHub:
         self._active_profile_dir = None
         self._active_game_id = ""
         self._active_account_tag = ""
+        self._active_launch_fingerprint = None
         self._started_at = 0.0
 
-    async def start(self, *, game_id: str = "shared", account_tag: str = "default") -> dict[str, Any]:
+    async def start(
+        self,
+        *,
+        game_id: str = "shared",
+        account_tag: str = "default",
+        viewport: tuple[int, int] | None = None,
+    ) -> dict[str, Any]:
         """Explicitly start or ensure the shared Chromium is running for a given profile."""
         async with self._lock:
             if self._lease is not None:
@@ -332,39 +401,60 @@ class BrowserHub:
                     f"共享浏览器正被 {self._lease.game_id}/{self._lease.account_tag} ({self._lease.purpose}) 占用"
                 )
             profile_dir = self.config.browser_profile_dir(game_id, account_tag)
-            if self._is_process_alive_locked() and self._active_profile_dir == profile_dir:
+            desired_fp = self._resolve_launch_spec(viewport=viewport)
+            if (
+                self._is_process_alive_locked()
+                and self._active_profile_dir == profile_dir
+                and self._active_launch_fingerprint == desired_fp
+                and (await self._probe_cdp_ready(self.cdp_url)) is not None
+            ):
                 self._last_activity_at = time.monotonic()
             else:
                 if self._is_process_alive_locked():
-                    await self._stop_process_locked(reason="profile switch")
-                await self._launch_process_locked(game_id, account_tag, profile_dir)
+                    await self._stop_process_locked(reason="profile or settings change")
+                await self._launch_process_locked(game_id, account_tag, profile_dir, viewport=viewport)
         return await self.get_status()
 
     async def stop(self, *, force: bool = False) -> dict[str, Any]:
         """Stop the shared Chromium instance."""
+        interrupted_lease: BrowserLease | None = None
         async with self._lock:
             if self._lease is not None and not force:
                 raise BrowserBusyError(
                     f"共享浏览器正在使用中 ({self._lease.game_id}/{self._lease.account_tag})，请先停止任务或传入 force=true"
                 )
             if force:
+                interrupted_lease = self._lease
                 self._lease = None
                 self._lease_expires_monotonic = 0.0
             await self._stop_process_locked(reason="manual stop" if not force else "force stop")
+        if interrupted_lease is not None:
+            await self._notify_lease_interrupted(interrupted_lease, "shared browser force stopped")
         return await self.get_status()
 
-    async def restart(self, *, game_id: str = "", account_tag: str = "", force: bool = False) -> dict[str, Any]:
+    async def restart(
+        self,
+        *,
+        game_id: str = "",
+        account_tag: str = "",
+        force: bool = False,
+        viewport: tuple[int, int] | None = None,
+    ) -> dict[str, Any]:
+        interrupted_lease: BrowserLease | None = None
         async with self._lock:
             if self._lease is not None and not force:
                 raise BrowserBusyError("共享浏览器正在被任务占用，无法重启")
             target_game = game_id or self._active_game_id or "shared"
             target_acc = account_tag or self._active_account_tag or "default"
             if force:
+                interrupted_lease = self._lease
                 self._lease = None
                 self._lease_expires_monotonic = 0.0
             await self._stop_process_locked(reason="restart")
             profile_dir = self.config.browser_profile_dir(target_game, target_acc)
-            await self._launch_process_locked(target_game, target_acc, profile_dir)
+            await self._launch_process_locked(target_game, target_acc, profile_dir, viewport=viewport)
+        if interrupted_lease is not None:
+            await self._notify_lease_interrupted(interrupted_lease, "shared browser force restarted")
         return await self.get_status()
 
     async def acquire_lease(
@@ -375,6 +465,7 @@ class BrowserHub:
         purpose: str = "task",
         mode: str = "cdp",
         ttl_sec: int | None = None,
+        viewport: tuple[int, int] | None = None,
     ) -> BrowserLease:
         """Acquire exclusive ownership over the shared headless browser."""
         async with self._lock:
@@ -386,9 +477,11 @@ class BrowserHub:
             profile_dir.mkdir(parents=True, exist_ok=True)
 
             if mode == "cdp":
+                desired_fp = self._resolve_launch_spec(viewport=viewport)
                 reuse = (
                     self._is_process_alive_locked()
                     and self._active_profile_dir == profile_dir
+                    and self._active_launch_fingerprint == desired_fp
                     and (await self._probe_cdp_ready(self.cdp_url)) is not None
                 )
                 if reuse:
@@ -396,14 +489,14 @@ class BrowserHub:
                 else:
                     if self._is_process_alive_locked():
                         logger.info(
-                            "Switching shared Chromium profile: %s/%s -> %s/%s",
+                            "Switching shared Chromium profile/settings: %s/%s -> %s/%s",
                             self._active_game_id,
                             self._active_account_tag,
                             game_id,
                             account_tag,
                         )
-                        await self._stop_process_locked(reason="switch profile")
-                    await self._launch_process_locked(game_id, account_tag, profile_dir)
+                        await self._stop_process_locked(reason="switch profile or settings")
+                    await self._launch_process_locked(game_id, account_tag, profile_dir, viewport=viewport)
             else:
                 # Exclusive mode: stop shared Chromium so engine can launch its own without overlap
                 if self._is_process_alive_locked():
@@ -504,7 +597,7 @@ class BrowserHub:
             "running": alive,
             "cdp_ready": cdp_info is not None,
             "cdp_url": self.cdp_url,
-            "cdp_port": self._cdp_port,
+            "cdp_port": self.cdp_port,
             "browser_version": (cdp_info or {}).get("Browser", ""),
             "browser_path": settings.browser_path or self.config.browser_path or detect_browser_path(),
             "headless": settings.browser_headless,
@@ -519,43 +612,66 @@ class BrowserHub:
             **metrics,
         }
 
+    @staticmethod
+    def _select_screenshot_target(targets: list[dict[str, Any]]) -> dict[str, Any] | None:
+        pages = [
+            t
+            for t in targets
+            if isinstance(t, dict) and t.get("type") == "page" and t.get("webSocketDebuggerUrl")
+        ]
+        if not pages:
+            return None
+        for t in pages:
+            url = str(t.get("url") or "").strip().lower()
+            if url and url != "about:blank" and not url.startswith(("chrome://", "devtools://", "chrome-extension://")):
+                return t
+        return pages[0]
+
     async def capture_screenshot(self, *, fmt: str = "jpeg", quality: int = 75) -> tuple[bytes, str]:
         """Capture current page screenshot directly via CDP WebSocket."""
-        if not self._is_process_alive_locked():
-            raise BrowserHubError("共享无头浏览器未运行")
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            resp = await client.get(f"{self.cdp_url}/json/list")
-            resp.raise_for_status()
-            targets = resp.json()
-        page_target = next(
-            (t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")),
-            None,
-        )
-        if not page_target:
-            raise BrowserHubError("共享浏览器当前没有可截图的页面标签")
+        async with self._lock:
+            if not self._is_process_alive_locked():
+                raise BrowserHubError("共享无头浏览器未运行")
+            cdp_url = self.cdp_url
+            try:
+                async with httpx.AsyncClient(timeout=3.0, trust_env=False) as client:
+                    resp = await client.get(f"{cdp_url}/json/list")
+                    resp.raise_for_status()
+                    targets = resp.json()
+            except Exception as err:
+                raise BrowserHubError(f"无法获取共享浏览器页面列表: {err}") from err
 
-        import websockets
+            page_target = self._select_screenshot_target(targets if isinstance(targets, list) else [])
+            if not page_target:
+                raise BrowserHubError("共享浏览器当前没有可截图的页面标签")
 
-        ws_url = page_target["webSocketDebuggerUrl"]
-        img_fmt = "png" if fmt.lower() == "png" else "jpeg"
-        params: dict[str, Any] = {"format": img_fmt}
-        if img_fmt == "jpeg":
-            params["quality"] = max(10, min(100, int(quality)))
+            import websockets
 
-        async with websockets.connect(ws_url, max_size=20 * 1024 * 1024) as ws:
-            await ws.send(json.dumps({"id": 1, "method": "Page.captureScreenshot", "params": params}))
-            deadline = time.monotonic() + 8.0
-            while time.monotonic() < deadline:
-                raw = await asyncio.wait_for(ws.recv(), timeout=max(0.5, deadline - time.monotonic()))
-                msg = json.loads(raw)
-                if msg.get("id") == 1:
-                    if "error" in msg:
-                        raise BrowserHubError(f"CDP 截图失败: {msg['error']}")
-                    b64 = (msg.get("result") or {}).get("data", "")
-                    if not b64:
-                        raise BrowserHubError("CDP 截图返回空数据")
-                    return base64.b64decode(b64), f"image/{img_fmt}"
-        raise BrowserHubError("CDP 截图超时")
+            ws_url = page_target["webSocketDebuggerUrl"]
+            img_fmt = "png" if fmt.lower() == "png" else "jpeg"
+            params: dict[str, Any] = {"format": img_fmt}
+            if img_fmt == "jpeg":
+                params["quality"] = max(10, min(100, int(quality)))
+
+            try:
+                async with websockets.connect(ws_url, max_size=20 * 1024 * 1024) as ws:
+                    await ws.send(json.dumps({"id": 1, "method": "Page.captureScreenshot", "params": params}))
+                    deadline = time.monotonic() + 8.0
+                    while time.monotonic() < deadline:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=max(0.5, deadline - time.monotonic()))
+                        msg = json.loads(raw)
+                        if msg.get("id") == 1:
+                            if "error" in msg:
+                                raise BrowserHubError(f"CDP 截图失败: {msg['error']}")
+                            b64 = (msg.get("result") or {}).get("data", "")
+                            if not b64:
+                                raise BrowserHubError("CDP 截图返回空数据")
+                            return base64.b64decode(b64), f"image/{img_fmt}"
+            except BrowserHubError:
+                raise
+            except Exception as err:
+                raise BrowserHubError(f"CDP 截图连接异常: {err}") from err
+            raise BrowserHubError("CDP 截图超时")
 
     def list_profiles(self) -> list[dict[str, Any]]:
         """List persisted per-(game_id, account_tag) Chromium profile directories."""

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import platform
@@ -17,8 +19,9 @@ from urllib.parse import unquote
 import psutil
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
-from starlette.routing import Route
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from starlette.routing import Route, WebSocketRoute
+from starlette.websockets import WebSocket
 
 from cloudgame_manager import __version__
 from cloudgame_manager.browser_hub import BrowserBusyError, BrowserHub, BrowserHubError
@@ -100,6 +103,17 @@ class ManagerRuntime:
             self.instance_store,
             self.process_manager,
         )
+        self.browser_hub.set_lease_interrupted_callback(self._on_browser_lease_interrupted)
+
+    async def _on_browser_lease_interrupted(self, lease, reason: str) -> None:
+        logger.warning(
+            "Browser lease %s (%s/%s) interrupted (%s); notifying TaskQueueManager",
+            lease.lease_id,
+            lease.game_id,
+            lease.account_tag,
+            reason,
+        )
+        await self.queue_manager.stop_current(reason=reason)
 
     async def startup(self) -> None:
         logger.info(
@@ -150,8 +164,11 @@ class ManagerRuntime:
             "auth_required": bool(self.config.access_token),
             "tools": {
                 "git": shutil.which("git") or "",
+                "git_lfs": shutil.which("git-lfs") or "",
                 "uv": shutil.which("uv") or "",
                 "browser": settings.browser_path or self.config.browser_path or detect_browser_path(),
+                "chromedriver": shutil.which("chromedriver") or "",
+                "dotnet": shutil.which("dotnet") or "",
             },
             "resources": {
                 "cpu_percent": psutil.cpu_percent(interval=None),
@@ -209,7 +226,7 @@ def build_openapi_spec() -> dict[str, Any]:
     }
 
 
-def _extract_token(request: Request, body_token: str = "") -> str:
+def _extract_token(request: Request | WebSocket, body_token: str = "") -> str:
     auth = request.headers.get("authorization", "").strip()
     if auth:
         parts = auth.split(" ", 1)
@@ -223,6 +240,33 @@ def _extract_token(request: Request, body_token: str = "") -> str:
     if q_tok:
         return q_tok
     return body_token.strip()
+
+
+def _ui_cookie_digest(access_token: str) -> str:
+    return hmac.new(access_token.encode("utf-8"), b"cgm-ui-session-v1", hashlib.sha256).hexdigest()
+
+
+def _parse_int_query(
+    request: Request,
+    name: str,
+    default: int,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int:
+    raw = request.query_params.get(name)
+    if raw is None or not raw.strip():
+        val = default
+    else:
+        try:
+            val = int(raw.strip())
+        except ValueError as err:
+            raise ValueError(f"查询参数 {name} 必须为整数") from err
+    if min_val is not None and val < min_val:
+        raise ValueError(f"查询参数 {name} 不能小于 {min_val}")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"查询参数 {name} 不能大于 {max_val}")
+    return val
 
 
 async def _read_json_body(request: Request) -> dict[str, Any]:
@@ -246,12 +290,19 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
         finally:
             await runtime.shutdown()
 
-    def is_authorized(request: Request, body_token: str = "") -> bool:
+    def is_authorized(request: Request | WebSocket, body_token: str = "") -> bool:
         expected = runtime.config.access_token.strip()
         if not expected:
             return True
         candidate = _extract_token(request, body_token=body_token)
-        return bool(candidate) and secrets.compare_digest(candidate, expected)
+        if candidate and secrets.compare_digest(candidate, expected):
+            return True
+        path = request.url.path
+        if path.startswith("/ui/") or path.startswith("/api/games/"):
+            cookie_val = (request.cookies.get("cgm_ui_auth") or request.cookies.get("cgm_proxy_auth") or "").strip()
+            if cookie_val and secrets.compare_digest(cookie_val, _ui_cookie_digest(expected)):
+                return True
+        return False
 
     def unauthorized() -> JSONResponse:
         return JSONResponse(
@@ -424,7 +475,14 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
             for key, val in body.items():
                 if key in editable and val is not None:
                     if key == "port":
-                        inst.port = int(val)
+                        new_port = int(val)
+                        reserved_ports = {runtime.config.port, runtime.settings_store.get().browser_cdp_port}
+                        runtime.instance_store.validate_port(
+                            new_port,
+                            exclude_game_id=game_id,
+                            reserved_ports=reserved_ports,
+                        )
+                        inst.port = new_port
                     elif key == "extra_env" and isinstance(val, dict):
                         inst.extra_env = {str(k): str(v) for k, v in val.items() if str(k).strip()}
                     else:
@@ -439,7 +497,10 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
         if not is_authorized(request):
             return unauthorized()
         game_id = request.query_params.get("game_id", "")
-        limit = int(request.query_params.get("limit", "50"))
+        try:
+            limit = _parse_int_query(request, "limit", 50, min_val=1, max_val=500)
+        except ValueError as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
         return JSONResponse(envelope(True, "ok", runtime.installer.list_jobs(game_id=game_id, limit=limit)))
 
     async def get_job(request: Request) -> Response:
@@ -455,7 +516,10 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
         if not is_authorized(request):
             return unauthorized()
         job_id = request.path_params["job_id"]
-        limit = int(request.query_params.get("limit", "500"))
+        try:
+            limit = _parse_int_query(request, "limit", 500, min_val=1, max_val=5000)
+        except ValueError as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
         entries = runtime.log_manager.recent(runtime.installer.job_channel(job_id), limit=limit)
         return JSONResponse(envelope(True, "ok", entries))
 
@@ -473,6 +537,10 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
             return JSONResponse(envelope(True, "ok", runtime.settings_store.get().to_dict()))
         try:
             body = await _read_json_body(request)
+            if "browser_cdp_port" in body and body["browser_cdp_port"] is not None:
+                cdp_port = int(body["browser_cdp_port"])
+                runtime.instance_store.validate_port(cdp_port, reserved_ports={runtime.config.port})
+                body["browser_cdp_port"] = cdp_port
             updated = runtime.settings_store.update(body)
             return JSONResponse(envelope(True, "已保存全局设置", updated.to_dict()))
         except ValueError as err:
@@ -532,7 +600,10 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
         if not is_authorized(request):
             return unauthorized()
         fmt = request.query_params.get("format", "jpeg")
-        quality = int(request.query_params.get("quality", "75"))
+        try:
+            quality = _parse_int_query(request, "quality", 75, min_val=10, max_val=100)
+        except ValueError as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
         try:
             img_bytes, media = await runtime.browser_hub.capture_screenshot(fmt=fmt, quality=quality)
             return Response(content=img_bytes, media_type=media, headers={"Cache-Control": "no-store"})
@@ -562,7 +633,10 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
     async def queue_snapshot(request: Request) -> Response:
         if not is_authorized(request):
             return unauthorized()
-        limit = int(request.query_params.get("history_limit", "30"))
+        try:
+            limit = _parse_int_query(request, "history_limit", 30, min_val=0, max_val=500)
+        except ValueError as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
         return JSONResponse(envelope(True, "ok", runtime.queue_manager.get_snapshot(history_limit=limit)))
 
     async def queue_submit(request: Request) -> Response:
@@ -686,7 +760,10 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
         if not is_authorized(request):
             return unauthorized()
         channel = unquote(request.path_params["channel"])
-        limit = int(request.query_params.get("limit", "200"))
+        try:
+            limit = _parse_int_query(request, "limit", 200, min_val=1, max_val=5000)
+        except ValueError as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
         level = request.query_params.get("level", "")
         keyword = request.query_params.get("keyword", "")
         entries = runtime.log_manager.recent(channel, limit=limit, level=level, keyword=keyword)
@@ -739,13 +816,45 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
         subpath = request.path_params.get("subpath", "")
         return await runtime.proxy.forward_api(request, game_id, subpath)
 
+    async def proxy_game_ws(websocket: WebSocket) -> None:
+        if not is_authorized(websocket):
+            await websocket.close(code=1008)
+            return
+        game_id = websocket.path_params["game_id"]
+        subpath = websocket.path_params.get("subpath", "")
+        await runtime.proxy.forward_ws(websocket, game_id, subpath)
+
+    async def proxy_game_ui_redirect(request: Request) -> Response:
+        game_id = request.path_params["game_id"]
+        qs = request.url.query
+        target = f"/ui/{game_id}/" + (f"?{qs}" if qs else "")
+        return RedirectResponse(url=target, status_code=307)
+
     async def proxy_game_ui(request: Request) -> Response:
         if not is_authorized(request):
             return unauthorized()
         game_id = request.path_params["game_id"]
         subpath = request.path_params.get("subpath", "")
-        tok = _extract_token(request)
-        return await runtime.proxy.forward_ui(request, game_id, subpath, manager_token=tok)
+        expected = runtime.config.access_token.strip()
+        tok = _extract_token(request) or (expected if expected else "")
+        resp = await runtime.proxy.forward_ui(request, game_id, subpath, manager_token=tok)
+        if expected:
+            digest = _ui_cookie_digest(expected)
+            resp.set_cookie(
+                "cgm_ui_auth",
+                digest,
+                path=f"/ui/{game_id}/",
+                httponly=True,
+                samesite="lax",
+            )
+            resp.set_cookie(
+                "cgm_proxy_auth",
+                digest,
+                path=f"/api/games/{game_id}/",
+                httponly=True,
+                samesite="lax",
+            )
+        return resp
 
     # ── SPA Static hosting ──
 
@@ -808,10 +917,12 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
         Route(
             "/api/games/{game_id}/{subpath:path}",
             proxy_game_api,
-            methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         ),
-        Route("/ui/{game_id}", proxy_game_ui, methods=["GET"]),
-        Route("/ui/{game_id}/{subpath:path}", proxy_game_ui, methods=["GET"]),
+        WebSocketRoute("/api/games/{game_id}/{subpath:path}", proxy_game_ws),
+        Route("/ui/{game_id}", proxy_game_ui_redirect, methods=["GET", "HEAD"]),
+        Route("/ui/{game_id}/{subpath:path}", proxy_game_ui, methods=["GET", "HEAD"]),
+        WebSocketRoute("/ui/{game_id}/{subpath:path}", proxy_game_ws),
         Route("/", spa_serve, methods=["GET"]),
         Route("/{path:path}", spa_serve, methods=["GET"]),
     ]

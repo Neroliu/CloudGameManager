@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +24,12 @@ def _env_int(key: str, default: int) -> int:
         return int(raw.strip())
     except ValueError:
         return default
+
+
+def sanitize_account_tag(value: str, default: str = "default") -> str:
+    """Unified ASCII [A-Za-z0-9_-] sanitization for game_id / account_tag directory names."""
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", (value or "").strip()).strip("_")
+    return cleaned or default
 
 
 def detect_docker() -> bool:
@@ -72,12 +79,24 @@ class ManagerConfig:
     browser_idle_timeout_sec: int = 300
     base_game_port: int = 15074
     running_in_docker: bool = False
+    explicit_settings_overrides: set[str] = field(default_factory=set)
 
     @classmethod
     def from_env(cls, **overrides) -> ManagerConfig:
         raw_data_dir = os.environ.get("CGM_DATA_DIR", "").strip()
         if not raw_data_dir:
             raw_data_dir = "/app/data" if detect_docker() else "./data"
+
+        explicit: set[str] = set()
+        for env_key, setting_key in (
+            ("CGM_BROWSER_PATH", "browser_path"),
+            ("CGM_BROWSER_HEADLESS", "browser_headless"),
+            ("CGM_BROWSER_CDP_PORT", "browser_cdp_port"),
+            ("CGM_BROWSER_IDLE_TIMEOUT", "browser_idle_timeout_sec"),
+        ):
+            if os.environ.get(env_key, "").strip():
+                explicit.add(setting_key)
+
         cfg = cls(
             host=os.environ.get("CGM_HOST", "0.0.0.0").strip() or "0.0.0.0",
             port=_env_int("CGM_PORT", 5070),
@@ -92,6 +111,7 @@ class ManagerConfig:
             browser_idle_timeout_sec=max(0, _env_int("CGM_BROWSER_IDLE_TIMEOUT", 300)),
             base_game_port=_env_int("CGM_BASE_GAME_PORT", 15074),
             running_in_docker=detect_docker(),
+            explicit_settings_overrides=explicit,
         )
         for key, value in overrides.items():
             if value is not None:
@@ -99,6 +119,8 @@ class ManagerConfig:
                     setattr(cfg, key, Path(value).resolve())
                 else:
                     setattr(cfg, key, value)
+                if key in ("browser_path", "browser_headless", "browser_cdp_port", "browser_idle_timeout_sec"):
+                    cfg.explicit_settings_overrides.add(key)
         return cfg
 
     @property
@@ -129,8 +151,8 @@ class ManagerConfig:
         return self.games_dir / game_id
 
     def browser_profile_dir(self, game_id: str, account_tag: str = "default") -> Path:
-        safe_game = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in game_id).strip("_") or "default"
-        safe_acc = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in account_tag).strip("_") or "default"
+        safe_game = sanitize_account_tag(game_id, default="default")
+        safe_acc = sanitize_account_tag(account_tag, default="default")
         return self.browser_profiles_dir / safe_game / safe_acc
 
     def ensure_dirs(self) -> None:

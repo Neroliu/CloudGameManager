@@ -132,11 +132,25 @@ class _RedactingFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
-            rendered = record.getMessage()
-            scrubbed = sanitize_log_text(rendered, self._secrets_provider())
-            if scrubbed != rendered:
-                record.msg = scrubbed
-                record.args = ()
+            secrets = self._secrets_provider()
+            if isinstance(record.msg, str):
+                record.msg = sanitize_log_text(record.msg, secrets)
+            if isinstance(record.args, tuple) and record.args:
+                record.args = tuple(
+                    sanitize_log_text(arg, secrets) if isinstance(arg, str) else arg
+                    for arg in record.args
+                )
+            elif isinstance(record.args, dict) and record.args:
+                record.args = {
+                    k: (sanitize_log_text(v, secrets) if isinstance(v, str) else v)
+                    for k, v in record.args.items()
+                }
+            elif not record.args:
+                rendered = record.getMessage()
+                scrubbed = sanitize_log_text(rendered, secrets)
+                if scrubbed != rendered:
+                    record.msg = scrubbed
+                    record.args = ()
         except Exception:
             pass
         return True
@@ -222,6 +236,15 @@ class LogManager:
         self._attach_subchannel("cloudgame_manager.browser", "browser", self.config.logs_dir / "browser.log", level)
         # Dedicated queue channel (also propagates to manager.log)
         self._attach_subchannel("cloudgame_manager.queue", "queue", self.config.logs_dir / "queue.log", level)
+
+        # Scrub query tokens (?token=...) in uvicorn.access logs without breaking AccessFormatter args
+        uvicorn_access = logging.getLogger("uvicorn.access")
+        redacting_filter = _RedactingFilter(self._get_secrets)
+        uvicorn_access.filters = [f for f in uvicorn_access.filters if not isinstance(f, _RedactingFilter)]
+        uvicorn_access.addFilter(redacting_filter)
+        for handler in uvicorn_access.handlers:
+            handler.filters = [f for f in handler.filters if not isinstance(f, _RedactingFilter)]
+            handler.addFilter(redacting_filter)
 
     def _attach_subchannel(self, logger_name: str, channel: str, file_path: Path, level: int) -> None:
         sub_logger = logging.getLogger(logger_name)
@@ -322,13 +345,24 @@ class LogManager:
         return files
 
     def resolve_log_file(self, rel_path: str) -> Path | None:
-        """Resolve a relative log path safely without directory traversal."""
+        """Resolve a relative log path strictly under data/logs or data/games/<game_id>/logs."""
         cleaned = rel_path.strip().lstrip("/")
         if not cleaned or ".." in Path(cleaned).parts:
             return None
         candidate = (self.config.data_dir / cleaned).resolve()
-        allowed_roots = [self.config.logs_dir.resolve(), self.config.games_dir.resolve()]
-        if not any(candidate == r or r in candidate.parents for r in allowed_roots):
+        logs_root = self.config.logs_dir.resolve()
+        games_root = self.config.games_dir.resolve()
+
+        allowed = False
+        if candidate == logs_root or logs_root in candidate.parents:
+            allowed = True
+        elif games_root in candidate.parents:
+            rel_games = candidate.relative_to(games_root)
+            # Only allow data/games/<game_id>/logs/...
+            if len(rel_games.parts) >= 3 and rel_games.parts[1] == "logs":
+                allowed = True
+
+        if not allowed:
             return None
         if not candidate.is_file():
             return None

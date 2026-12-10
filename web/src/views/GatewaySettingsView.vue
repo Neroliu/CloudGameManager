@@ -209,6 +209,14 @@ onMounted(async () => {
             <label class="mb-1 block text-xs text-muted">登录会话默认 TTL（秒）</label>
             <input v-model.number="form.default_login_ttl_sec" type="number" class="input-field" />
           </div>
+          <div>
+            <label class="mb-1 block text-xs text-muted">默认窗口宽度（px）</label>
+            <input v-model.number="form.browser_window_width" type="number" class="input-field" />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs text-muted">默认窗口高度（px）</label>
+            <input v-model.number="form.browser_window_height" type="number" class="input-field" />
+          </div>
         </div>
 
         <div class="mt-4 flex flex-wrap gap-5 text-xs">

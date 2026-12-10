@@ -223,8 +223,11 @@ class TaskQueueManager:
             try:
                 base_url, uds_path = self.process_manager.get_upstream_endpoint(cur.game_id)
                 transport = httpx.AsyncHTTPTransport(uds=uds_path) if uds_path else None
-                async with httpx.AsyncClient(transport=transport, timeout=8.0) as client:
-                    await adapter.abort_running_task(client=client, base_url=base_url, instance=instance)
+                async with httpx.AsyncClient(transport=transport, timeout=20.0, trust_env=False) as client:
+                    if cur.kind == "login_session":
+                        await adapter.release_browser(client=client, base_url=base_url, instance=instance)
+                    else:
+                        await adapter.abort_running_task(client=client, base_url=base_url, instance=instance)
             except Exception:
                 pass
         return {"stopped": True, "task_id": cur.task_id}
@@ -261,6 +264,8 @@ class TaskQueueManager:
         self._current_stop_event = stop_event
         self._login_done_event = asyncio.Event() if task.kind == "login_session" else None
         lease_id = ""
+        adapter = None
+        instance = None
 
         task.status = "preparing"
         task.started_at = utc_now_iso()
@@ -282,6 +287,7 @@ class TaskQueueManager:
                 purpose="login" if task.kind == "login_session" else "task",
                 mode=instance.browser_mode,
                 ttl_sec=task.timeout_sec + 30,
+                viewport=adapter.spec.preferred_viewport,
             )
             lease_id = lease.lease_id
             task.lease_id = lease_id
@@ -305,7 +311,7 @@ class TaskQueueManager:
             else:
                 base_url, uds_path = self.process_manager.get_upstream_endpoint(task.game_id)
                 transport = httpx.AsyncHTTPTransport(uds=uds_path) if uds_path else None
-                async with httpx.AsyncClient(transport=transport) as client:
+                async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
                     try:
                         res = await asyncio.wait_for(
                             adapter.execute_queued_task(
@@ -341,6 +347,15 @@ class TaskQueueManager:
                 task.error = str(err)
                 logger.exception("Task %s failed: %s", task.task_id, err)
         finally:
+            if task.kind == "login_session" and adapter is not None and instance is not None:
+                if self.process_manager.is_running(task.game_id):
+                    try:
+                        base_url, uds_path = self.process_manager.get_upstream_endpoint(task.game_id)
+                        transport = httpx.AsyncHTTPTransport(uds=uds_path) if uds_path else None
+                        async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+                            await adapter.release_browser(client=client, base_url=base_url, instance=instance)
+                    except Exception:
+                        pass
             if lease_id:
                 await self.browser_hub.release_lease(lease_id)
             task.finished_at = utc_now_iso()

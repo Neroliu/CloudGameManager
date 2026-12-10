@@ -18,6 +18,10 @@ export interface GameSpec {
   supports_webui_proxy: boolean
   tags: string[]
   capabilities: string[]
+  submodule_paths?: string[]
+  sync_submodules?: boolean
+  runtime_type?: 'python' | 'dotnet' | 'binary' | string
+  preferred_viewport?: [number, number] | null
   docs_url: string
 }
 
@@ -189,8 +193,11 @@ export interface SystemInfo {
   auth_required: boolean
   tools: {
     git: string
+    git_lfs?: string
     uv: string
     browser: string
+    chromedriver?: string
+    dotnet?: string
   }
   resources: {
     cpu_percent: number

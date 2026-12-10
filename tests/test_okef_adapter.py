@@ -202,3 +202,52 @@ async def test_installer_sync_submodules_with_mirror_and_fallback(tmp_path: Path
     assert commands[1][-2:] == ["--", "assets/nav-grid-data"]
     assert "--depth" not in commands[2]
     assert commands[2][-5:] == ["update", "--init", "--recursive", "--", "assets/nav-grid-data"]
+
+
+@pytest.mark.asyncio
+async def test_installer_git_lfs_root_and_submodule_and_opt_in_submodules(tmp_path: Path):
+    from unittest.mock import patch
+
+    cfg = ManagerConfig(data_dir=tmp_path / "data")
+    cfg.ensure_dirs()
+    settings_store = SettingsStore(cfg)
+    instance_store = InstanceStore(cfg)
+    log_manager = LogManager(cfg)
+    catalog = GameCatalog()
+    installer = GameInstaller(cfg, catalog, settings_store, instance_store, log_manager)
+
+    # Verify opt-in submodule sync defaults across all 5 adapters
+    assert catalog.get("okef").spec.sync_submodules is True
+    assert catalog.get("m7a").spec.sync_submodules is False
+    assert catalog.get("oknte").spec.sync_submodules is False
+    assert catalog.get("bgi").spec.sync_submodules is False
+    assert catalog.get("okww").spec.sync_submodules is False
+
+    # Verify _sync_git_lfs pulls BOTH root repo_dir AND submodule when .gitattributes has filter=lfs
+    repo_dir = tmp_path / "repo"
+    sub_dir = repo_dir / "assets" / "nav-grid-data"
+    sub_dir.mkdir(parents=True)
+    (repo_dir / ".gitattributes").write_text("*.onnx filter=lfs diff=lfs merge=lfs -text\n", encoding="utf-8")
+    (sub_dir / ".gitattributes").write_text("*.npz filter=lfs diff=lfs merge=lfs -text\n", encoding="utf-8")
+
+    job = JobRecord(job_id="j2", game_id="okef", action="install", log_file=str(cfg.job_logs_dir / "j2.log"))
+    lfs_cmds: list[list[str]] = []
+
+    async def fake_run(j, cmd, cwd=None):
+        lfs_cmds.append(cmd)
+        return 0, "ok"
+
+    installer._run_command = fake_run  # type: ignore[method-assign]
+    with patch("cloudgame_manager.installer.shutil.which", return_value="/usr/bin/git-lfs"):
+        await installer._sync_git_lfs(
+            job,
+            "git",
+            repo_dir,
+            mirror_prefix="https://ghproxy.example/",
+            submodule_paths=["assets/nav-grid-data"],
+        )
+
+    assert len(lfs_cmds) == 2
+    assert str(repo_dir) in lfs_cmds[0] and lfs_cmds[0][-2:] == ["lfs", "pull"]
+    assert str(sub_dir) in lfs_cmds[1] and lfs_cmds[1][-2:] == ["lfs", "pull"]
+    assert any("insteadOf=https://github.com/" in arg for arg in lfs_cmds[0])

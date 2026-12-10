@@ -35,7 +35,9 @@ class _MockOkwwBackend:
         self.running_task = False
         self.task_history: list[dict] = []
         self.stop_called = False
+        self.cloudgame_stop_called = False
         self.last_auth_seen = ""
+        self.last_mcp_body: bytes = b""
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -61,12 +63,24 @@ class _MockOkwwBackend:
 
             def do_GET(self):
                 if self.path == "/":
-                    html = b"<!doctype html><html><head><title>OKWW</title></head><body><script>fetch('/api/health')</script></body></html>"
+                    html = (
+                        b'<!doctype html><html><head><title>OKWW</title>'
+                        b'<script src="/assets/app.js"></script></head>'
+                        b'<body><a href="/openapi.json">OpenAPI</a><script>fetch("/api/health")</script></body></html>'
+                    )
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(html)))
                     self.end_headers()
                     self.wfile.write(html)
+                    return
+                if self.path == "/assets/app.js":
+                    js = b"console.log('okww-asset');"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/javascript")
+                    self.send_header("Content-Length", str(len(js)))
+                    self.end_headers()
+                    self.wfile.write(js)
                     return
                 if self.path == "/api/health":
                     self._send_json(200, {"success": True, "message": "healthy", "data": {"status": "ok"}})
@@ -122,6 +136,18 @@ class _MockOkwwBackend:
                     backend.stop_called = True
                     backend.running_task = False
                     self._send_json(200, {"success": True, "message": "stopped", "data": {}})
+                    return
+                if self.path == "/api/cloudgame/stop":
+                    backend.cloudgame_stop_called = True
+                    self._send_json(200, {"success": True, "message": "detached", "data": {}})
+                    return
+                if self.path == "/mcp":
+                    backend.last_mcp_body = raw
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(b'data: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n')
+                    self.wfile.flush()
                     return
                 self._send_json(404, {"success": False, "message": "not found"})
 
@@ -254,11 +280,43 @@ async def test_server_auth_proxy_and_queue_end_to_end(tmp_path: Path):
             assert r_sse.status_code == 200
             assert "hello-sse" in r_sse.text
 
-            # 4. Native WebUI reverse proxy injects shim
+            # 3b. POST SSE (Streamable HTTP MCP) preserves POST method & body
+            r_mcp = await client.post(
+                "/api/games/okww/mcp",
+                headers={**headers, "Accept": "application/json, text/event-stream"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            )
+            assert r_mcp.status_code == 200
+            assert "text/event-stream" in r_mcp.headers["content-type"]
+            assert '"jsonrpc":"2.0"' in r_mcp.text
+            assert b'"ping"' in mock_okww.last_mcp_body
+
+            # 4. Native WebUI 307 redirect, shim rewrite, and scoped HttpOnly cookie for sub-assets
+            r_ui_redir = await client.get(f"/ui/okww?token={manager_token}", follow_redirects=False)
+            assert r_ui_redir.status_code == 307
+            assert r_ui_redir.headers["location"] == f"/ui/okww/?token={manager_token}"
+
             r_ui = await client.get(f"/ui/okww/?token={manager_token}")
             assert r_ui.status_code == 200
             assert 'data-cgm-shim="1"' in r_ui.text
-            assert "/api/games/" in r_ui.text
+            assert "window.__CGM_PROXIED__ = true" in r_ui.text
+            assert 'href="/api/games/okww/openapi.json"' in r_ui.text
+            assert 'src="/ui/okww/assets/app.js"' in r_ui.text
+            assert "searchParams.set('token', tok)" in r_ui.text
+            assert "isGatewayUrl(rewritten)" in r_ui.text
+            assert "window.WebSocket" in r_ui.text
+            assert "cgm_ui_auth=" in r_ui.headers.get("set-cookie", "")
+
+            # Subsequent asset fetch authenticates via scoped HttpOnly cookie without ?token=
+            r_asset = await client.get("/ui/okww/assets/app.js")
+            assert r_asset.status_code == 200
+            assert b"okww-asset" in r_asset.content
+
+            # 4b. Invalid int query params return 400 (not 500) and invalid port config returns 400
+            r_bad_q = await client.get("/api/logs/manager?limit=notanint", headers=headers)
+            assert r_bad_q.status_code == 400
+            r_bad_port = await client.put("/api/manager/games/okww/config", headers=headers, json={"port": 5070})
+            assert r_bad_port.status_code == 400
 
             # 5. Serialized task queue runs task with BrowserHub lease & persists history
             r_enq = await client.post(
@@ -311,6 +369,148 @@ async def test_server_auth_proxy_and_queue_end_to_end(tmp_path: Path):
                 await asyncio.sleep(0.05)
             assert cur["status"] == "completed"
             assert runtime.browser_hub.get_active_lease() is None
+            assert mock_okww.cloudgame_stop_called is True
     finally:
         await runtime.shutdown()
         mock_okww.stop()
+
+
+@pytest.mark.asyncio
+async def test_okww_adapter_env_hardening_and_resilient_polling(tmp_path: Path):
+    from unittest.mock import patch
+
+    from cloudgame_manager.catalog.okww import OkwwAdapter
+    from cloudgame_manager.models import ManagerSettings, QueuedTask
+
+    adapter = OkwwAdapter()
+    game_dir = tmp_path / "games" / "okww"
+    repo_dir = game_dir / "repo"
+    profiles_dir = tmp_path / "profiles"
+    inst = GameInstanceRecord(
+        game_id="okww",
+        port=15074,
+        internal_token="real-secret",
+        browser_mode="cdp",
+        extra_env={"OKWW_ACCESS_TOKEN": "forged", "OKWW_CUSTOM": "yes"},
+    )
+    cmd = adapter.build_launch_command(
+        instance=inst,
+        game_dir=game_dir,
+        repo_dir=repo_dir,
+        venv_python=game_dir / "venv" / "bin" / "python",
+    )
+    assert "--settings-path" in cmd
+    assert str(game_dir / "configs" / "headless_cloud.json") in cmd
+
+    settings = ManagerSettings(browser_path="", http_proxy="http://127.0.0.1:7890")
+    with patch.dict(
+        "os.environ",
+        {"OKWW_ISOLATE_TASK_WORKER": "true", "CGM_BROWSER_PATH": "/usr/local/bin/chromium-container"},
+        clear=False,
+    ):
+        env_cdp = adapter.build_launch_env(
+            instance=inst,
+            game_dir=game_dir,
+            repo_dir=repo_dir,
+            settings=settings,
+            browser_cdp_url="http://127.0.0.1:9222",
+            browser_profiles_dir=profiles_dir,
+        )
+    assert env_cdp["OKWW_ACCESS_TOKEN"] == "real-secret"
+    assert env_cdp["OKWW_ISOLATE_TASK_WORKER"] == "false"
+    assert env_cdp["OKWW_BROWSER_PATH"] == "/usr/local/bin/chromium-container"
+    assert "127.0.0.1" in env_cdp["NO_PROXY"] and "localhost" in env_cdp["no_proxy"]
+
+    inst.browser_mode = "exclusive"
+    env_excl = adapter.build_launch_env(
+        instance=inst,
+        game_dir=game_dir,
+        repo_dir=repo_dir,
+        settings=settings,
+        browser_cdp_url="http://127.0.0.1:9222",
+        browser_profiles_dir=profiles_dir,
+    )
+    assert env_excl["OKWW_CDP_URL"] == ""
+    assert env_excl["CGM_BROWSER_CDP_URL"] == ""
+
+    # Resilient polling: survives transient 500 error and succeeds once status recovers
+    polls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/task/run":
+            return httpx.Response(200, json={"success": True, "data": {"run_id": "run-42", "running": True}})
+        if request.url.path == "/api/task/status":
+            polls["n"] += 1
+            if polls["n"] == 1:
+                return httpx.Response(500, text="temporary glitch")
+            return httpx.Response(
+                200,
+                json={"success": True, "data": {"running": False, "run_id": "run-42", "last_exit_code": 0}},
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        res = await adapter.execute_queued_task(
+            client=client,
+            base_url="http://127.0.0.1:15074",
+            instance=inst,
+            task=QueuedTask(task_id="t1", game_id="okww", kind="run_tasks", payload={"poll_interval": 0.01}),
+            stop_event=asyncio.Event(),
+        )
+    assert res["last_exit_code"] == 0
+    assert polls["n"] == 2
+
+    # Custom task detects HTTP 200 with success=False
+    def custom_fail_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"success": False, "message": "upstream logical error"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(custom_fail_handler)) as client:
+        with pytest.raises(RuntimeError, match="upstream logical error"):
+            await adapter.execute_queued_task(
+                client=client,
+                base_url="http://127.0.0.1:15074",
+                instance=inst,
+                task=QueuedTask(task_id="t2", game_id="okww", kind="custom", payload={"path": "/api/test"}),
+                stop_event=asyncio.Event(),
+            )
+
+
+def test_websocket_proxy_forwards_with_token_swap(tmp_path: Path):
+    import websockets.sync.server as ws_sync_server
+    from starlette.testclient import TestClient
+
+    ws_port = _find_free_port()
+    seen_headers: list[str] = []
+
+    def echo_handler(ws):
+        seen_headers.append(ws.request.headers.get("Authorization", ""))
+        for msg in ws:
+            ws.send(f"echo:{msg}")
+
+    server = ws_sync_server.serve(echo_handler, "127.0.0.1", ws_port)
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+
+    cfg = ManagerConfig.from_env(data_dir=tmp_path / "data", access_token="mgr-ws-secret")
+    runtime = ManagerRuntime(cfg)
+    runtime.instance_store.upsert(
+        GameInstanceRecord(
+            game_id="bgi",
+            installed=True,
+            install_mode="local",
+            local_source_path=str(tmp_path),
+            port=ws_port,
+            internal_token="child-ws-secret",
+        )
+    )
+    runtime.process_manager.is_running = lambda gid: gid == "bgi"  # type: ignore[method-assign]
+    app = create_app(runtime)
+    try:
+        with TestClient(app) as tc:
+            with tc.websocket_connect("/api/games/bgi/ws/v1/logs?token=mgr-ws-secret") as ws:
+                ws.send_text("hello-ws")
+                assert ws.receive_text() == "echo:hello-ws"
+        assert seen_headers == ["Bearer child-ws-secret"]
+    finally:
+        server.shutdown()
+        th.join(timeout=3.0)

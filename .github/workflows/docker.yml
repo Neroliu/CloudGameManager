@@ -156,12 +156,15 @@ jobs:
           sysinfo = json.load(open(sys.argv[2], encoding="utf-8"))["data"]
           assert sysinfo["running_in_docker"] is True, sysinfo
           assert sysinfo["tools"]["git"], f"git missing: {sysinfo['tools']}"
+          assert sysinfo["tools"]["git_lfs"], f"git-lfs missing: {sysinfo['tools']}"
           assert sysinfo["tools"]["uv"], f"uv missing: {sysinfo['tools']}"
           assert sysinfo["tools"]["browser"], f"chromium missing: {sysinfo['tools']}"
+          assert sysinfo["tools"]["chromedriver"], f"chromedriver missing: {sysinfo['tools']}"
 
           catalog = json.load(open(sys.argv[3], encoding="utf-8"))["data"]
           ids = {item["spec"]["id"] for item in catalog}
-          assert "okww" in ids, f"okww missing from catalog: {ids}"
+          expected_ids = {"okww", "m7a", "okef", "oknte", "bgi"}
+          assert expected_ids <= ids, f"missing catalog games: {expected_ids - ids} (got {ids})"
 
           gateway = json.load(open(sys.argv[4], encoding="utf-8"))["data"]
           assert gateway["queue_endpoint"] == "/api/queue/tasks"

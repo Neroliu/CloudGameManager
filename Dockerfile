@@ -35,9 +35,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         chromium-driver \
         fonts-noto-cjk \
         libatomic1 \
+        libfreetype6 \
         libgl1 \
         libglib2.0-0 \
         libgomp1 \
+        libgtk-3-0 \
+        libharfbuzz0b \
         libicu72 \
         libjpeg62-turbo \
         libpng16-16 \
@@ -56,6 +59,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libgbm1 \
         libasound2 \
         tini \
+    && git lfs install --system \
     && rm -rf /var/lib/apt/lists/*
 
 # Wrapper script ensuring container-safe Chromium flags even if a child engine launches Chromium directly
