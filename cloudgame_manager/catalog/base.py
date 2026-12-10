@@ -30,6 +30,7 @@ class GameSpec:
     tags: list[str] = field(default_factory=list)
     capabilities: list[str] = field(default_factory=list)
     submodule_paths: list[str] = field(default_factory=list)
+    runtime_type: str = "python"  # "python" | "dotnet" | "binary"
     docs_url: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -50,7 +51,25 @@ class GameAdapter(ABC):
         use_uv: bool,
         pypi_index_url: str = "",
     ) -> list[tuple[str, list[str]]]:
-        """Return ordered (stage_label, command_argv) steps to install Python dependencies."""
+        """Return ordered (stage_label, command_argv) steps to install dependencies."""
+
+    def build_runtime_install_commands(
+        self,
+        *,
+        game_dir: Path,
+        repo_dir: Path,
+        venv_python: Path,
+        use_uv: bool,
+        pypi_index_url: str = "",
+        git_mirror_prefix: str = "",
+    ) -> list[tuple[str, list[str]]]:
+        """Extended install hook with access to game_dir and git_mirror_prefix (used by non-Python runtimes)."""
+        return self.build_install_commands(
+            repo_dir=repo_dir,
+            venv_python=venv_python,
+            use_uv=use_uv,
+            pypi_index_url=pypi_index_url,
+        )
 
     def post_install(
         self,

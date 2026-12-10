@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from cloudgame_manager.catalog.base import GameAdapter, GameSpec
+from cloudgame_manager.catalog.bgi import BgiAdapter
 from cloudgame_manager.catalog.m7a import M7aAdapter
 from cloudgame_manager.catalog.okef import OkefAdapter
 from cloudgame_manager.catalog.oknte import OknteAdapter
@@ -15,7 +16,7 @@ class GameCatalog:
     def __init__(self, adapters: list[GameAdapter] | None = None):
         self._adapters: dict[str, GameAdapter] = {}
         for adapter in (
-            adapters if adapters is not None else [OkwwAdapter(), M7aAdapter(), OkefAdapter(), OknteAdapter()]
+            adapters if adapters is not None else [OkwwAdapter(), M7aAdapter(), OkefAdapter(), OknteAdapter(), BgiAdapter()]
         ):
             self.register(adapter)
 

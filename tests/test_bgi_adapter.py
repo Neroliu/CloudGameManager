@@ -1,0 +1,194 @@
+"""Tests for BetterGI (better-genshin-impact / bgi) dual-mode adapter and non-Python installer support."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+import pytest
+
+from cloudgame_manager.catalog import GameCatalog
+from cloudgame_manager.catalog.bgi import BgiAdapter
+from cloudgame_manager.models import GameInstanceRecord, ManagerSettings, QueuedTask
+
+
+def test_bgi_registered_in_default_catalog():
+    catalog = GameCatalog()
+    adapter = catalog.get("bgi")
+    assert adapter is not None
+    assert isinstance(adapter, BgiAdapter)
+    assert adapter.spec.id == "bgi"
+    assert adapter.spec.default_port == 15078
+    assert adapter.spec.runtime_type == "dotnet"
+    assert adapter.spec.supports_cdp is True
+    assert adapter.spec.supports_webui_proxy is True
+    assert "qrcode_login" in adapter.spec.capabilities
+    assert "shared_browser_cdp" in adapter.spec.capabilities
+
+
+def test_bgi_dual_mode_install_dotnet_source_vs_release_download(tmp_path: Path):
+    adapter = BgiAdapter()
+    game_dir = tmp_path / "games" / "bgi"
+    repo_dir = game_dir / "repo"
+    csproj = repo_dir / "BetterGenshinImpact.Headless" / "BetterGenshinImpact.Headless.csproj"
+    csproj.parent.mkdir(parents=True)
+    csproj.write_text("<Project />", encoding="utf-8")
+
+    # Mode 1: dotnet SDK available -> dotnet publish from source
+    with patch("cloudgame_manager.catalog.bgi.shutil.which", return_value="/usr/local/bin/dotnet"):
+        steps = adapter.build_runtime_install_commands(
+            game_dir=game_dir,
+            repo_dir=repo_dir,
+            venv_python=game_dir / "venv" / "bin" / "python",
+            use_uv=True,
+        )
+    assert len(steps) == 1
+    label, cmd = steps[0]
+    assert "源码构建" in label
+    assert cmd[:3] == ["/usr/local/bin/dotnet", "publish", str(csproj)]
+    assert str(game_dir / "bin") in cmd
+
+    # Mode 2: no dotnet SDK -> download self-contained GitHub release archive (with mirror prefix)
+    with patch("cloudgame_manager.catalog.bgi.shutil.which", return_value=None):
+        steps = adapter.build_runtime_install_commands(
+            game_dir=game_dir,
+            repo_dir=repo_dir,
+            venv_python=game_dir / "venv" / "bin" / "python",
+            use_uv=True,
+            git_mirror_prefix="https://ghproxy.example/",
+        )
+    assert len(steps) == 1
+    label, cmd = steps[0]
+    assert "预构建" in label
+    assert cmd[1] == "-c"
+    assert "https://ghproxy.example/https://github.com/Neroliu/better-genshin-impact/releases/download/headless-latest/" in cmd[2]
+
+
+def test_bgi_launch_command_and_env(tmp_path: Path):
+    adapter = BgiAdapter()
+    game_dir = tmp_path / "games" / "bgi"
+    repo_dir = game_dir / "repo"
+    profiles_dir = tmp_path / "profiles"
+    instance = GameInstanceRecord(
+        game_id="bgi",
+        port=15078,
+        internal_token="bgi-secret",
+        browser_mode="cdp",
+        extra_env={"BGI_CUSTOM_FLAG": "1"},
+    )
+    adapter.post_install(
+        instance=instance,
+        game_dir=game_dir,
+        repo_dir=repo_dir,
+        browser_profiles_dir=profiles_dir,
+    )
+    assert (game_dir / "userdata").is_dir()
+    assert (game_dir / "logs").is_dir()
+    assert (profiles_dir / "bgi").is_dir()
+
+    # Native self-contained executable takes precedence when executable
+    native_exe = game_dir / "bin" / "BetterGI.Headless"
+    native_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    native_exe.chmod(0o755)
+    cmd = adapter.build_launch_command(
+        instance=instance,
+        game_dir=game_dir,
+        repo_dir=repo_dir,
+        venv_python=game_dir / "venv" / "bin" / "python",
+    )
+    assert cmd[0] == str(native_exe)
+    assert "--port" in cmd and "15078" in cmd
+    assert "--no-scheduler" in cmd
+
+    # Fallback to dotnet + dll when native exe absent
+    native_exe.unlink()
+    dll = game_dir / "bin" / "BetterGI.Headless.dll"
+    dll.write_bytes(b"dll")
+    with patch("cloudgame_manager.catalog.bgi.shutil.which", return_value="/usr/local/bin/dotnet"):
+        cmd_dll = adapter.build_launch_command(
+            instance=instance,
+            game_dir=game_dir,
+            repo_dir=repo_dir,
+            venv_python=game_dir / "venv" / "bin" / "python",
+        )
+    assert cmd_dll[:2] == ["/usr/local/bin/dotnet", str(dll)]
+
+    settings = ManagerSettings(
+        browser_headless=True,
+        browser_mute_audio=True,
+        browser_path="/usr/bin/chromium",
+        https_proxy="http://127.0.0.1:7890",
+    )
+    env = adapter.build_launch_env(
+        instance=instance,
+        game_dir=game_dir,
+        repo_dir=repo_dir,
+        settings=settings,
+        browser_cdp_url="http://127.0.0.1:9222",
+        browser_profiles_dir=profiles_dir,
+    )
+    assert env["BGI_PORT"] == "15078"
+    assert env["BGI_ACCESS_TOKEN"] == "bgi-secret"
+    assert env["BGI_CDP_URL"] == "http://127.0.0.1:9222"
+    assert env["CGM_BROWSER_CDP_URL"] == "http://127.0.0.1:9222"
+    assert env["BGI_NO_SCHEDULER"] == "true"
+    assert env["BGI_CUSTOM_FLAG"] == "1"
+    assert env["HTTPS_PROXY"] == "http://127.0.0.1:7890"
+
+
+@pytest.mark.asyncio
+async def test_bgi_execute_queued_task_and_abort():
+    adapter = BgiAdapter()
+    instance = GameInstanceRecord(game_id="bgi", port=15078, internal_token="tok-1")
+    poll_count = 0
+    seen_requests: list[tuple[str, str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal poll_count
+        assert request.headers.get("authorization") == "Bearer tok-1"
+        body = request.content.decode() if request.content else "{}"
+        import json as _json
+
+        parsed = _json.loads(body) if body else {}
+        seen_requests.append((request.method, request.url.path, parsed))
+
+        if request.url.path == "/api/task/run":
+            return httpx.Response(200, json={"success": True, "message": "ok", "data": {"run_id": "r1"}})
+        if request.url.path == "/api/task/status":
+            poll_count += 1
+            if poll_count == 1:
+                return httpx.Response(200, json={"success": True, "data": {"running": True, "current_task": "one_dragon"}})
+            return httpx.Response(
+                200,
+                json={"success": True, "data": {"running": False, "last_exit_code": 0, "last_task": "one_dragon"}},
+            )
+        if request.url.path == "/api/task/stop":
+            return httpx.Response(200, json={"success": True, "message": "stopped"})
+        return httpx.Response(404, json={"success": False, "message": "not found"})
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        task = QueuedTask(
+            task_id="t1",
+            game_id="bgi",
+            kind="run_tasks",
+            account_tag="acc1",
+            payload={"tasks": ["one_dragon"], "poll_interval": 0.01},
+        )
+        result = await adapter.execute_queued_task(
+            client=client,
+            base_url="http://127.0.0.1:15078",
+            instance=instance,
+            task=task,
+            stop_event=asyncio.Event(),
+        )
+        assert result["running"] is False
+        assert result["last_exit_code"] == 0
+        assert seen_requests[0][1] == "/api/task/run"
+        assert seen_requests[0][2]["account_tag"] == "acc1"
+        assert seen_requests[0][2]["tasks"] == ["one_dragon"]
+
+        await adapter.abort_running_task(client=client, base_url="http://127.0.0.1:15078", instance=instance)
+        assert seen_requests[-1][1] == "/api/task/stop"

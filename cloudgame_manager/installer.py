@@ -430,31 +430,38 @@ class GameInstaller:
 
                 commit_sha = await self._read_git_sha(repo_dir)
 
-                # Step 2: Create isolated virtual environment
-                job.stage = "创建独立 Python 虚拟环境"
-                job.progress = 35
+                # Step 2: Create isolated virtual environment (Python backends only)
                 use_uv = shutil.which("uv") is not None
                 venv_python = resolve_venv_python(venv_dir)
-                if not venv_python.is_file():
-                    if use_uv:
-                        rc, tail = await self._run_command(
-                            job, [shutil.which("uv") or "uv", "venv", str(venv_dir), "--python", sys.executable]
-                        )
+                if adapter.spec.runtime_type == "python":
+                    job.stage = "创建独立 Python 虚拟环境"
+                    job.progress = 35
+                    if not venv_python.is_file():
+                        if use_uv:
+                            rc, tail = await self._run_command(
+                                job, [shutil.which("uv") or "uv", "venv", str(venv_dir), "--python", sys.executable]
+                            )
+                        else:
+                            rc, tail = await self._run_command(job, [sys.executable, "-m", "venv", str(venv_dir)])
+                        if rc != 0 or not venv_python.is_file():
+                            raise InstallerError(f"创建虚拟环境失败: {tail}")
                     else:
-                        rc, tail = await self._run_command(job, [sys.executable, "-m", "venv", str(venv_dir)])
-                    if rc != 0 or not venv_python.is_file():
-                        raise InstallerError(f"创建虚拟环境失败: {tail}")
+                        self._emit_job_log(job, f"复用已存在的虚拟环境: {venv_dir}")
                 else:
-                    self._emit_job_log(job, f"复用已存在的虚拟环境: {venv_dir}")
+                    job.stage = f"准备 {adapter.spec.runtime_type} 原生运行环境"
+                    job.progress = 35
+                    self._emit_job_log(job, f"非 Python 运行时 ({adapter.spec.runtime_type})，跳过 Python 虚拟环境创建")
 
-                # Step 3: Install dependencies
+                # Step 3: Install dependencies / build or fetch runtime binary
                 if not skip_deps:
-                    pypi_url = self.settings_store.get().pypi_index_url
-                    steps = adapter.build_install_commands(
+                    mgr_settings = self.settings_store.get()
+                    steps = adapter.build_runtime_install_commands(
+                        game_dir=game_dir,
                         repo_dir=repo_dir,
                         venv_python=venv_python,
                         use_uv=use_uv,
-                        pypi_index_url=pypi_url,
+                        pypi_index_url=mgr_settings.pypi_index_url,
+                        git_mirror_prefix=mgr_settings.git_mirror_prefix,
                     )
                     total = max(1, len(steps))
                     for idx, (label, cmd) in enumerate(steps):
@@ -580,11 +587,14 @@ class GameInstaller:
 
                 if not skip_deps:
                     use_uv = shutil.which("uv") is not None
-                    steps = adapter.build_install_commands(
+                    mgr_settings = self.settings_store.get()
+                    steps = adapter.build_runtime_install_commands(
+                        game_dir=game_dir,
                         repo_dir=repo_dir,
                         venv_python=venv_python,
                         use_uv=use_uv,
-                        pypi_index_url=self.settings_store.get().pypi_index_url,
+                        pypi_index_url=mgr_settings.pypi_index_url,
+                        git_mirror_prefix=mgr_settings.git_mirror_prefix,
                     )
                     total = max(1, len(steps))
                     for idx, (label, cmd) in enumerate(steps):

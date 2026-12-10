@@ -38,6 +38,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libgl1 \
         libglib2.0-0 \
         libgomp1 \
+        libicu72 \
+        libjpeg62-turbo \
+        libpng16-16 \
+        libtiff6 \
+        libwebp7 \
         libnss3 \
         libatk1.0-0 \
         libatk-bridge2.0-0 \

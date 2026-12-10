@@ -205,7 +205,7 @@ class ProcessManager:
                 raise ProcessManagerError(f"源码目录不存在: {repo_dir}")
 
             venv_python = resolve_venv_python(game_dir / "venv")
-            if not venv_python.is_file():
+            if adapter.spec.runtime_type == "python" and not venv_python.is_file():
                 raise ProcessManagerError(f"虚拟环境不存在，请先安装或重装 {game_id}: {venv_python}")
 
             if instance.internal_token:
