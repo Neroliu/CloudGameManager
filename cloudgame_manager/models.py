@@ -30,6 +30,12 @@ class ManagerSettings:
     default_task_timeout_sec: int = 1800
     default_login_ttl_sec: int = 300
     auto_wake_on_proxy: bool = False
+    self_update_repo_url: str = "https://github.com/Neroliu/CloudGameManager.git"
+    self_update_branch: str = "main"
+    self_update_auto_check: bool = True
+    self_update_check_time: str = "04:00"
+    self_update_auto_apply: bool = False
+    self_update_webui_url: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

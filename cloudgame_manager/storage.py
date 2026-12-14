@@ -44,6 +44,12 @@ class SettingsStore:
             browser_headless=self._config.browser_headless,
             browser_cdp_port=self._config.browser_cdp_port,
             browser_idle_timeout_sec=self._config.browser_idle_timeout_sec,
+            self_update_repo_url=self._config.self_update_repo_url,
+            self_update_branch=self._config.self_update_branch,
+            self_update_auto_check=self._config.self_update_auto_check,
+            self_update_check_time=self._config.self_update_check_time,
+            self_update_auto_apply=self._config.self_update_auto_apply,
+            self_update_webui_url=self._config.self_update_webui_url,
         )
         if isinstance(raw, dict) and raw:
             merged = {**base.to_dict(), **raw}

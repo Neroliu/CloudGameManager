@@ -62,7 +62,7 @@ export interface GameProcessStatus {
 export interface JobRecord {
   job_id: string
   game_id: string
-  action: 'install' | 'update' | 'reinstall' | 'uninstall'
+  action: 'install' | 'update' | 'reinstall' | 'uninstall' | 'self_update'
   status: 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled'
   stage: string
   progress: number
@@ -70,6 +70,38 @@ export interface JobRecord {
   finished_at: string
   error: string
   log_file: string
+}
+
+export interface SelfUpdateCommit {
+  sha: string
+  message: string
+  date?: string
+}
+
+export interface SelfUpdateStatus {
+  current_version: string
+  current_sha: string
+  remote_sha: string
+  update_available: boolean
+  commits: SelfUpdateCommit[]
+  mode: 'docker_overlay' | 'host_git' | string
+  running_from_overlay: boolean
+  overlay_enabled: boolean
+  overlay_dir: string
+  previous_sha: string
+  rollback_available: boolean
+  rollback_reason: string
+  last_checked_at: string
+  last_updated_at: string
+  last_error: string
+  repo_url: string
+  branch: string
+  webui_url: string
+  auto_check: boolean
+  check_time: string
+  auto_apply: boolean
+  next_check_at: string
+  active_job: JobRecord | null
 }
 
 export interface GameView {
@@ -182,6 +214,12 @@ export interface ManagerSettings {
   default_task_timeout_sec: number
   default_login_ttl_sec: number
   auto_wake_on_proxy: boolean
+  self_update_repo_url: string
+  self_update_branch: string
+  self_update_auto_check: boolean
+  self_update_check_time: string
+  self_update_auto_apply: boolean
+  self_update_webui_url: string
 }
 
 export interface SystemInfo {

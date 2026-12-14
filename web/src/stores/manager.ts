@@ -7,6 +7,7 @@ import type {
   JobRecord,
   ManagerSettings,
   QueueSnapshot,
+  SelfUpdateStatus,
   SystemInfo,
 } from '../types'
 
@@ -39,6 +40,7 @@ export const store = reactive({
     history: [],
   } as QueueSnapshot,
   settings: null as ManagerSettings | null,
+  updateStatus: null as SelfUpdateStatus | null,
 
   activeJobDrawer: null as JobRecord | null,
   toasts: [] as ToastItem[],
@@ -124,10 +126,24 @@ export async function refreshSettings(silent = true) {
   }
 }
 
+export async function refreshUpdateStatus(silent = true) {
+  try {
+    const res = await apiRequest<SelfUpdateStatus>('/api/manager/update/status')
+    store.updateStatus = res.data
+  } catch (err) {
+    handleErr(err, silent)
+  }
+}
+
 export async function refreshAll() {
   store.loading = true
   try {
-    await Promise.all([refreshOverview(false), refreshBrowserProfiles(true), refreshSettings(true)])
+    await Promise.all([
+      refreshOverview(false),
+      refreshBrowserProfiles(true),
+      refreshSettings(true),
+      refreshUpdateStatus(true),
+    ])
   } finally {
     store.loading = false
   }

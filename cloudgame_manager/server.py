@@ -26,13 +26,14 @@ from starlette.websockets import WebSocket
 from cloudgame_manager import __version__
 from cloudgame_manager.browser_hub import BrowserBusyError, BrowserHub, BrowserHubError
 from cloudgame_manager.catalog import GameCatalog
-from cloudgame_manager.config import ManagerConfig, detect_browser_path
+from cloudgame_manager.config import ManagerConfig, detect_browser_path, validate_hhmm
 from cloudgame_manager.installer import GameInstaller, InstallerError
 from cloudgame_manager.logging_setup import LogManager
 from cloudgame_manager.models import utc_now_iso
 from cloudgame_manager.process_manager import ProcessManager, ProcessManagerError
 from cloudgame_manager.proxy import GameProxy
 from cloudgame_manager.queue_manager import QueueError, TaskQueueManager
+from cloudgame_manager.self_updater import SelfUpdateBusyError, SelfUpdateError, SelfUpdater
 from cloudgame_manager.storage import InstanceStore, QueueHistoryStore, SettingsStore
 
 logger = logging.getLogger("cloudgame_manager.server")
@@ -103,7 +104,39 @@ class ManagerRuntime:
             self.instance_store,
             self.process_manager,
         )
+        self.restart_requested: bool = False
+        self._uvicorn_server: Any = None
+        self.self_updater = SelfUpdater(
+            self.config,
+            self.settings_store,
+            self.log_manager,
+            is_busy_callback=self.is_busy_for_maintenance,
+            request_restart_callback=self.request_restart,
+        )
         self.browser_hub.set_lease_interrupted_callback(self._on_browser_lease_interrupted)
+
+    def attach_uvicorn_server(self, server: Any) -> None:
+        self._uvicorn_server = server
+
+    def is_busy_for_maintenance(self) -> tuple[bool, str]:
+        snap = self.queue_manager.get_snapshot(history_limit=0)
+        cur = snap.get("current")
+        if cur is not None:
+            return True, f"任务队列正在执行 {cur.get('game_id')}/{cur.get('kind')} ({cur.get('task_id')})"
+        for gid in self.catalog.list_ids():
+            active = self.installer.get_active_job_for_game(gid)
+            if active is not None:
+                return True, f"游戏 {gid} 正在执行 {active.action} 任务 ({active.job_id})"
+        return False, ""
+
+    def request_restart(self) -> None:
+        """Signal uvicorn to exit gracefully so main.py / docker-entrypoint restarts with EXIT_RESTART=42."""
+        self.restart_requested = True
+        logger.warning("Graceful restart requested for CloudGameManager")
+        if self._uvicorn_server is not None:
+            self._uvicorn_server.should_exit = True
+        else:
+            logger.info("No uvicorn server attached (test/ASGI mode); restart_requested flag recorded")
 
     async def _on_browser_lease_interrupted(self, lease, reason: str) -> None:
         logger.warning(
@@ -117,18 +150,21 @@ class ManagerRuntime:
 
     async def startup(self) -> None:
         logger.info(
-            "CloudGameManager v%s starting (docker=%s, data_dir=%s)",
+            "CloudGameManager v%s starting (docker=%s, overlay=%s, data_dir=%s)",
             __version__,
             self.config.running_in_docker,
+            self.self_updater.running_from_overlay,
             self.config.data_dir,
         )
         self.browser_hub.start_background_monitor()
         self.process_manager.start_background_monitor()
         self.queue_manager.start()
+        self.self_updater.start_scheduler()
         await self.process_manager.start_auto_start_games()
 
     async def shutdown(self) -> None:
         logger.info("CloudGameManager shutting down...")
+        await self.self_updater.stop_scheduler()
         await self.queue_manager.shutdown()
         await self.process_manager.shutdown_all()
         await self.browser_hub.shutdown()
@@ -206,6 +242,11 @@ def build_openapi_spec() -> dict[str, Any]:
             "/api/manager/games/{game_id}/stop": {"post": {"summary": "Stop game subprocess"}},
             "/api/manager/games/{game_id}/restart": {"post": {"summary": "Restart game subprocess"}},
             "/api/manager/games/{game_id}/config": {"get": {"summary": "Read instance config"}, "put": {"summary": "Update instance config"}},
+            "/api/manager/update/status": {"get": {"summary": "Get CloudGameManager version and self-update status"}},
+            "/api/manager/update/check": {"post": {"summary": "Check remote repository for CloudGameManager updates"}},
+            "/api/manager/update/apply": {"post": {"summary": "Apply CloudGameManager self-update asynchronously"}},
+            "/api/manager/update/rollback": {"post": {"summary": "Rollback CloudGameManager self-update overlay or commit"}},
+            "/api/manager/restart": {"post": {"summary": "Gracefully restart CloudGameManager"}},
             "/api/browser/status": {"get": {"summary": "Shared BrowserHub status, CDP info, and active lease"}},
             "/api/browser/start": {"post": {"summary": "Start shared headless Chromium"}},
             "/api/browser/stop": {"post": {"summary": "Stop shared headless Chromium"}},
@@ -501,13 +542,20 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
             limit = _parse_int_query(request, "limit", 50, min_val=1, max_val=500)
         except ValueError as err:
             return JSONResponse(envelope(False, str(err)), status_code=400)
-        return JSONResponse(envelope(True, "ok", runtime.installer.list_jobs(game_id=game_id, limit=limit)))
+        items = runtime.installer.list_jobs(game_id=game_id, limit=limit)
+        if not game_id or game_id == "cloudgame-manager":
+            items = sorted(
+                [*items, *runtime.self_updater.list_jobs(limit=limit)],
+                key=lambda j: j.get("started_at", ""),
+                reverse=True,
+            )[:limit]
+        return JSONResponse(envelope(True, "ok", items))
 
     async def get_job(request: Request) -> Response:
         if not is_authorized(request):
             return unauthorized()
         job_id = request.path_params["job_id"]
-        job = runtime.installer.get_job(job_id)
+        job = runtime.installer.get_job(job_id) or runtime.self_updater.get_job(job_id)
         if job is None:
             return JSONResponse(envelope(False, f"任务不存在: {job_id}"), status_code=404)
         return JSONResponse(envelope(True, "ok", job.to_dict()))
@@ -541,10 +589,75 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
                 cdp_port = int(body["browser_cdp_port"])
                 runtime.instance_store.validate_port(cdp_port, reserved_ports={runtime.config.port})
                 body["browser_cdp_port"] = cdp_port
+            if "self_update_check_time" in body and body["self_update_check_time"] is not None:
+                body["self_update_check_time"] = validate_hhmm(str(body["self_update_check_time"]))
             updated = runtime.settings_store.update(body)
             return JSONResponse(envelope(True, "已保存全局设置", updated.to_dict()))
         except ValueError as err:
             return JSONResponse(envelope(False, str(err)), status_code=400)
+
+    # ── Self-Update & Restart endpoints ──
+
+    async def update_status(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        return JSONResponse(envelope(True, "ok", runtime.self_updater.get_status()))
+
+    async def update_check(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        try:
+            st = await runtime.self_updater.check_for_updates()
+            msg = "发现新版本" if st.get("update_available") else "当前已是最新版本"
+            return JSONResponse(envelope(True, msg, st))
+        except SelfUpdateError as err:
+            return JSONResponse(envelope(False, str(err), code="UPDATE_CHECK_FAILED"), status_code=400)
+
+    async def update_apply(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        try:
+            body = await _read_json_body(request)
+            job = runtime.self_updater.start_update(
+                restart=bool(body.get("restart", True)),
+                force=bool(body.get("force", False)),
+                update_webui=bool(body.get("update_webui", True)),
+            )
+            return JSONResponse(envelope(True, "已启动 CloudGameManager 自更新任务", job.to_dict()), status_code=202)
+        except SelfUpdateBusyError as err:
+            return JSONResponse(envelope(False, str(err), code="QUEUE_BUSY"), status_code=409)
+        except (SelfUpdateError, ValueError) as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
+
+    async def update_rollback(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        try:
+            body = await _read_json_body(request)
+            st = await runtime.self_updater.rollback(
+                restart=bool(body.get("restart", True)),
+                force=bool(body.get("force", False)),
+            )
+            return JSONResponse(envelope(True, "已触发回滚，服务即将重启" if body.get("restart", True) else "已回滚", st))
+        except SelfUpdateBusyError as err:
+            return JSONResponse(envelope(False, str(err), code="QUEUE_BUSY"), status_code=409)
+        except (SelfUpdateError, ValueError) as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
+
+    async def manager_restart(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        try:
+            body = await _read_json_body(request)
+        except ValueError as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
+        force = bool(body.get("force", False))
+        if not force:
+            busy, reason = runtime.is_busy_for_maintenance()
+            if busy:
+                return JSONResponse(envelope(False, reason, code="QUEUE_BUSY"), status_code=409)
+        runtime.self_updater._schedule_restart(delay_sec=0.5)
+        return JSONResponse(envelope(True, "CloudGameManager 正在优雅重启", {"restarting": True}))
 
     # ── BrowserHub endpoints ──
 
@@ -893,6 +1006,11 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
         Route("/api/manager/jobs/{job_id}/logs", job_logs, methods=["GET"]),
         Route("/api/manager/jobs/{job_id}/logs/stream", job_logs_stream, methods=["GET"]),
         Route("/api/manager/settings", manager_settings, methods=["GET", "PUT"]),
+        Route("/api/manager/update/status", update_status, methods=["GET"]),
+        Route("/api/manager/update/check", update_check, methods=["POST"]),
+        Route("/api/manager/update/apply", update_apply, methods=["POST"]),
+        Route("/api/manager/update/rollback", update_rollback, methods=["POST"]),
+        Route("/api/manager/restart", manager_restart, methods=["POST"]),
         Route("/api/browser/status", browser_status, methods=["GET"]),
         Route("/api/browser/start", browser_start, methods=["POST"]),
         Route("/api/browser/stop", browser_stop, methods=["POST"]),

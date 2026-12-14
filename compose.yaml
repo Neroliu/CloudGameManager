@@ -29,6 +29,10 @@ services:
       CGM_BROWSER_CDP_PORT: "9222"
       # 空闲自动关闭共享无头浏览器释放内存（秒）；0 表示常驻不自动关闭
       CGM_BROWSER_IDLE_TIMEOUT: "300"
+      # 自更新设置：每日自动检查更新，无需频繁重新拉取 Docker 镜像
+      CGM_SELF_UPDATE_AUTO_CHECK: "true"
+      CGM_SELF_UPDATE_CHECK_TIME: "04:00"
+      CGM_SELF_UPDATE_AUTO_APPLY: "false"
       # 可选：为容器内安装/访问云游戏配置代理
       # HTTP_PROXY: "http://172.17.0.1:7890"
       # HTTPS_PROXY: "http://172.17.0.1:7890"

@@ -36,3 +36,41 @@ jobs:
       - name: Type-check & build
         working-directory: web
         run: npm run build
+
+  publish-webui:
+    name: Publish Prebuilt WebUI Bundle (webui-latest)
+    needs: [backend-test, frontend-build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: "web/package-lock.json"
+      - name: Build WebUI bundle
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+      - name: Package cloudgame-manager-webui.tar.gz
+        run: |
+          tar -czf cloudgame-manager-webui.tar.gz -C cloudgame_manager/static .
+          ls -lh cloudgame-manager-webui.tar.gz
+      - name: Upload to rolling GitHub Release (webui-latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view webui-latest >/dev/null 2>&1; then
+            gh release upload webui-latest cloudgame-manager-webui.tar.gz --clobber
+            gh release edit webui-latest --target "${{ github.sha }}" --notes "Prebuilt Vue 3 WebUI bundle for CloudGameManager self-update (commit ${GITHUB_SHA::12})."
+          else
+            gh release create webui-latest cloudgame-manager-webui.tar.gz \
+              --target "${{ github.sha }}" \
+              --title "CloudGameManager WebUI (latest)" \
+              --notes "Prebuilt Vue 3 WebUI bundle for CloudGameManager self-update (commit ${GITHUB_SHA::12})."
+          fi

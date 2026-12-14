@@ -12,6 +12,7 @@ import {
   RefreshCw,
   KeyRound,
   Cloud,
+  ArrowUpCircle,
 } from 'lucide-vue-next'
 import { applyTheme, refreshAll, refreshOverview, store, verifyAndSaveToken, type NavTab } from './stores/manager'
 import DashboardView from './views/DashboardView.vue'
@@ -110,6 +111,16 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="flex items-center gap-2">
+          <button
+            v-if="store.updateStatus?.update_available"
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/15 px-2.5 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/25"
+            title="点击前往设置页查看并更新 CloudGameManager"
+            @click="store.activeTab = 'settings'"
+          >
+            <ArrowUpCircle class="h-3.5 w-3.5" />
+            <span class="hidden sm:inline">发现新版本</span>
+          </button>
           <button
             type="button"
             class="elevated-card inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs hover:border-sky-400/60"

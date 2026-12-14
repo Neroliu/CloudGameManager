@@ -72,9 +72,12 @@ RUN pip install --no-cache-dir uv
 
 WORKDIR /app
 
+ARG CGM_BUILD_SHA=""
+
 COPY pyproject.toml requirements.txt main.py README.md ./
 COPY cloudgame_manager ./cloudgame_manager
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && python -c "import datetime, json, pathlib; pathlib.Path('/app/cloudgame_manager/BUILD_INFO.json').write_text(json.dumps({'commit_sha': '${CGM_BUILD_SHA}', 'built_at': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')}, indent=2), encoding='utf-8')"
 
 # Copy compiled Vue 3 frontend bundle from Stage 1
 COPY --from=webui /build/cloudgame_manager/static /app/cloudgame_manager/static

@@ -8,7 +8,9 @@ import LogTerminal from './LogTerminal.vue'
 import StatusBadge from './StatusBadge.vue'
 
 const job = ref<JobRecord | null>(null)
+const waitingReconnect = ref(false)
 let timer: number | null = null
+let reconnectTimer: number | null = null
 
 const streamUrl = computed(() =>
   job.value ? `/api/manager/jobs/${encodeURIComponent(job.value.job_id)}/logs/stream` : '',
@@ -21,6 +23,36 @@ const tone = computed(() => {
   return 'info'
 })
 
+function startRestartReconnectWatcher() {
+  if (reconnectTimer !== null) return
+  waitingReconnect.value = true
+  let sawDown = false
+  let ticks = 0
+  reconnectTimer = window.setInterval(async () => {
+    ticks += 1
+    try {
+      const res = await fetch('/api/health', { cache: 'no-store' })
+      if (res.ok && (sawDown || ticks >= 4)) {
+        stopReconnectWatcher()
+        window.location.reload()
+      }
+    } catch {
+      sawDown = true
+    }
+    if (ticks > 90) {
+      stopReconnectWatcher()
+    }
+  }, 1500)
+}
+
+function stopReconnectWatcher() {
+  if (reconnectTimer !== null) {
+    clearInterval(reconnectTimer)
+    reconnectTimer = null
+  }
+  waitingReconnect.value = false
+}
+
 async function pollJob() {
   if (!job.value) return
   try {
@@ -28,10 +60,19 @@ async function pollJob() {
     job.value = res.data
     if (res.data.status === 'succeeded' || res.data.status === 'failed' || res.data.status === 'cancelled') {
       stopPolling()
-      await refreshAll()
+      if (res.data.action === 'self_update' && res.data.status === 'succeeded') {
+        startRestartReconnectWatcher()
+      } else {
+        await refreshAll()
+      }
     }
   } catch {
-    stopPolling()
+    if (job.value?.action === 'self_update') {
+      stopPolling()
+      startRestartReconnectWatcher()
+    } else {
+      stopPolling()
+    }
   }
 }
 
@@ -46,6 +87,7 @@ watch(
   () => store.activeJobDrawer,
   (next) => {
     stopPolling()
+    stopReconnectWatcher()
     job.value = next ? { ...next } : null
     if (next && (next.status === 'pending' || next.status === 'running')) {
       timer = window.setInterval(pollJob, 1500)
@@ -54,10 +96,14 @@ watch(
   { immediate: true },
 )
 
-onBeforeUnmount(stopPolling)
+onBeforeUnmount(() => {
+  stopPolling()
+  stopReconnectWatcher()
+})
 
 function close() {
   stopPolling()
+  stopReconnectWatcher()
   store.activeJobDrawer = null
 }
 </script>
@@ -97,6 +143,11 @@ function close() {
             :style="{ width: `${job.progress}%` }"
           />
         </div>
+      </div>
+
+      <div v-if="waitingReconnect" class="rounded-lg border border-sky-500/40 bg-sky-500/10 p-3 text-xs text-sky-300 flex items-center gap-2">
+        <Loader2 class="h-3.5 w-3.5 animate-spin shrink-0" />
+        <span>CloudGameManager 正在优雅重启，等待服务恢复后将自动刷新页面...</span>
       </div>
 
       <div v-if="job.error" class="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">

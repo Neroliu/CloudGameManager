@@ -14,6 +14,7 @@ import {
   Gamepad2,
   CheckCircle2,
   XCircle,
+  ArrowUpCircle,
 } from 'lucide-vue-next'
 import { apiRequest, withTokenQuery } from '../api/client'
 import { notify, refreshOverview, store } from '../stores/manager'
@@ -144,6 +145,28 @@ function openNativeConsole(url: string) {
           {{ store.queue.current ? `${store.queue.current.game_id} · ${store.queue.current.kind}` : '串行保护共享浏览器' }}
         </p>
       </div>
+    </div>
+
+    <!-- Self-update available banner -->
+    <div
+      v-if="store.updateStatus?.update_available"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs"
+    >
+      <div class="flex items-center gap-2 text-amber-200">
+        <ArrowUpCircle class="h-4 w-4 shrink-0 text-amber-400" />
+        <span>
+          检测到 CloudGameManager 新版本
+          <span class="font-mono font-semibold">{{ store.updateStatus.remote_sha.slice(0, 7) }}</span>
+          （当前 <span class="font-mono">{{ store.updateStatus.current_sha ? store.updateStatus.current_sha.slice(0, 7) : 'unknown' }}</span>），无需重建 Docker 镜像即可在线热更新。
+        </span>
+      </div>
+      <button
+        type="button"
+        class="rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-300"
+        @click="store.activeTab = 'settings'"
+      >
+        前往更新 →
+      </button>
     </div>
 
     <!-- Toolchain status bar -->

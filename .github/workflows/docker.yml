@@ -96,6 +96,8 @@ jobs:
           context: .
           load: true
           push: false
+          build-args: |
+            CGM_BUILD_SHA=${{ github.sha }}
           tags: |
             ${{ steps.tags.outputs.tags }}
             ${{ env.LOCAL_TAG }}

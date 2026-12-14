@@ -56,6 +56,9 @@ CGM_ACCESS_TOKEN="your-secret-token" .venv/bin/python main.py --host 0.0.0.0 --p
 | `CGM_BROWSER_HEADLESS` | `true` | 共享浏览器是否无头运行 |
 | `CGM_BROWSER_CDP_PORT` | `9222` | 共享浏览器本机 CDP 端口（仅绑定 `127.0.0.1`） |
 | `CGM_BROWSER_IDLE_TIMEOUT` | `300` | 共享浏览器空闲自动关闭秒数（`0` 表示常驻） |
+| `CGM_SELF_UPDATE_AUTO_CHECK` | `true` | 是否开启每日自动检查 CloudGameManager 新版本 |
+| `CGM_SELF_UPDATE_CHECK_TIME` | `04:00` | 每日自动检查更新时间（本地 24 小时制 `HH:MM`） |
+| `CGM_SELF_UPDATE_AUTO_APPLY` | `false` | 发现新版本且任务队列空闲时是否自动应用更新并优雅重启 |
 
 ## 运行测试
 

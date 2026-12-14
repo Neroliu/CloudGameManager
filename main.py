@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -28,6 +29,7 @@ def main(argv: list[str] | None = None) -> int:
     import uvicorn
 
     from cloudgame_manager.config import ManagerConfig
+    from cloudgame_manager.self_updater import EXIT_RESTART
     from cloudgame_manager.server import ManagerRuntime, create_app
 
     overrides = {
@@ -42,7 +44,15 @@ def main(argv: list[str] | None = None) -> int:
     config = ManagerConfig.from_env(**overrides)
     runtime = ManagerRuntime(config)
     app = create_app(runtime)
-    uvicorn.run(app, host=config.host, port=config.port, log_level=config.log_level.lower())
+    uv_config = uvicorn.Config(app, host=config.host, port=config.port, log_level=config.log_level.lower())
+    server = uvicorn.Server(uv_config)
+    runtime.attach_uvicorn_server(server)
+    server.run()
+
+    if runtime.restart_requested:
+        if os.environ.get("CGM_SUPERVISED") == "1" or config.running_in_docker:
+            return EXIT_RESTART
+        os.execv(sys.executable, [sys.executable, *sys.argv])
     return 0
 
 
