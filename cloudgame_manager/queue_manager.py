@@ -311,14 +311,34 @@ class TaskQueueManager:
             else:
                 base_url, uds_path = self.process_manager.get_upstream_endpoint(task.game_id)
                 transport = httpx.AsyncHTTPTransport(uds=uds_path) if uds_path else None
+                raw_overrides = (task.payload or {}).get("task_config_overrides")
+                if raw_overrides is not None and not isinstance(raw_overrides, dict):
+                    raise QueueError("payload.task_config_overrides 必须为字典")
+
+                # Strip task_config_overrides from the payload forwarded to adapter/child backend
+                dispatch_task = QueuedTask.from_dict(task.to_dict())
+                dispatch_task.payload = {
+                    k: v for k, v in (task.payload or {}).items() if k != "task_config_overrides"
+                }
+
+                applied_snapshots: list[tuple[str, dict[str, Any]]] = []
                 async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
                     try:
+                        if raw_overrides and task.kind in ("run_tasks", "single_task"):
+                            await adapter.apply_task_config_overrides(
+                                client=client,
+                                base_url=base_url,
+                                instance=instance,
+                                overrides=raw_overrides,
+                                applied_snapshots=applied_snapshots,
+                            )
+
                         res = await asyncio.wait_for(
                             adapter.execute_queued_task(
                                 client=client,
                                 base_url=base_url,
                                 instance=instance,
-                                task=task,
+                                task=dispatch_task,
                                 stop_event=stop_event,
                             ),
                             timeout=float(task.timeout_sec),
@@ -334,6 +354,14 @@ class TaskQueueManager:
                         await adapter.abort_running_task(client=client, base_url=base_url, instance=instance)
                         task.status = "timeout"
                         task.error = f"任务执行超时 ({task.timeout_sec}s)"
+                    finally:
+                        if applied_snapshots:
+                            await adapter.restore_task_config_snapshots(
+                                client=client,
+                                base_url=base_url,
+                                instance=instance,
+                                snapshots=applied_snapshots,
+                            )
         except asyncio.CancelledError:
             task.status = "cancelled"
             task.error = task.error or "cancelled"

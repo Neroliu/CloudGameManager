@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import time
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -79,6 +81,67 @@ def _safe_json(resp: httpx.Response) -> Any:
         return resp.json()
     except Exception:
         return None
+
+
+def extract_task_config_baseline(data: Any) -> tuple[dict[str, Any], dict[str, str]]:
+    """Extract a flat baseline config dict and alias->key map from GET /api/tasks/{id}/config data.
+
+    Supports both:
+    - okww/m7a/okef/oknte schemas: {"fields": [{"key": ..., "value": ..., "label"?: ..., "title"?: ...}], "config"?: {...}}
+    - bgi schemas: {"task_id": ..., "section": ..., "config": {...}}
+    """
+    baseline: dict[str, Any] = {}
+    alias_to_key: dict[str, str] = {}
+    if not isinstance(data, dict):
+        return baseline, alias_to_key
+
+    fields = data.get("fields")
+    if isinstance(fields, list):
+        for item in fields:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or "").strip()
+            if not key:
+                continue
+            baseline[key] = copy.deepcopy(item.get("value"))
+            alias_to_key[key.lower()] = key
+            for alias_field in ("label", "title", "name"):
+                alias_val = str(item.get(alias_field) or "").strip()
+                if alias_val:
+                    alias_to_key[alias_val.lower()] = key
+
+    for map_key in ("values", "config"):
+        cfg_map = data.get(map_key)
+        if isinstance(cfg_map, dict):
+            for k, v in cfg_map.items():
+                ks = str(k)
+                baseline[ks] = copy.deepcopy(v)
+                alias_to_key.setdefault(ks.lower(), ks)
+
+    return baseline, alias_to_key
+
+
+def build_task_config_restore_patch(
+    baseline: dict[str, Any],
+    alias_to_key: dict[str, str],
+    override_patch: dict[str, Any],
+) -> dict[str, Any]:
+    """Build a minimal restore patch covering only overridden keys (avoiding masked secret clobbering)."""
+    restore: dict[str, Any] = {}
+    for raw_key in override_patch:
+        key_str = str(raw_key)
+        if key_str in baseline:
+            target_key = key_str
+        else:
+            target_key = alias_to_key.get(key_str.strip().lower(), "")
+        if target_key and target_key in baseline:
+            val = baseline[target_key]
+            if val != "***":
+                restore[target_key] = copy.deepcopy(val)
+
+    if not restore and baseline:
+        restore = {k: copy.deepcopy(v) for k, v in baseline.items() if v != "***"}
+    return restore
 
 
 @dataclass(frozen=True)
@@ -213,6 +276,88 @@ class GameAdapter(ABC):
             await client.post(f"{base_url}/api/cloudgame/stop", json={}, headers=headers, timeout=15.0)
         except Exception as err:
             logger.debug("release_browser ignored error for %s: %s", instance.game_id, err)
+
+    async def apply_task_config_overrides(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        base_url: str,
+        instance: GameInstanceRecord,
+        overrides: dict[str, dict[str, Any]],
+        applied_snapshots: list[tuple[str, dict[str, Any]]],
+    ) -> None:
+        """Snapshot baseline task configs via GET and apply per-user overrides via PUT.
+
+        Populates ``applied_snapshots`` in-place as each task is modified so callers can always
+        restore all already-modified tasks in ``finally:`` even if a later task override fails.
+        """
+        if not isinstance(overrides, dict):
+            raise ValueError("task_config_overrides 必须为 {task_id: {key: value}} 字典")
+
+        headers = self.auth_headers(instance)
+        for raw_task_id, patch in overrides.items():
+            task_id = str(raw_task_id or "").strip()
+            if not task_id:
+                raise ValueError("task_config_overrides 包含空的 task_id")
+            if not isinstance(patch, dict):
+                raise ValueError(f"task_config_overrides[{task_id!r}] 必须为 JSON 对象")
+            if not patch:
+                continue
+
+            encoded_id = quote(task_id, safe="")
+            cfg_url = f"{base_url}/api/tasks/{encoded_id}/config"
+
+            get_resp = await client.get(cfg_url, headers=headers, timeout=15.0)
+            get_json = _safe_json(get_resp)
+            if get_resp.status_code >= 400 or (isinstance(get_json, dict) and get_json.get("success") is False):
+                msg = get_json.get("message") if isinstance(get_json, dict) else ""
+                raise RuntimeError(
+                    msg or f"读取任务 {task_id} 基线配置失败 (HTTP {get_resp.status_code})"
+                )
+            data_node = get_json.get("data") if isinstance(get_json, dict) else get_json
+            baseline, alias_to_key = extract_task_config_baseline(data_node)
+            restore_patch = build_task_config_restore_patch(baseline, alias_to_key, patch)
+
+            put_resp = await client.put(cfg_url, json=patch, headers=headers, timeout=15.0)
+            put_json = _safe_json(put_resp)
+            if put_resp.status_code >= 400 or (isinstance(put_json, dict) and put_json.get("success") is False):
+                msg = put_json.get("message") if isinstance(put_json, dict) else ""
+                raise RuntimeError(
+                    msg or f"应用任务 {task_id} 用户配置覆盖失败 (HTTP {put_resp.status_code})"
+                )
+            if restore_patch:
+                applied_snapshots.append((task_id, restore_patch))
+
+    async def restore_task_config_snapshots(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        base_url: str,
+        instance: GameInstanceRecord,
+        snapshots: list[tuple[str, dict[str, Any]]],
+    ) -> None:
+        """Best-effort restore of baseline task configs in reverse order without masking primary exceptions."""
+        if not snapshots:
+            return
+        headers = self.auth_headers(instance)
+        for task_id, restore_patch in reversed(snapshots):
+            if not restore_patch:
+                continue
+            encoded_id = quote(task_id, safe="")
+            cfg_url = f"{base_url}/api/tasks/{encoded_id}/config"
+            try:
+                resp = await client.put(cfg_url, json=restore_patch, headers=headers, timeout=15.0)
+                parsed = _safe_json(resp)
+                if resp.status_code >= 400 or (isinstance(parsed, dict) and parsed.get("success") is False):
+                    logger.error(
+                        "Failed to restore baseline config for %s/%s (HTTP %s): %s",
+                        instance.game_id,
+                        task_id,
+                        resp.status_code,
+                        parsed.get("message") if isinstance(parsed, dict) else resp.text[:200],
+                    )
+            except Exception as err:
+                logger.error("Error restoring baseline config for %s/%s: %s", instance.game_id, task_id, err)
 
     async def _execute_custom_http_task(
         self,

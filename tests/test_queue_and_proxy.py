@@ -514,3 +514,253 @@ def test_websocket_proxy_forwards_with_token_swap(tmp_path: Path):
     finally:
         server.shutdown()
         th.join(timeout=3.0)
+
+
+@pytest.mark.asyncio
+async def test_queue_task_config_overrides_apply_and_restore_both_schemas(tmp_path: Path):
+    """Verify atomic snapshot -> PUT apply -> guaranteed finally restore across fields[] and config{} schemas."""
+    from urllib.parse import unquote
+
+    # Shared fake HTTP backend supporting both `fields[]` schema (okww) and `{config: {...}}` schema (bgi)
+    class _ConfigAwareBackend:
+        def __init__(self, expected_token: str, schema_mode: str = "fields"):
+            self.expected_token = expected_token
+            self.schema_mode = schema_mode
+            self.port = _find_free_port()
+            self.configs: dict[str, dict] = {
+                "DailyTask": {"stamina": 180, "claim_mail": True, "api_secret": "***"},
+                "auto_domain": {"domainName": "Cecilia", "resinMode": 1, "secretKey": "***"},
+                "SecondTask": {"count": 3},
+            }
+            self.config_at_run_time: dict[str, dict] = {}
+            self.last_run_body: dict = {}
+            self.put_log: list[tuple[str, dict]] = []
+            self.mode = "succeed"  # "succeed" | "fail" | "hang" | "reject_second_put"
+            self.running_task = False
+            self.stop_called = False
+            self._server: ThreadingHTTPServer | None = None
+            self._thread: threading.Thread | None = None
+
+        def start(self) -> None:
+            be = self
+
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args):
+                    pass
+
+                def _send_json(self, code: int, payload: dict):
+                    raw = json.dumps(payload).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def _check_auth(self) -> bool:
+                    return self.headers.get("Authorization", "") == f"Bearer {be.expected_token}"
+
+                def do_GET(self):
+                    if not self._check_auth():
+                        self._send_json(401, {"success": False, "message": "unauth"})
+                        return
+                    if self.path.startswith("/api/tasks/") and self.path.endswith("/config"):
+                        tid = unquote(self.path[len("/api/tasks/") : -len("/config")])
+                        cur = dict(be.configs.get(tid, {}))
+                        if be.schema_mode == "fields":
+                            data = {
+                                "task_id": tid,
+                                "fields": [{"key": k, "value": v} for k, v in cur.items()],
+                            }
+                        else:
+                            data = {"task_id": tid, "section": tid, "config": cur}
+                        self._send_json(200, {"success": True, "data": data})
+                        return
+                    if self.path == "/api/task/status":
+                        if be.mode == "hang" and be.running_task:
+                            self._send_json(200, {"success": True, "data": {"running": True}})
+                            return
+                        if be.mode == "fail" and not be.running_task:
+                            self._send_json(
+                                200,
+                                {"success": True, "data": {"running": False, "last_exit_code": 1, "last_error": "boom"}},
+                            )
+                            return
+                        self._send_json(
+                            200,
+                            {"success": True, "data": {"running": be.running_task, "last_exit_code": 0}},
+                        )
+                        return
+                    self._send_json(404, {"success": False, "message": "not found"})
+
+                def do_PUT(self):
+                    if not self._check_auth():
+                        self._send_json(401, {"success": False, "message": "unauth"})
+                        return
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    if self.path.startswith("/api/tasks/") and self.path.endswith("/config"):
+                        tid = unquote(self.path[len("/api/tasks/") : -len("/config")])
+                        if be.mode == "reject_second_put" and tid == "SecondTask":
+                            self._send_json(400, {"success": False, "message": "invalid SecondTask patch"})
+                            return
+                        be.put_log.append((tid, dict(body)))
+                        be.configs.setdefault(tid, {}).update(body)
+                        self._send_json(200, {"success": True, "data": {"config": be.configs[tid]}})
+                        return
+                    self._send_json(404, {"success": False, "message": "not found"})
+
+                def do_POST(self):
+                    if not self._check_auth():
+                        self._send_json(401, {"success": False, "message": "unauth"})
+                        return
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    if self.path in ("/api/task/run", "/api/task/single"):
+                        be.last_run_body = body
+                        be.config_at_run_time = {k: dict(v) for k, v in be.configs.items()}
+                        be.running_task = True
+                        if be.mode in ("succeed", "fail"):
+                            def finish_soon():
+                                time.sleep(0.05)
+                                be.running_task = False
+
+                            threading.Thread(target=finish_soon, daemon=True).start()
+                        self._send_json(200, {"success": True, "data": {"started": True}})
+                        return
+                    if self.path == "/api/task/stop":
+                        be.stop_called = True
+                        be.running_task = False
+                        self._send_json(200, {"success": True, "message": "stopped"})
+                        return
+                    self._send_json(404, {"success": False, "message": "not found"})
+
+            self._server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+            self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+            self._thread.start()
+
+        def stop(self) -> None:
+            if self._server:
+                self._server.shutdown()
+                self._server.server_close()
+
+    okww_be = _ConfigAwareBackend("tok-okww", schema_mode="fields")
+    bgi_be = _ConfigAwareBackend("tok-bgi", schema_mode="config")
+    okww_be.start()
+    bgi_be.start()
+
+    fake_browser = _make_fake_browser_script(tmp_path)
+    cfg = ManagerConfig.from_env(data_dir=tmp_path / "data", browser_path=str(fake_browser), browser_cdp_port=19445)
+
+    async def fake_probe(_cdp_url: str):
+        return {"Browser": "FakeChrome/130.0"}
+
+    runtime = ManagerRuntime(cfg, cdp_probe=fake_probe)
+    runtime.instance_store.upsert(
+        GameInstanceRecord(game_id="okww", installed=True, port=okww_be.port, internal_token="tok-okww")
+    )
+    runtime.instance_store.upsert(
+        GameInstanceRecord(game_id="bgi", installed=True, port=bgi_be.port, internal_token="tok-bgi")
+    )
+    runtime.process_manager.is_running = lambda gid: gid in ("okww", "bgi")  # type: ignore[method-assign]
+
+    async def _ensure_running(gid: str, *, allow_wake: bool = True):
+        rec = runtime.instance_store.get(gid)
+        assert rec is not None
+        return rec
+
+    runtime.process_manager.ensure_running = _ensure_running  # type: ignore[method-assign]
+    await runtime.startup()
+
+    async def wait_done(task_id: str) -> dict:
+        for _ in range(80):
+            st = runtime.queue_manager.get_task(task_id)
+            if st and st["status"] in ("completed", "failed", "timeout", "cancelled"):
+                return st
+            await asyncio.sleep(0.05)
+        raise AssertionError(f"task {task_id} did not finish")
+
+    try:
+        # 1. fields[] schema (okww): override applied during run, stripped from /api/task/run body, restored after
+        r1 = runtime.queue_manager.submit_task(
+            game_id="okww",
+            kind="run_tasks",
+            account_tag="u1",
+            payload={
+                "tasks": ["DailyTask"],
+                "poll_interval": 0.02,
+                "task_config_overrides": {"DailyTask": {"stamina": 240, "claim_mail": False}},
+            },
+        )
+        st1 = await wait_done(r1["task"]["task_id"])
+        assert st1["status"] == "completed", st1
+        assert "task_config_overrides" not in okww_be.last_run_body
+        assert okww_be.config_at_run_time["DailyTask"]["stamina"] == 240
+        assert okww_be.config_at_run_time["DailyTask"]["claim_mail"] is False
+        # Restored to baseline, and masked secret was never touched
+        assert okww_be.configs["DailyTask"] == {"stamina": 180, "claim_mail": True, "api_secret": "***"}
+
+        # 2. {config: {...}} schema (bgi) + task FAILURE: baseline STILL restored
+        bgi_be.mode = "fail"
+        r2 = runtime.queue_manager.submit_task(
+            game_id="bgi",
+            kind="single_task",
+            account_tag="u2",
+            payload={
+                "task": "auto_domain",
+                "poll_interval": 0.02,
+                "task_config_overrides": {"auto_domain": {"domainName": "Midsummer", "resinMode": 2}},
+            },
+        )
+        st2 = await wait_done(r2["task"]["task_id"])
+        assert st2["status"] == "failed"
+        assert bgi_be.config_at_run_time["auto_domain"]["domainName"] == "Midsummer"
+        assert bgi_be.configs["auto_domain"] == {"domainName": "Cecilia", "resinMode": 1, "secretKey": "***"}
+
+        # 3. Task CANCELLATION while running: abort runs first, then baseline restored cleanly
+        okww_be.mode = "hang"
+        okww_be.stop_called = False
+        r3 = runtime.queue_manager.submit_task(
+            game_id="okww",
+            kind="run_tasks",
+            account_tag="u3",
+            payload={
+                "tasks": ["DailyTask"],
+                "poll_interval": 0.02,
+                "task_config_overrides": {"DailyTask": {"stamina": 99}},
+            },
+        )
+        tid3 = r3["task"]["task_id"]
+        for _ in range(40):
+            if okww_be.running_task:
+                break
+            await asyncio.sleep(0.02)
+        assert okww_be.configs["DailyTask"]["stamina"] == 99
+        await runtime.queue_manager.cancel_task(tid3, reason="test cancel")
+        st3 = await wait_done(tid3)
+        assert st3["status"] == "cancelled"
+        assert okww_be.stop_called is True
+        assert okww_be.configs["DailyTask"]["stamina"] == 180
+
+        # 4. Partial PUT failure on second task still restores the already-modified first task
+        okww_be.mode = "reject_second_put"
+        r4 = runtime.queue_manager.submit_task(
+            game_id="okww",
+            kind="run_tasks",
+            account_tag="u4",
+            payload={
+                "tasks": ["DailyTask"],
+                "poll_interval": 0.02,
+                "task_config_overrides": {
+                    "DailyTask": {"stamina": 77},
+                    "SecondTask": {"count": 999},
+                },
+            },
+        )
+        st4 = await wait_done(r4["task"]["task_id"])
+        assert st4["status"] == "failed"
+        assert "invalid SecondTask patch" in st4["error"]
+        assert okww_be.configs["DailyTask"]["stamina"] == 180
+    finally:
+        await runtime.shutdown()
+        okww_be.stop()
+        bgi_be.stop()
