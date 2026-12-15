@@ -235,6 +235,7 @@ class GameAdapter(ABC):
         settings: ManagerSettings,
         browser_cdp_url: str,
         browser_profiles_dir: Path,
+        browser_login_cdp_url: str = "",
     ) -> dict[str, str]:
         """Return environment variables injected into the game subprocess."""
 
@@ -269,13 +270,19 @@ class GameAdapter(ABC):
         client: httpx.AsyncClient,
         base_url: str,
         instance: GameInstanceRecord,
+        purpose: str = "all",
     ) -> None:
         """Best-effort hook to detach/close browser session on the child backend (e.g. after login_session)."""
         headers = self.auth_headers(instance)
         try:
-            await client.post(f"{base_url}/api/cloudgame/stop", json={}, headers=headers, timeout=15.0)
+            await client.post(
+                f"{base_url}/api/cloudgame/stop",
+                json={"purpose": purpose},
+                headers=headers,
+                timeout=15.0,
+            )
         except Exception as err:
-            logger.debug("release_browser ignored error for %s: %s", instance.game_id, err)
+            logger.debug("release_browser(purpose=%s) ignored error for %s: %s", purpose, instance.game_id, err)
 
     async def apply_task_config_overrides(
         self,

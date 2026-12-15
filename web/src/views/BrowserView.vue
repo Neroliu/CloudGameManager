@@ -1,21 +1,49 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Play, Square, RotateCw, Camera, Trash2, ShieldAlert } from 'lucide-vue-next'
 import { apiRequest, withTokenQuery } from '../api/client'
 import { notify, refreshBrowserProfiles, refreshOverview, store } from '../stores/manager'
+import type { BrowserPoolStatus } from '../types'
 import StatusBadge from '../components/StatusBadge.vue'
 
-const busy = ref(false)
+type PoolName = 'task' | 'login'
+
+const busyPool = ref<string | null>(null)
+const selectedShotPool = ref<PoolName>('task')
 const screenshotUrl = ref('')
 const autoRefreshShot = ref(false)
 let shotTimer: number | null = null
 
-async function browserAction(action: 'start' | 'stop' | 'restart', force = false) {
-  busy.value = true
+const poolCards = computed<{ key: PoolName; title: string; subtitle: string; data: BrowserPoolStatus | null }[]>(() => {
+  const st = store.browserStatus
+  return [
+    {
+      key: 'task',
+      title: '任务浏览器池 (Task Pool)',
+      subtitle: '供所有游戏日常/单任务串行共享',
+      data: st?.pools?.task || st || null,
+    },
+    {
+      key: 'login',
+      title: '登录浏览器池 (Login Pool)',
+      subtitle: '专供登录会话使用，不阻塞运行中的游戏任务',
+      data: st?.pools?.login || null,
+    },
+  ]
+})
+
+const selectedPoolStatus = computed(() =>
+  selectedShotPool.value === 'login'
+    ? store.browserStatus?.pools?.login || null
+    : store.browserStatus?.pools?.task || store.browserStatus || null,
+)
+
+async function browserAction(pool: PoolName | 'all', action: 'start' | 'stop' | 'restart', force = false) {
+  busyPool.value = pool
   try {
     const res = await apiRequest(`/api/browser/${action}`, {
       method: 'POST',
-      body: { force },
+      body: { pool, force },
     })
     notify(res.message, 'success')
     await refreshOverview(true)
@@ -23,12 +51,22 @@ async function browserAction(action: 'start' | 'stop' | 'restart', force = false
   } catch (err) {
     notify(err instanceof Error ? err.message : String(err), 'error')
   } finally {
-    busy.value = false
+    busyPool.value = null
   }
 }
 
 function captureShot() {
-  screenshotUrl.value = withTokenQuery(`/api/browser/screenshot?t=${Date.now()}`)
+  screenshotUrl.value = withTokenQuery(
+    `/api/browser/screenshot?pool=${encodeURIComponent(selectedShotPool.value)}&t=${Date.now()}`,
+  )
+}
+
+function switchShotPool(pool: PoolName) {
+  selectedShotPool.value = pool
+  screenshotUrl.value = ''
+  if (autoRefreshShot.value) {
+    captureShot()
+  }
 }
 
 function toggleAutoShot() {
@@ -69,136 +107,162 @@ onBeforeUnmount(() => {
   <div class="space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <h2 class="text-base font-semibold">共享无头浏览器中心（BrowserHub）</h2>
+        <h2 class="text-base font-semibold">双共享无头浏览器中心（BrowserHub）</h2>
         <p class="mt-0.5 text-xs text-muted">
-          所有云游戏引擎共享唯一托管 Chromium（CDP），按「游戏 / 账号」热切换隔离 Profile 并在空闲时自动回收内存。
+          任务池（默认 :9222）与登录池（默认 :9223）双实例独立并行，跨池自动防同账号 Profile 锁冲突，空闲自动回收内存。
         </p>
       </div>
-      <div class="flex flex-wrap items-center gap-2">
+      <div class="flex items-center gap-2">
         <button
-          v-if="!store.browserStatus?.running"
           type="button"
-          :disabled="busy"
-          class="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
-          @click="browserAction('start')"
+          :disabled="busyPool !== null"
+          class="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs text-rose-300 hover:bg-rose-500/25 disabled:opacity-50"
+          @click="browserAction('all', 'stop', false)"
         >
-          <Play class="h-3.5 w-3.5" /> 启动浏览器
+          <Square class="h-3.5 w-3.5" /> 停止全部浏览器
         </button>
-        <template v-else>
-          <button
-            type="button"
-            :disabled="busy"
-            class="elevated-card inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs hover:border-sky-400/60"
-            @click="browserAction('restart')"
-          >
-            <RotateCw class="h-3.5 w-3.5" /> 重启
-          </button>
-          <button
-            type="button"
-            :disabled="busy"
-            class="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs text-rose-300 hover:bg-rose-500/25"
-            @click="browserAction('stop', false)"
-          >
-            <Square class="h-3.5 w-3.5" /> 停止
-          </button>
-          <button
-            v-if="store.browserStatus?.lease"
-            type="button"
-            :disabled="busy"
-            class="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500"
-            @click="browserAction('stop', true)"
-          >
-            <ShieldAlert class="h-3.5 w-3.5" /> 强制释放并停止
-          </button>
-        </template>
       </div>
     </div>
 
-    <div class="grid grid-cols-1 gap-4 lg:grid-cols-3">
-      <!-- Status metrics -->
-      <div class="surface-card rounded-2xl p-5 space-y-4">
-        <div class="flex items-center justify-between">
-          <h3 class="text-sm font-semibold">运行指标</h3>
-          <StatusBadge
-            :tone="store.browserStatus?.running ? 'ok' : 'muted'"
-            :pulse="Boolean(store.browserStatus?.running)"
-            :label="store.browserStatus?.running ? '运行中' : '已休眠'"
-          />
+    <!-- Dual Pool Cards -->
+    <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <div v-for="card in poolCards" :key="card.key" class="surface-card rounded-2xl p-5 space-y-4">
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <div class="flex items-center gap-2">
+              <h3 class="text-sm font-semibold">{{ card.title }}</h3>
+              <StatusBadge
+                :tone="card.data?.running ? (card.key === 'login' ? 'info' : 'ok') : 'muted'"
+                :pulse="Boolean(card.data?.running)"
+                :label="card.data?.running ? '运行中' : '已休眠'"
+              />
+            </div>
+            <p class="mt-0.5 text-[11px] text-muted">{{ card.subtitle }}</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              v-if="!card.data?.running"
+              type="button"
+              :disabled="busyPool !== null"
+              class="inline-flex items-center gap-1 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+              @click="browserAction(card.key, 'start')"
+            >
+              <Play class="h-3.5 w-3.5" /> 启动
+            </button>
+            <template v-else>
+              <button
+                type="button"
+                :disabled="busyPool !== null"
+                class="elevated-card inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs hover:border-sky-400/60"
+                @click="browserAction(card.key, 'restart')"
+              >
+                <RotateCw class="h-3.5 w-3.5" /> 重启
+              </button>
+              <button
+                type="button"
+                :disabled="busyPool !== null"
+                class="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1.5 text-xs text-rose-300 hover:bg-rose-500/25"
+                @click="browserAction(card.key, 'stop', false)"
+              >
+                <Square class="h-3.5 w-3.5" /> 停止
+              </button>
+              <button
+                v-if="card.data?.lease"
+                type="button"
+                :disabled="busyPool !== null"
+                class="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-500"
+                @click="browserAction(card.key, 'stop', true)"
+              >
+                <ShieldAlert class="h-3.5 w-3.5" /> 强停
+              </button>
+            </template>
+          </div>
         </div>
-        <dl class="space-y-2.5 text-xs">
+
+        <dl class="space-y-2 text-xs">
           <div class="flex justify-between gap-2">
             <dt class="text-muted">CDP 端点</dt>
-            <dd class="font-mono text-sky-400">{{ store.browserStatus?.cdp_url || '-' }}</dd>
+            <dd class="font-mono text-sky-400">{{ card.data?.cdp_url || '-' }}</dd>
           </div>
           <div class="flex justify-between gap-2">
             <dt class="text-muted">内核版本</dt>
-            <dd class="truncate font-mono">{{ store.browserStatus?.browser_version || '-' }}</dd>
+            <dd class="truncate font-mono">{{ card.data?.browser_version || '-' }}</dd>
           </div>
           <div class="flex justify-between gap-2">
-            <dt class="text-muted">PID / 进程数</dt>
+            <dt class="text-muted">PID / 进程数 / 内存</dt>
             <dd class="font-mono">
-              {{ store.browserStatus?.pid ?? '-' }} / {{ store.browserStatus?.process_count ?? 0 }}
-            </dd>
-          </div>
-          <div class="flex justify-between gap-2">
-            <dt class="text-muted">内存占用</dt>
-            <dd class="font-mono">{{ store.browserStatus?.memory_mb ?? 0 }} MB</dd>
-          </div>
-          <div class="flex justify-between gap-2">
-            <dt class="text-muted">空闲回收阈值</dt>
-            <dd class="font-mono">
-              {{ store.browserStatus?.idle_timeout_sec ? `${store.browserStatus.idle_timeout_sec}s` : '永不自动关闭' }}
+              {{ card.data?.pid ?? '-' }} / {{ card.data?.process_count ?? 0 }} / {{ card.data?.memory_mb ?? 0 }} MB
             </dd>
           </div>
           <div class="flex justify-between gap-2">
             <dt class="text-muted">当前 Profile</dt>
             <dd class="font-mono">
-              {{ store.browserStatus?.active_game_id ? `${store.browserStatus.active_game_id}/${store.browserStatus.active_account_tag}` : '-' }}
+              {{ card.data?.active_game_id ? `${card.data.active_game_id}/${card.data.active_account_tag}` : '-' }}
             </dd>
           </div>
           <div class="flex justify-between gap-2">
             <dt class="text-muted">独占租约</dt>
             <dd class="font-mono text-amber-300">
-              {{ store.browserStatus?.lease ? `${store.browserStatus.lease.game_id}/${store.browserStatus.lease.account_tag} (${store.browserStatus.lease.purpose})` : '空闲' }}
+              {{ card.data?.lease ? `${card.data.lease.game_id}/${card.data.lease.account_tag} (${card.data.lease.purpose})` : '空闲' }}
             </dd>
           </div>
         </dl>
       </div>
+    </div>
 
-      <!-- Live CDP screenshot -->
-      <div class="surface-card rounded-2xl p-5 lg:col-span-2 flex flex-col gap-3">
-        <div class="flex items-center justify-between">
+    <!-- Live CDP screenshot -->
+    <div class="surface-card rounded-2xl p-5 flex flex-col gap-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-3">
           <h3 class="text-sm font-semibold">共享浏览器 CDP 实时画面</h3>
-          <div class="flex items-center gap-2">
+          <div class="inline-flex rounded-lg border border-theme p-0.5 text-xs">
             <button
               type="button"
-              :disabled="!store.browserStatus?.running"
-              class="elevated-card inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs hover:border-sky-400/60 disabled:opacity-40"
-              @click="captureShot"
+              class="rounded-md px-2.5 py-1 transition"
+              :class="selectedShotPool === 'task' ? 'bg-sky-500 text-slate-950 font-semibold' : 'text-muted'"
+              @click="switchShotPool('task')"
             >
-              <Camera class="h-3.5 w-3.5" /> 截取一帧
+              任务池 (:{{ store.browserStatus?.cdp_port ?? 9222 }})
             </button>
             <button
               type="button"
-              :disabled="!store.browserStatus?.running"
-              class="rounded-lg border px-3 py-1.5 text-xs disabled:opacity-40"
-              :class="autoRefreshShot ? 'border-sky-400 bg-sky-500/15 text-sky-300' : 'border-theme text-muted'"
-              @click="toggleAutoShot"
+              class="rounded-md px-2.5 py-1 transition"
+              :class="selectedShotPool === 'login' ? 'bg-sky-500 text-slate-950 font-semibold' : 'text-muted'"
+              @click="switchShotPool('login')"
             >
-              {{ autoRefreshShot ? '停止自动刷新' : '自动刷新画面' }}
+              登录池 (:{{ store.browserStatus?.login_cdp_port ?? 9223 }})
             </button>
           </div>
         </div>
-        <div class="flex aspect-video w-full items-center justify-center overflow-hidden rounded-xl border border-theme bg-[#05080f]">
-          <img
-            v-if="screenshotUrl && store.browserStatus?.running"
-            :src="screenshotUrl"
-            alt="CDP screenshot"
-            class="h-full w-full object-contain"
-          />
-          <div v-else class="text-center text-xs text-muted">
-            {{ store.browserStatus?.running ? '点击「截取一帧」通过 CDP 查看当前画面' : '共享浏览器当前未运行' }}
-          </div>
+        <div class="flex items-center gap-2">
+          <button
+            type="button"
+            :disabled="!selectedPoolStatus?.running"
+            class="elevated-card inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs hover:border-sky-400/60 disabled:opacity-40"
+            @click="captureShot"
+          >
+            <Camera class="h-3.5 w-3.5" /> 截取一帧
+          </button>
+          <button
+            type="button"
+            :disabled="!selectedPoolStatus?.running"
+            class="rounded-lg border px-3 py-1.5 text-xs disabled:opacity-40"
+            :class="autoRefreshShot ? 'border-sky-400 bg-sky-500/15 text-sky-300' : 'border-theme text-muted'"
+            @click="toggleAutoShot"
+          >
+            {{ autoRefreshShot ? '停止自动刷新' : '自动刷新画面' }}
+          </button>
+        </div>
+      </div>
+      <div class="flex aspect-video w-full max-h-[420px] items-center justify-center overflow-hidden rounded-xl border border-theme bg-[#05080f]">
+        <img
+          v-if="screenshotUrl && selectedPoolStatus?.running"
+          :src="screenshotUrl"
+          alt="CDP screenshot"
+          class="h-full w-full object-contain"
+        />
+        <div v-else class="text-center text-xs text-muted">
+          {{ selectedPoolStatus?.running ? '点击「截取一帧」通过 CDP 查看当前画面' : `共享浏览器 [${selectedShotPool}] 当前未运行` }}
         </div>
       </div>
     </div>
@@ -231,7 +295,11 @@ onBeforeUnmount(() => {
               <td class="py-2.5 pr-3 font-mono">{{ p.account_tag }}</td>
               <td class="py-2.5 pr-3 font-mono text-muted">{{ p.size_mb }} MB</td>
               <td class="py-2.5 pr-3">
-                <StatusBadge :tone="p.active ? 'ok' : 'muted'" :pulse="p.active" :label="p.active ? '当前加载' : '磁盘持久化'" />
+                <StatusBadge
+                  :tone="p.active ? (p.active_pool === 'login' ? 'info' : 'ok') : 'muted'"
+                  :pulse="p.active"
+                  :label="p.active ? `当前加载 (${p.active_pool || 'task'})` : '磁盘持久化'"
+                />
               </td>
               <td class="py-2.5 text-right">
                 <button

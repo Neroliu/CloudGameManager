@@ -90,28 +90,30 @@ function openNativeConsole(url: string) {
 
       <div class="surface-card rounded-2xl p-4 cursor-pointer hover:border-sky-500/50 transition" @click="store.activeTab = 'browser'">
         <div class="flex items-center justify-between">
-          <span class="text-xs font-medium text-muted">共享无头浏览器</span>
+          <span class="text-xs font-medium text-muted">双共享浏览器（任务 + 登录）</span>
           <Globe class="h-4 w-4 text-emerald-400" />
         </div>
-        <div class="mt-2 flex items-center gap-2">
+        <div class="mt-2 flex flex-wrap items-center gap-2">
           <StatusBadge
             :tone="store.browserStatus?.running ? 'ok' : 'muted'"
             :pulse="Boolean(store.browserStatus?.running)"
-            :label="store.browserStatus?.running ? '活跃运行' : '待机休眠'"
+            :label="`任务 :${store.browserStatus?.cdp_port ?? 9222} ${store.browserStatus?.running ? '活跃' : '休眠'}`"
           />
-          <span v-if="store.browserStatus?.running" class="text-xs text-muted">
-            {{ store.browserStatus.memory_mb }} MB
-          </span>
+          <StatusBadge
+            :tone="store.browserStatus?.pools?.login?.running ? 'info' : 'muted'"
+            :pulse="Boolean(store.browserStatus?.pools?.login?.running)"
+            :label="`登录 :${store.browserStatus?.login_cdp_port ?? 9223} ${store.browserStatus?.pools?.login?.running ? '活跃' : '休眠'}`"
+          />
         </div>
         <p class="mt-2 truncate text-xs text-muted">
           <template v-if="store.browserStatus?.lease">
-            占用中：{{ store.browserStatus.lease.game_id }} / {{ store.browserStatus.lease.account_tag }}
+            任务占用：{{ store.browserStatus.lease.game_id }}/{{ store.browserStatus.lease.account_tag }}
           </template>
-          <template v-else-if="store.browserStatus?.running">
-            当前 Profile：{{ store.browserStatus.active_game_id }} / {{ store.browserStatus.active_account_tag }}
+          <template v-else-if="store.browserStatus?.pools?.login?.lease">
+            登录占用：{{ store.browserStatus.pools.login.lease.game_id }}/{{ store.browserStatus.pools.login.lease.account_tag }}
           </template>
           <template v-else>
-            CDP :{{ store.browserStatus?.cdp_port ?? 9222 }} · 按需拉起
+            任务与登录物理隔离 · 按需拉起
           </template>
         </p>
       </div>
@@ -130,19 +132,23 @@ function openNativeConsole(url: string) {
 
       <div class="surface-card rounded-2xl p-4 cursor-pointer hover:border-sky-500/50 transition" @click="store.activeTab = 'queue'">
         <div class="flex items-center justify-between">
-          <span class="text-xs font-medium text-muted">全局任务队列</span>
+          <span class="text-xs font-medium text-muted">双串行队列（任务 / 登录）</span>
           <ListOrdered class="h-4 w-4 text-amber-400" />
         </div>
-        <div class="mt-2 flex items-center gap-2">
+        <div class="mt-2 flex flex-wrap items-center gap-2">
           <StatusBadge
             :tone="store.queue.current ? 'info' : 'muted'"
             :pulse="Boolean(store.queue.current)"
-            :label="store.queue.current ? '执行中' : '空闲'"
+            :label="store.queue.current ? '任务执行中' : '任务空闲'"
           />
-          <span class="text-xs text-muted">等待 {{ store.queue.waiting_count }} 项</span>
+          <StatusBadge
+            :tone="store.queue.login_current ? 'warn' : 'muted'"
+            :pulse="Boolean(store.queue.login_current)"
+            :label="store.queue.login_current ? '登录会话中' : '登录空闲'"
+          />
         </div>
         <p class="mt-2 truncate text-xs text-muted">
-          {{ store.queue.current ? `${store.queue.current.game_id} · ${store.queue.current.kind}` : '串行保护共享浏览器' }}
+          等待：任务 {{ store.queue.waiting_count }} · 登录 {{ store.queue.login_waiting_count ?? 0 }}
         </p>
       </div>
     </div>

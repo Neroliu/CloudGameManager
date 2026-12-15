@@ -312,7 +312,12 @@ class GameInstaller:
             raise InstallerError(f"游戏 {game_id} 正在执行 {active.action} 任务 ({active.job_id})，请稍候")
 
         if port is not None:
-            reserved_ports = {self.config.port, self.settings_store.get().browser_cdp_port}
+            cur_settings = self.settings_store.get()
+            reserved_ports = {
+                self.config.port,
+                cur_settings.browser_cdp_port,
+                cur_settings.login_browser_cdp_port,
+            }
             try:
                 self.instance_store.validate_port(port, exclude_game_id=game_id, reserved_ports=reserved_ports)
             except ValueError as err:
@@ -554,7 +559,12 @@ class GameInstaller:
                 job.stage = "初始化配置与持久化状态"
                 job.progress = 90
                 existing = self.instance_store.get(job.game_id)
-                reserved_ports = {self.config.port, self.settings_store.get().browser_cdp_port}
+                cur_settings = self.settings_store.get()
+                reserved_ports = {
+                    self.config.port,
+                    cur_settings.browser_cdp_port,
+                    cur_settings.login_browser_cdp_port,
+                }
                 assigned_port = (
                     port
                     or (existing.port if existing and existing.port else None)

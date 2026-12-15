@@ -122,11 +122,13 @@ export interface BrowserLease {
   profile_dir: string
   cdp_url: string
   mode: string
+  pool?: 'task' | 'login' | string
   acquired_at: string
   expires_at: string
 }
 
-export interface BrowserStatus {
+export interface BrowserPoolStatus {
+  pool?: 'task' | 'login' | string
   running: boolean
   cdp_ready: boolean
   cdp_url: string
@@ -148,12 +150,22 @@ export interface BrowserStatus {
   cpu_percent: number
 }
 
+export interface BrowserStatus extends BrowserPoolStatus {
+  login_cdp_url?: string
+  login_cdp_port?: number
+  pools?: {
+    task: BrowserPoolStatus
+    login: BrowserPoolStatus
+  }
+}
+
 export interface BrowserProfile {
   game_id: string
   account_tag: string
   path: string
   size_mb: number
   active: boolean
+  active_pool?: string
 }
 
 export interface QueuedTask {
@@ -176,10 +188,23 @@ export interface QueuedTask {
   position?: number
 }
 
+export interface QueueLaneSnapshot {
+  current: QueuedTask | null
+  waiting: QueuedTask[]
+  waiting_count: number
+}
+
 export interface QueueSnapshot {
   current: QueuedTask | null
   waiting: QueuedTask[]
   waiting_count: number
+  login_current?: QueuedTask | null
+  login_waiting?: QueuedTask[]
+  login_waiting_count?: number
+  queues?: {
+    task: QueueLaneSnapshot
+    login: QueueLaneSnapshot
+  }
   history: QueuedTask[]
 }
 
@@ -207,6 +232,7 @@ export interface ManagerSettings {
   browser_headless: boolean
   browser_mute_audio: boolean
   browser_cdp_port: number
+  login_browser_cdp_port: number
   browser_idle_timeout_sec: number
   browser_window_width: number
   browser_window_height: number
@@ -253,6 +279,8 @@ export interface SystemInfo {
   queue: {
     running: boolean
     waiting_count: number
+    login_running?: boolean
+    login_waiting_count?: number
   }
   ts: string
 }

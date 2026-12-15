@@ -133,3 +133,64 @@ def test_browser_hub_chromium_args_and_target_selection(tmp_path: Path):
     ]
     chosen = BrowserHub._select_screenshot_target(targets)
     assert chosen is not None and chosen["webSocketDebuggerUrl"] == "ws://game"
+
+
+@pytest.mark.asyncio
+async def test_browser_hub_dual_pools_and_cross_pool_profile_safety(tmp_path: Path):
+    fake_bin = _make_fake_browser_script(tmp_path)
+    cfg = ManagerConfig.from_env(
+        data_dir=tmp_path / "data",
+        browser_path=str(fake_bin),
+        browser_cdp_port=19522,
+        login_browser_cdp_port=19523,
+    )
+    cfg.ensure_dirs()
+    lm = LogManager(cfg)
+    lm.setup()
+    settings = SettingsStore(cfg)
+
+    async def fake_probe(_cdp_url: str):
+        return {"Browser": "FakeChrome/130.0"}
+
+    hub = BrowserHub(cfg, settings, lm, cdp_probe=fake_probe)
+    try:
+        assert hub.cdp_url == "http://127.0.0.1:19522"
+        assert hub.login_cdp_url == "http://127.0.0.1:19523"
+
+        # 1. Task pool & Login pool run concurrently for different accounts
+        task_lease = await hub.acquire_lease(game_id="okww", account_tag="userA", purpose="task", pool="task")
+        login_lease = await hub.acquire_lease(game_id="okww", account_tag="userB", purpose="login", pool="login")
+        assert task_lease.pool == "task" and task_lease.cdp_url == "http://127.0.0.1:19522"
+        assert login_lease.pool == "login" and login_lease.cdp_url == "http://127.0.0.1:19523"
+
+        st = await hub.get_status()
+        assert st["running"] is True
+        assert st["login_cdp_url"] == "http://127.0.0.1:19523"
+        assert st["pools"]["task"]["running"] is True
+        assert st["pools"]["login"]["running"] is True
+        assert st["pools"]["task"]["pid"] != st["pools"]["login"]["pid"]
+
+        # 2. Cross-pool active-lease conflict: cannot acquire SAME profile in sibling pool while leased
+        await hub.release_lease(login_lease.lease_id, pool="login")
+        with pytest.raises(BrowserBusyError):
+            await hub.acquire_lease(game_id="okww", account_tag="userA", purpose="login", pool="login")
+
+        # 3. Cross-pool IDLE sibling stop: release task lease (keeping task Chromium idle on userA),
+        #    then login pool acquires userA -> task pool's idle Chromium is stopped cleanly first!
+        await hub.release_lease(task_lease.lease_id, pool="task")
+        assert (await hub.get_status())["pools"]["task"]["running"] is True
+        login_lease_a = await hub.acquire_lease(game_id="okww", account_tag="userA", purpose="login", pool="login")
+        st_after = await hub.get_status()
+        assert st_after["pools"]["task"]["running"] is False
+        assert st_after["pools"]["login"]["running"] is True
+        assert st_after["pools"]["login"]["active_account_tag"] == "userA"
+
+        # 4. delete_profile checks BOTH pools (refuses while leased in login pool)
+        with pytest.raises(BrowserBusyError):
+            await hub.delete_profile("okww", "userA")
+        await hub.release_lease(login_lease_a.lease_id, pool="login")
+        assert await hub.delete_profile("okww", "userA") is True
+        assert (await hub.get_status())["pools"]["login"]["running"] is False
+    finally:
+        await hub.shutdown()
+        lm.shutdown()

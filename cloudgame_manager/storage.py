@@ -43,6 +43,7 @@ class SettingsStore:
             browser_path=self._config.browser_path,
             browser_headless=self._config.browser_headless,
             browser_cdp_port=self._config.browser_cdp_port,
+            login_browser_cdp_port=self._config.login_browser_cdp_port,
             browser_idle_timeout_sec=self._config.browser_idle_timeout_sec,
             self_update_repo_url=self._config.self_update_repo_url,
             self_update_branch=self._config.self_update_branch,

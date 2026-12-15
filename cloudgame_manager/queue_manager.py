@@ -1,15 +1,17 @@
-"""Global serialized task queue coordinating all cloud-game engines and BrowserHub leases."""
+"""Dual serialized task & login queues coordinating all cloud-game engines and BrowserHub pools."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 
-from cloudgame_manager.browser_hub import BrowserHub
+from cloudgame_manager.browser_hub import BrowserBusyError, BrowserHub
 from cloudgame_manager.catalog import GameCatalog
 from cloudgame_manager.models import QueuedTask, utc_now_iso
 from cloudgame_manager.process_manager import ProcessManager
@@ -17,13 +19,28 @@ from cloudgame_manager.storage import InstanceStore, QueueHistoryStore, Settings
 
 logger = logging.getLogger("cloudgame_manager.queue")
 
+VALID_QUEUE_POOLS = ("task", "login")
+
 
 class QueueError(RuntimeError):
     """Error raised for invalid queue operations."""
 
 
+@dataclass
+class _QueueLane:
+    """Single serialized queue lane ('task' or 'login')."""
+
+    name: str
+    waiting: list[QueuedTask] = field(default_factory=list)
+    current: QueuedTask | None = None
+    current_stop_event: asyncio.Event | None = None
+    login_done_event: asyncio.Event | None = None
+    wake_event: asyncio.Event = field(default_factory=asyncio.Event)
+    worker_task: asyncio.Task[None] | None = None
+
+
 class TaskQueueManager:
-    """Single-concurrency global task queue across all games, coupled with BrowserHub."""
+    """Dual serialized queues (`task` + `login`) across all games, coupled with dual BrowserHub pools."""
 
     def __init__(
         self,
@@ -41,31 +58,56 @@ class TaskQueueManager:
         self.process_manager = process_manager
         self.browser_hub = browser_hub
 
-        self._waiting: list[QueuedTask] = []
-        self._current: QueuedTask | None = None
-        self._current_stop_event: asyncio.Event | None = None
-        self._login_done_event: asyncio.Event | None = None
-        self._wake_event = asyncio.Event()
-        self._worker_task: asyncio.Task[None] | None = None
+        self._lanes: dict[str, _QueueLane] = {
+            "task": _QueueLane(name="task"),
+            "login": _QueueLane(name="login"),
+        }
         self._stopping = False
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self.browser_hub.set_lease_released_callback(self._on_browser_lease_released)
+
+    @staticmethod
+    def pool_for_kind(kind: str) -> str:
+        return "login" if kind == "login_session" else "task"
+
+    def _get_lane(self, pool: str = "task") -> _QueueLane:
+        key = (pool or "task").strip().lower()
+        lane = self._lanes.get(key)
+        if lane is None:
+            raise QueueError(f"不支持的队列池: {pool}（应为 task 或 login）")
+        return lane
+
+    def _sibling_lane(self, pool: str) -> _QueueLane:
+        return self._lanes["login" if pool == "task" else "task"]
+
+    def _wake_all_lanes(self) -> None:
+        for lane in self._lanes.values():
+            lane.wake_event.set()
+
+    def _on_browser_lease_released(self, _lease: Any) -> None:
+        self._wake_all_lanes()
 
     def start(self) -> None:
-        if self._worker_task is None or self._worker_task.done():
-            self._stopping = False
-            self._worker_task = asyncio.create_task(self._worker_loop(), name="TaskQueueWorker")
+        self._stopping = False
+        for name, lane in self._lanes.items():
+            if lane.worker_task is None or lane.worker_task.done():
+                lane.worker_task = asyncio.create_task(
+                    self._worker_loop(lane),
+                    name=f"TaskQueueWorker-{name}",
+                )
 
     async def shutdown(self) -> None:
         self._stopping = True
-        await self.stop_current(reason="manager shutdown")
-        self._wake_event.set()
-        if self._worker_task is not None:
-            self._worker_task.cancel()
-            try:
-                await self._worker_task
-            except asyncio.CancelledError:
-                pass
-            self._worker_task = None
+        await self.stop_current(reason="manager shutdown", pool="all")
+        self._wake_all_lanes()
+        for lane in self._lanes.values():
+            if lane.worker_task is not None:
+                lane.worker_task.cancel()
+                try:
+                    await lane.worker_task
+                except asyncio.CancelledError:
+                    pass
+                lane.worker_task = None
 
     def subscribe_events(self) -> asyncio.Queue[dict[str, Any]]:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=200)
@@ -113,6 +155,9 @@ class TaskQueueManager:
             raise QueueError(f"游戏 {game_id} 尚未安装")
 
         settings = self.settings_store.get()
+        pool_name = self.pool_for_kind(kind)
+        lane = self._lanes[pool_name]
+
         if kind == "login_session":
             eff_priority = 10 if priority is None else int(priority)
             eff_timeout = int(timeout_sec or settings.default_login_ttl_sec or 300)
@@ -132,14 +177,14 @@ class TaskQueueManager:
             timeout_sec=max(10, eff_timeout),
             status="queued",
         )
-        self._waiting.append(task)
-        # Keep higher priority first while preserving FIFO within same priority
-        self._waiting.sort(key=lambda t: (-t.priority, t.created_at))
-        position = next((i + 1 for i, t in enumerate(self._waiting) if t.task_id == task.task_id), len(self._waiting))
+        lane.waiting.append(task)
+        lane.waiting.sort(key=lambda t: (-t.priority, t.created_at))
+        position = next((i + 1 for i, t in enumerate(lane.waiting) if t.task_id == task.task_id), len(lane.waiting))
 
         logger.info(
-            "Enqueued task %s (game=%s, kind=%s, account=%s, source=%s, priority=%d, pos=%d)",
+            "Enqueued task %s [pool=%s] (game=%s, kind=%s, account=%s, source=%s, priority=%d, pos=%d)",
             task.task_id,
+            pool_name,
             task.game_id,
             task.kind,
             task.account_tag,
@@ -147,76 +192,106 @@ class TaskQueueManager:
             task.priority,
             position,
         )
-        self._broadcast("task_enqueued", task, {"position": position})
-        self._wake_event.set()
-        return {"task": task.to_dict(), "position": position}
+        self._broadcast("task_enqueued", task, {"position": position, "pool": pool_name})
+        lane.wake_event.set()
+        return {"task": task.to_dict(), "position": position, "pool": pool_name}
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
-        if self._current and self._current.task_id == task_id:
-            return self._current.to_dict()
-        for idx, t in enumerate(self._waiting):
-            if t.task_id == task_id:
-                d = t.to_dict()
-                d["position"] = idx + 1
+        for pool_name, lane in self._lanes.items():
+            if lane.current and lane.current.task_id == task_id:
+                d = lane.current.to_dict()
+                d["pool"] = pool_name
                 return d
+            for idx, t in enumerate(lane.waiting):
+                if t.task_id == task_id:
+                    d = t.to_dict()
+                    d["position"] = idx + 1
+                    d["pool"] = pool_name
+                    return d
         for t in self.history_store.list_recent(limit=200):
             if t.task_id == task_id:
-                return t.to_dict()
+                d = t.to_dict()
+                d["pool"] = self.pool_for_kind(t.kind)
+                return d
         return None
 
-    def get_snapshot(self, *, history_limit: int = 30) -> dict[str, Any]:
+    def _lane_snapshot(self, lane: _QueueLane) -> dict[str, Any]:
         waiting_list = []
-        for idx, t in enumerate(self._waiting):
+        for idx, t in enumerate(lane.waiting):
             item = t.to_dict()
             item["position"] = idx + 1
+            item["pool"] = lane.name
             waiting_list.append(item)
+        cur = None
+        if lane.current:
+            cur = lane.current.to_dict()
+            cur["pool"] = lane.name
         return {
-            "current": self._current.to_dict() if self._current else None,
+            "current": cur,
             "waiting": waiting_list,
             "waiting_count": len(waiting_list),
+        }
+
+    def get_snapshot(self, *, history_limit: int = 30) -> dict[str, Any]:
+        task_snap = self._lane_snapshot(self._lanes["task"])
+        login_snap = self._lane_snapshot(self._lanes["login"])
+        return {
+            "current": task_snap["current"],
+            "waiting": task_snap["waiting"],
+            "waiting_count": task_snap["waiting_count"],
+            "login_current": login_snap["current"],
+            "login_waiting": login_snap["waiting"],
+            "login_waiting_count": login_snap["waiting_count"],
+            "queues": {
+                "task": task_snap,
+                "login": login_snap,
+            },
             "history": [t.to_dict() for t in self.history_store.list_recent(limit=history_limit)],
         }
 
     async def complete_login_session(self, task_id: str, *, result: dict[str, Any] | None = None) -> bool:
-        """Explicitly complete an active login_session task and release its browser lease."""
-        if self._current and self._current.task_id == task_id and self._current.kind == "login_session":
-            self._current.result = result or {"completed": True}
-            if self._login_done_event is not None:
-                self._login_done_event.set()
-            return True
+        """Explicitly complete an active login_session task and release its login browser lease."""
+        for lane in (self._lanes["login"], self._lanes["task"]):
+            if lane.current and lane.current.task_id == task_id and lane.current.kind == "login_session":
+                lane.current.result = result or {"completed": True}
+                if lane.login_done_event is not None:
+                    lane.login_done_event.set()
+                return True
         return False
 
     async def cancel_task(self, task_id: str, *, reason: str = "cancelled by user") -> dict[str, Any]:
-        # Case 1: waiting in queue
-        for idx, t in enumerate(self._waiting):
-            if t.task_id == task_id:
-                removed = self._waiting.pop(idx)
-                removed.status = "cancelled"
-                removed.error = reason
-                removed.finished_at = utc_now_iso()
-                self.history_store.append(removed)
-                logger.info("Cancelled waiting task %s (%s)", task_id, reason)
-                self._broadcast("task_cancelled", removed)
-                return {"cancelled": True, "was_running": False, "task": removed.to_dict()}
+        # Case 1: waiting in either queue
+        for pool_name, lane in self._lanes.items():
+            for idx, t in enumerate(lane.waiting):
+                if t.task_id == task_id:
+                    removed = lane.waiting.pop(idx)
+                    removed.status = "cancelled"
+                    removed.error = reason
+                    removed.finished_at = utc_now_iso()
+                    self.history_store.append(removed)
+                    logger.info("Cancelled waiting task %s [pool=%s] (%s)", task_id, pool_name, reason)
+                    self._broadcast("task_cancelled", removed, {"pool": pool_name})
+                    return {"cancelled": True, "was_running": False, "pool": pool_name, "task": removed.to_dict()}
 
-        # Case 2: currently running
-        if self._current and self._current.task_id == task_id:
-            await self.stop_current(reason=reason)
-            return {"cancelled": True, "was_running": True, "task_id": task_id}
+        # Case 2: currently running in either queue
+        for pool_name, lane in self._lanes.items():
+            if lane.current and lane.current.task_id == task_id:
+                await self.stop_current(reason=reason, pool=pool_name)
+                return {"cancelled": True, "was_running": True, "pool": pool_name, "task_id": task_id}
 
         raise QueueError(f"未找到可取消的任务: {task_id}")
 
-    async def stop_current(self, *, reason: str = "stopped by admin") -> dict[str, Any]:
-        cur = self._current
+    async def _stop_lane(self, lane: _QueueLane, *, reason: str) -> dict[str, Any]:
+        cur = lane.current
         if cur is None:
-            return {"stopped": False, "message": "当前没有运行中的任务"}
-        logger.warning("Stopping active task %s (game=%s, reason=%s)", cur.task_id, cur.game_id, reason)
+            return {"stopped": False, "pool": lane.name, "message": f"队列 [{lane.name}] 当前没有运行中的任务"}
+        logger.warning("Stopping active task %s [pool=%s] (game=%s, reason=%s)", cur.task_id, lane.name, cur.game_id, reason)
         cur.error = reason
-        if self._current_stop_event is not None:
-            self._current_stop_event.set()
-        if self._login_done_event is not None:
-            self._login_done_event.set()
-        # Best-effort immediate abort call to child backend
+        if lane.current_stop_event is not None:
+            lane.current_stop_event.set()
+        if lane.login_done_event is not None:
+            lane.login_done_event.set()
+
         adapter = self.catalog.get(cur.game_id)
         instance = self.instance_store.get(cur.game_id)
         if adapter and instance and self.process_manager.is_running(cur.game_id):
@@ -225,52 +300,143 @@ class TaskQueueManager:
                 transport = httpx.AsyncHTTPTransport(uds=uds_path) if uds_path else None
                 async with httpx.AsyncClient(transport=transport, timeout=20.0, trust_env=False) as client:
                     if cur.kind == "login_session":
-                        await adapter.release_browser(client=client, base_url=base_url, instance=instance)
+                        await adapter.release_browser(
+                            client=client, base_url=base_url, instance=instance, purpose="login"
+                        )
                     else:
                         await adapter.abort_running_task(client=client, base_url=base_url, instance=instance)
             except Exception:
                 pass
-        return {"stopped": True, "task_id": cur.task_id}
+        return {"stopped": True, "pool": lane.name, "task_id": cur.task_id}
 
-    def clear_waiting(self, *, reason: str = "queue cleared by admin") -> int:
-        count = len(self._waiting)
-        while self._waiting:
-            t = self._waiting.pop(0)
-            t.status = "cancelled"
-            t.error = reason
-            t.finished_at = utc_now_iso()
-            self.history_store.append(t)
-            self._broadcast("task_cancelled", t)
+    async def stop_current(self, *, reason: str = "stopped by admin", pool: str = "task") -> dict[str, Any]:
+        pool_key = (pool or "task").strip().lower()
+        if pool_key == "all":
+            results = {}
+            stopped_any = False
+            for name, lane in self._lanes.items():
+                res = await self._stop_lane(lane, reason=reason)
+                results[name] = res
+                stopped_any = stopped_any or bool(res.get("stopped"))
+            return {
+                "stopped": stopped_any,
+                "pool": "all",
+                "results": results,
+                "message": "已请求停止全部运行中的任务与登录会话" if stopped_any else "当前没有运行中的任务或登录会话",
+            }
+        lane = self._get_lane(pool_key)
+        return await self._stop_lane(lane, reason=reason)
+
+    def clear_waiting(self, *, reason: str = "queue cleared by admin", pool: str = "task") -> int:
+        pool_key = (pool or "task").strip().lower()
+        lanes = list(self._lanes.values()) if pool_key == "all" else [self._get_lane(pool_key)]
+        count = 0
+        for lane in lanes:
+            while lane.waiting:
+                t = lane.waiting.pop(0)
+                t.status = "cancelled"
+                t.error = reason
+                t.finished_at = utc_now_iso()
+                self.history_store.append(t)
+                self._broadcast("task_cancelled", t, {"pool": lane.name})
+                count += 1
         if count:
-            logger.warning("Cleared %d waiting tasks (%s)", count, reason)
+            logger.warning("Cleared %d waiting tasks [pool=%s] (%s)", count, pool_key, reason)
         return count
 
-    async def _worker_loop(self) -> None:
+    def _is_profile_conflicting_with_sibling(self, lane: _QueueLane, task: QueuedTask) -> bool:
+        """Check whether the sibling queue/pool is currently holding the exact same (game_id, account_tag) profile."""
+        target_dir = self.browser_hub.config.browser_profile_dir(task.game_id, task.account_tag)
+        sibling = self._sibling_lane(lane.name)
+        if sibling.current is not None:
+            sib_dir = self.browser_hub.config.browser_profile_dir(sibling.current.game_id, sibling.current.account_tag)
+            if sib_dir == target_dir:
+                return True
+        return self.browser_hub.is_profile_leased_in_other_pool(lane.name, task.game_id, task.account_tag)
+
+    def _pop_next_eligible(self, lane: _QueueLane) -> QueuedTask | None:
+        for idx, candidate in enumerate(lane.waiting):
+            if not self._is_profile_conflicting_with_sibling(lane, candidate):
+                return lane.waiting.pop(idx)
+        return None
+
+    async def _worker_loop(self, lane: _QueueLane) -> None:
         while not self._stopping:
-            if not self._waiting:
-                self._wake_event.clear()
+            if not lane.waiting:
+                lane.wake_event.clear()
                 try:
-                    await self._wake_event.wait()
+                    await lane.wake_event.wait()
                 except asyncio.CancelledError:
                     break
                 continue
 
-            task = self._waiting.pop(0)
-            await self._execute_single(task)
+            task = self._pop_next_eligible(lane)
+            if task is None:
+                # All waiting tasks currently target a profile leased in the sibling pool; wait cleanly
+                lane.wake_event.clear()
+                try:
+                    await asyncio.wait_for(lane.wake_event.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
+                except asyncio.CancelledError:
+                    break
+                continue
 
-    async def _execute_single(self, task: QueuedTask) -> None:
-        self._current = task
+            await self._execute_single(lane, task)
+
+    async def _acquire_lease_with_conflict_wait(
+        self,
+        *,
+        lane: _QueueLane,
+        task: QueuedTask,
+        mode: str,
+        viewport: tuple[int, int] | None,
+        stop_event: asyncio.Event,
+    ):
+        deadline = time.monotonic() + float(task.timeout_sec)
+        while True:
+            if stop_event.is_set():
+                raise asyncio.CancelledError("cancelled while waiting for browser profile")
+            try:
+                return await self.browser_hub.acquire_lease(
+                    game_id=task.game_id,
+                    account_tag=task.account_tag,
+                    purpose="login" if task.kind == "login_session" else "task",
+                    mode=mode,
+                    ttl_sec=task.timeout_sec + 30,
+                    viewport=viewport,
+                    pool=lane.name,
+                )
+            except BrowserBusyError:
+                if time.monotonic() >= deadline:
+                    raise
+                lane.wake_event.clear()
+                try:
+                    await asyncio.wait_for(lane.wake_event.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
+
+    async def _execute_single(self, lane: _QueueLane, task: QueuedTask) -> None:
+        lane.current = task
         stop_event = asyncio.Event()
-        self._current_stop_event = stop_event
-        self._login_done_event = asyncio.Event() if task.kind == "login_session" else None
+        lane.current_stop_event = stop_event
+        lane.login_done_event = asyncio.Event() if task.kind == "login_session" else None
         lease_id = ""
         adapter = None
         instance = None
+        final_status = "failed"
 
         task.status = "preparing"
         task.started_at = utc_now_iso()
-        self._broadcast("task_preparing", task)
-        logger.info("Starting task %s (game=%s, kind=%s, account=%s)", task.task_id, task.game_id, task.kind, task.account_tag)
+        self._broadcast("task_preparing", task, {"pool": lane.name})
+        logger.info(
+            "Starting task %s [pool=%s] (game=%s, kind=%s, account=%s)",
+            task.task_id,
+            lane.name,
+            task.game_id,
+            task.kind,
+            task.account_tag,
+        )
 
         try:
             adapter = self.catalog.get(task.game_id)
@@ -280,34 +446,33 @@ class TaskQueueManager:
             # 1. Ensure target game subprocess is running (auto_wake if enabled)
             instance = await self.process_manager.ensure_running(task.game_id, allow_wake=True)
 
-            # 2. Acquire exclusive BrowserHub lease for (game_id, account_tag)
-            lease = await self.browser_hub.acquire_lease(
-                game_id=task.game_id,
-                account_tag=task.account_tag,
-                purpose="login" if task.kind == "login_session" else "task",
+            # 2. Acquire exclusive BrowserHub lease in this lane's dedicated pool ('task' or 'login')
+            lease = await self._acquire_lease_with_conflict_wait(
+                lane=lane,
+                task=task,
                 mode=instance.browser_mode,
-                ttl_sec=task.timeout_sec + 30,
                 viewport=adapter.spec.preferred_viewport,
+                stop_event=stop_event,
             )
             lease_id = lease.lease_id
             task.lease_id = lease_id
 
             # 3. Execute task or hold login session
             task.status = "running"
-            self._broadcast("task_running", task)
+            self._broadcast("task_running", task, {"pool": lane.name})
 
             if task.kind == "login_session":
-                assert self._login_done_event is not None
+                assert lane.login_done_event is not None
                 try:
-                    await asyncio.wait_for(self._login_done_event.wait(), timeout=float(task.timeout_sec))
+                    await asyncio.wait_for(lane.login_done_event.wait(), timeout=float(task.timeout_sec))
                     if stop_event.is_set():
-                        task.status = "cancelled"
+                        final_status = "cancelled"
                     else:
-                        task.status = "completed"
+                        final_status = "completed"
                         task.result = task.result or {"login_session": "completed"}
                 except asyncio.TimeoutError:
-                    task.status = "timeout"
-                    task.error = f"登录会话超时 ({task.timeout_sec}s)，已自动释放共享浏览器"
+                    final_status = "timeout"
+                    task.error = f"登录会话超时 ({task.timeout_sec}s)，已自动释放共享登录浏览器"
             else:
                 base_url, uds_path = self.process_manager.get_upstream_endpoint(task.game_id)
                 transport = httpx.AsyncHTTPTransport(uds=uds_path) if uds_path else None
@@ -344,15 +509,15 @@ class TaskQueueManager:
                             timeout=float(task.timeout_sec),
                         )
                         if stop_event.is_set():
-                            task.status = "cancelled"
+                            final_status = "cancelled"
                             task.result = res
                         else:
-                            task.status = "completed"
+                            final_status = "completed"
                             task.result = res
                     except asyncio.TimeoutError:
                         stop_event.set()
                         await adapter.abort_running_task(client=client, base_url=base_url, instance=instance)
-                        task.status = "timeout"
+                        final_status = "timeout"
                         task.error = f"任务执行超时 ({task.timeout_sec}s)"
                     finally:
                         if applied_snapshots:
@@ -363,17 +528,18 @@ class TaskQueueManager:
                                 snapshots=applied_snapshots,
                             )
         except asyncio.CancelledError:
-            task.status = "cancelled"
+            final_status = "cancelled"
             task.error = task.error or "cancelled"
-            raise
+            if self._stopping:
+                raise
         except Exception as err:
             if stop_event.is_set():
-                task.status = "cancelled"
+                final_status = "cancelled"
                 task.error = task.error or str(err)
             else:
-                task.status = "failed"
+                final_status = "failed"
                 task.error = str(err)
-                logger.exception("Task %s failed: %s", task.task_id, err)
+                logger.exception("Task %s [pool=%s] failed: %s", task.task_id, lane.name, err)
         finally:
             if task.kind == "login_session" and adapter is not None and instance is not None:
                 if self.process_manager.is_running(task.game_id):
@@ -381,21 +547,30 @@ class TaskQueueManager:
                         base_url, uds_path = self.process_manager.get_upstream_endpoint(task.game_id)
                         transport = httpx.AsyncHTTPTransport(uds=uds_path) if uds_path else None
                         async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
-                            await adapter.release_browser(client=client, base_url=base_url, instance=instance)
+                            await adapter.release_browser(
+                                client=client,
+                                base_url=base_url,
+                                instance=instance,
+                                purpose="login",
+                            )
                     except Exception:
                         pass
             if lease_id:
-                await self.browser_hub.release_lease(lease_id)
+                await self.browser_hub.release_lease(lease_id, pool=lane.name)
+            # Only flip to terminal status AFTER config restore + browser detach + lease release complete
+            task.status = final_status
             task.finished_at = utc_now_iso()
             self.history_store.append(task)
             logger.info(
-                "Finished task %s (game=%s, status=%s, error=%s)",
+                "Finished task %s [pool=%s] (game=%s, status=%s, error=%s)",
                 task.task_id,
+                lane.name,
                 task.game_id,
                 task.status,
                 task.error or "none",
             )
-            self._current = None
-            self._current_stop_event = None
-            self._login_done_event = None
-            self._broadcast(f"task_{task.status}", task)
+            lane.current = None
+            lane.current_stop_event = None
+            lane.login_done_event = None
+            self._broadcast(f"task_{task.status}", task, {"pool": lane.name})
+            self._wake_all_lanes()

@@ -23,6 +23,7 @@ class ManagerSettings:
     browser_headless: bool = True
     browser_mute_audio: bool = True
     browser_cdp_port: int = 9222
+    login_browser_cdp_port: int = 9223
     browser_idle_timeout_sec: int = 300
     browser_window_width: int = 1280
     browser_window_height: int = 720
@@ -111,6 +112,7 @@ class BrowserLease:
     profile_dir: str
     cdp_url: str
     mode: str  # "cdp" | "exclusive"
+    pool: str = "task"  # "task" | "login"
     acquired_at: str = field(default_factory=utc_now_iso)
     expires_at: str = ""
 

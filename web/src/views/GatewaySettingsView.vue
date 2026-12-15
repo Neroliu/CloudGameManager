@@ -26,6 +26,7 @@ const form = reactive<ManagerSettings>({
   browser_headless: true,
   browser_mute_audio: true,
   browser_cdp_port: 9222,
+  login_browser_cdp_port: 9223,
   browser_idle_timeout_sec: 300,
   browser_window_width: 1280,
   browser_window_height: 720,
@@ -391,8 +392,12 @@ onMounted(async () => {
             <input v-model="form.browser_path" class="input-field font-mono" placeholder="/usr/bin/chromium" />
           </div>
           <div>
-            <label class="mb-1 block text-xs text-muted">CDP 监听端口 (127.0.0.1)</label>
+            <label class="mb-1 block text-xs text-muted">任务浏览器 CDP 端口 (127.0.0.1)</label>
             <input v-model.number="form.browser_cdp_port" type="number" class="input-field" />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs text-muted">登录浏览器 CDP 端口 (127.0.0.1)</label>
+            <input v-model.number="form.login_browser_cdp_port" type="number" class="input-field" />
           </div>
           <div>
             <label class="mb-1 block text-xs text-muted">空闲自动关闭时间（秒，0 表示常驻）</label>

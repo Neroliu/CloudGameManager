@@ -357,8 +357,8 @@ async def test_server_auth_proxy_and_queue_end_to_end(tmp_path: Path):
                     break
                 await asyncio.sleep(0.05)
             assert cur["status"] == "running"
-            assert runtime.browser_hub.get_active_lease() is not None
-            assert runtime.browser_hub.get_active_lease().account_tag == "acc2"
+            assert runtime.browser_hub.get_active_lease(pool="login") is not None
+            assert runtime.browser_hub.get_active_lease(pool="login").account_tag == "acc2"
 
             r_done = await client.post(f"/api/queue/tasks/{login_tid}/complete", headers=headers, json={"ok": True})
             assert r_done.status_code == 200
@@ -368,7 +368,7 @@ async def test_server_auth_proxy_and_queue_end_to_end(tmp_path: Path):
                     break
                 await asyncio.sleep(0.05)
             assert cur["status"] == "completed"
-            assert runtime.browser_hub.get_active_lease() is None
+            assert runtime.browser_hub.get_active_lease(pool="login") is None
             assert mock_okww.cloudgame_stop_called is True
     finally:
         await runtime.shutdown()
@@ -764,3 +764,250 @@ async def test_queue_task_config_overrides_apply_and_restore_both_schemas(tmp_pa
         await runtime.shutdown()
         okww_be.stop()
         bgi_be.stop()
+
+
+@pytest.mark.asyncio
+async def test_dual_queues_concurrency_login_serialization_profile_deferral_and_http_api(tmp_path: Path):
+    """Verify:
+    1) Task queue (:9222) and Login queue (:9223) execute concurrently for different accounts;
+    2) Two concurrent login_sessions serialize on the login queue;
+    3) Same-(game_id, account_tag) login waits cleanly until the running task releases that profile;
+    4) release_browser sends {"purpose": "login"};
+    5) Dual browser/queue HTTP API + login_browser_cdp_port collision validation.
+    """
+    from cloudgame_manager.catalog import GameCatalog
+    from cloudgame_manager.models import ManagerSettings
+
+    # Verify all 5 adapters inject <PREFIX>_LOGIN_CDP_URL & CGM_LOGIN_BROWSER_CDP_URL
+    catalog = GameCatalog()
+    expected_prefixes = {
+        "okww": "OKWW_LOGIN_CDP_URL",
+        "m7a": "M7A_LOGIN_CDP_URL",
+        "okef": "OKEF_LOGIN_CDP_URL",
+        "oknte": "OKNTE_LOGIN_CDP_URL",
+        "bgi": "BGI_LOGIN_CDP_URL",
+    }
+    for gid, env_key in expected_prefixes.items():
+        adapter = catalog.get(gid)
+        assert adapter is not None, gid
+        inst_cdp = GameInstanceRecord(game_id=gid, port=15074, internal_token="tok-dual", browser_mode="cdp")
+        env_cdp = adapter.build_launch_env(
+            instance=inst_cdp,
+            game_dir=tmp_path / "g",
+            repo_dir=tmp_path / "r",
+            settings=ManagerSettings(),
+            browser_cdp_url="http://127.0.0.1:9222",
+            browser_login_cdp_url="http://127.0.0.1:9223",
+            browser_profiles_dir=tmp_path / "p",
+        )
+        assert env_cdp[env_key] == "http://127.0.0.1:9223", f"{gid} cdp {env_key}"
+        assert env_cdp["CGM_LOGIN_BROWSER_CDP_URL"] == "http://127.0.0.1:9223", f"{gid} cdp CGM_LOGIN_BROWSER_CDP_URL"
+        inst_excl = GameInstanceRecord(game_id=gid, port=15074, internal_token="tok-dual", browser_mode="exclusive")
+        env_excl = adapter.build_launch_env(
+            instance=inst_excl,
+            game_dir=tmp_path / "g",
+            repo_dir=tmp_path / "r",
+            settings=ManagerSettings(),
+            browser_cdp_url="http://127.0.0.1:9222",
+            browser_login_cdp_url="http://127.0.0.1:9223",
+            browser_profiles_dir=tmp_path / "p",
+        )
+        assert env_excl[env_key] == "", f"{gid} exclusive {env_key}"
+        assert env_excl["CGM_LOGIN_BROWSER_CDP_URL"] == "", f"{gid} exclusive CGM_LOGIN_BROWSER_CDP_URL"
+
+    # Controllable mock backend tracking /api/cloudgame/stop payloads
+    class _DualMockBackend:
+        def __init__(self, expected_token: str):
+            self.expected_token = expected_token
+            self.port = _find_free_port()
+            self.running_task = False
+            self.stop_purposes: list[str] = []
+            self._server: ThreadingHTTPServer | None = None
+            self._thread: threading.Thread | None = None
+
+        def start(self) -> None:
+            be = self
+
+            class H(BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args):
+                    pass
+
+                def _send(self, code: int, payload: dict):
+                    raw = json.dumps(payload).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self):
+                    if self.path == "/api/task/status":
+                        self._send(200, {"success": True, "data": {"running": be.running_task, "last_exit_code": 0}})
+                        return
+                    self._send(404, {"success": False})
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    if self.path in ("/api/task/run", "/api/task/single"):
+                        be.running_task = True
+                        self._send(200, {"success": True, "data": {"running": True}})
+                        return
+                    if self.path == "/api/task/stop":
+                        be.running_task = False
+                        self._send(200, {"success": True})
+                        return
+                    if self.path == "/api/cloudgame/stop":
+                        be.stop_purposes.append(str(body.get("purpose", "")))
+                        self._send(200, {"success": True})
+                        return
+                    self._send(404, {"success": False})
+
+            self._server = ThreadingHTTPServer(("127.0.0.1", self.port), H)
+            self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+            self._thread.start()
+
+        def stop(self) -> None:
+            if self._server:
+                self._server.shutdown()
+                self._server.server_close()
+
+    be = _DualMockBackend("tok-dual")
+    be.start()
+    fake_browser = _make_fake_browser_script(tmp_path)
+    cfg = ManagerConfig.from_env(
+        data_dir=tmp_path / "data",
+        access_token="mgr-dual-tok",
+        browser_path=str(fake_browser),
+        browser_cdp_port=19622,
+        login_browser_cdp_port=19623,
+    )
+
+    async def fake_probe(_cdp_url: str):
+        return {"Browser": "FakeChrome/130.0"}
+
+    runtime = ManagerRuntime(cfg, cdp_probe=fake_probe)
+    runtime.instance_store.upsert(
+        GameInstanceRecord(game_id="okww", installed=True, port=be.port, internal_token="tok-dual")
+    )
+    runtime.process_manager.is_running = lambda gid: gid == "okww"  # type: ignore[method-assign]
+
+    async def _ensure_running(gid: str, *, allow_wake: bool = True):
+        rec = runtime.instance_store.get(gid)
+        assert rec is not None
+        return rec
+
+    runtime.process_manager.ensure_running = _ensure_running  # type: ignore[method-assign]
+    app = create_app(runtime)
+    await runtime.startup()
+
+    try:
+        headers = {"Authorization": "Bearer mgr-dual-tok"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            # 0. Port collision validation: login_browser_cdp_port cannot equal browser_cdp_port
+            r_dup = await client.put(
+                "/api/manager/settings",
+                headers=headers,
+                json={"browser_cdp_port": 19622, "login_browser_cdp_port": 19622},
+            )
+            assert r_dup.status_code == 400
+
+            # 1. Start a long-running task on accA (task pool :19622)
+            r_t = await client.post(
+                "/api/queue/tasks",
+                headers=headers,
+                json={"game_id": "okww", "kind": "run_tasks", "account_tag": "accA", "payload": {"poll_interval": 0.02}},
+            )
+            assert r_t.status_code == 202
+            task_id = r_t.json()["data"]["task"]["task_id"]
+            for _ in range(40):
+                if (await client.get(f"/api/queue/tasks/{task_id}", headers=headers)).json()["data"]["status"] == "running":
+                    break
+                await asyncio.sleep(0.02)
+
+            # 2. Submit two login_sessions while accA task is STILL running:
+            #    - login1 (accB): must start IMMEDIATELY in parallel on login pool (:19623)!
+            #    - login2 (accC): must serialize behind login1 in login_waiting!
+            r_l1 = await client.post(
+                "/api/queue/tasks",
+                headers=headers,
+                json={"game_id": "okww", "kind": "login_session", "account_tag": "accB", "timeout_sec": 30},
+            )
+            r_l2 = await client.post(
+                "/api/queue/tasks",
+                headers=headers,
+                json={"game_id": "okww", "kind": "login_session", "account_tag": "accC", "timeout_sec": 30},
+            )
+            l1_id = r_l1.json()["data"]["task"]["task_id"]
+            l2_id = r_l2.json()["data"]["task"]["task_id"]
+
+            for _ in range(40):
+                snap = (await client.get("/api/queue", headers=headers)).json()["data"]
+                if snap["login_current"] and snap["login_current"]["status"] == "running":
+                    break
+                await asyncio.sleep(0.02)
+
+            snap = (await client.get("/api/queue", headers=headers)).json()["data"]
+            assert snap["current"]["task_id"] == task_id and snap["current"]["status"] == "running"
+            assert snap["login_current"]["task_id"] == l1_id and snap["login_current"]["status"] == "running"
+            assert snap["login_waiting_count"] == 1 and snap["login_waiting"][0]["task_id"] == l2_id
+
+            # Browser status exposes both pools running simultaneously on :19622 and :19623
+            b_st = (await client.get("/api/browser/status", headers=headers)).json()["data"]
+            assert b_st["pools"]["task"]["lease"]["account_tag"] == "accA"
+            assert b_st["pools"]["login"]["lease"]["account_tag"] == "accB"
+
+            # 3. Complete login1 -> release_browser sends {"purpose": "login"} and login2 advances!
+            await client.post(f"/api/queue/tasks/{l1_id}/complete", headers=headers, json={})
+            for _ in range(40):
+                snap2 = (await client.get("/api/queue", headers=headers)).json()["data"]
+                if snap2["login_current"] and snap2["login_current"]["task_id"] == l2_id and snap2["login_current"]["status"] == "running":
+                    break
+                await asyncio.sleep(0.02)
+            assert snap2["login_current"]["task_id"] == l2_id
+            assert "login" in be.stop_purposes
+
+            # Complete login2
+            await client.post(f"/api/queue/tasks/{l2_id}/complete", headers=headers, json={})
+            for _ in range(40):
+                if (await client.get(f"/api/queue/tasks/{l2_id}", headers=headers)).json()["data"]["status"] == "completed":
+                    break
+                await asyncio.sleep(0.02)
+
+            # 4. Cross-pool same-profile deferral: login_session for accA must WAIT while accA task runs
+            r_l_same = await client.post(
+                "/api/queue/tasks",
+                headers=headers,
+                json={"game_id": "okww", "kind": "login_session", "account_tag": "accA", "timeout_sec": 30},
+            )
+            l_same_id = r_l_same.json()["data"]["task"]["task_id"]
+            await asyncio.sleep(0.15)
+            snap_wait = (await client.get("/api/queue", headers=headers)).json()["data"]
+            assert snap_wait["login_current"] is None
+            assert snap_wait["login_waiting_count"] == 1 and snap_wait["login_waiting"][0]["task_id"] == l_same_id
+
+            # Finish accA task -> accA login_session automatically wakes up and runs!
+            be.running_task = False
+            for _ in range(60):
+                cur_l = (await client.get(f"/api/queue/tasks/{l_same_id}", headers=headers)).json()["data"]
+                if cur_l["status"] == "running":
+                    break
+                await asyncio.sleep(0.03)
+            assert cur_l["status"] == "running"
+            await client.post(f"/api/queue/tasks/{l_same_id}/complete", headers=headers, json={})
+            for _ in range(40):
+                if (await client.get(f"/api/queue/tasks/{l_same_id}", headers=headers)).json()["data"]["status"] == "completed":
+                    break
+                await asyncio.sleep(0.02)
+
+            # 5. Browser HTTP API supports pool="login" start/stop
+            r_bstart = await client.post("/api/browser/start", headers=headers, json={"pool": "login", "game_id": "okww", "account_tag": "accZ"})
+            assert r_bstart.status_code == 200
+            assert r_bstart.json()["data"]["pools"]["login"]["running"] is True
+            r_bstop = await client.post("/api/browser/stop", headers=headers, json={"pool": "all"})
+            assert r_bstop.status_code == 200
+            assert r_bstop.json()["data"]["pools"]["task"]["running"] is False
+            assert r_bstop.json()["data"]["pools"]["login"]["running"] is False
+    finally:
+        await runtime.shutdown()
+        be.stop()

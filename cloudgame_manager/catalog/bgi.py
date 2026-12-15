@@ -306,6 +306,7 @@ class BgiAdapter(GameAdapter):
         settings: ManagerSettings,
         browser_cdp_url: str,
         browser_profiles_dir: Path,
+        browser_login_cdp_url: str = "",
     ) -> dict[str, str]:
         env = dict(os.environ)
         env.update(
@@ -337,9 +338,13 @@ class BgiAdapter(GameAdapter):
         if instance.browser_mode == "cdp" and browser_cdp_url:
             env["BGI_CDP_URL"] = browser_cdp_url
             env["CGM_BROWSER_CDP_URL"] = browser_cdp_url
+            env["BGI_LOGIN_CDP_URL"] = browser_login_cdp_url or ""
+            env["CGM_LOGIN_BROWSER_CDP_URL"] = browser_login_cdp_url or ""
         else:
             env["BGI_CDP_URL"] = ""
             env["CGM_BROWSER_CDP_URL"] = ""
+            env["BGI_LOGIN_CDP_URL"] = ""
+            env["CGM_LOGIN_BROWSER_CDP_URL"] = ""
 
         return apply_proxy_and_extra_env(
             env,

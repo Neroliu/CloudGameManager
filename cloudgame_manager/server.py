@@ -123,6 +123,9 @@ class ManagerRuntime:
         cur = snap.get("current")
         if cur is not None:
             return True, f"任务队列正在执行 {cur.get('game_id')}/{cur.get('kind')} ({cur.get('task_id')})"
+        login_cur = snap.get("login_current")
+        if login_cur is not None:
+            return True, f"登录队列正在执行 {login_cur.get('game_id')}/login_session ({login_cur.get('task_id')})"
         for gid in self.catalog.list_ids():
             active = self.installer.get_active_job_for_game(gid)
             if active is not None:
@@ -140,13 +143,14 @@ class ManagerRuntime:
 
     async def _on_browser_lease_interrupted(self, lease, reason: str) -> None:
         logger.warning(
-            "Browser lease %s (%s/%s) interrupted (%s); notifying TaskQueueManager",
+            "Browser lease %s [%s] (%s/%s) interrupted (%s); notifying TaskQueueManager",
             lease.lease_id,
+            lease.pool,
             lease.game_id,
             lease.account_tag,
             reason,
         )
-        await self.queue_manager.stop_current(reason=reason)
+        await self.queue_manager.stop_current(reason=reason, pool=lease.pool or "task")
 
     async def startup(self) -> None:
         logger.info(
@@ -388,9 +392,12 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
             return unauthorized()
         info = runtime.get_system_info()
         info["browser"] = await runtime.browser_hub.get_status()
+        q_snap = runtime.queue_manager.get_snapshot(history_limit=0)
         info["queue"] = {
-            "running": runtime.queue_manager.get_snapshot(history_limit=0)["current"] is not None,
-            "waiting_count": runtime.queue_manager.get_snapshot(history_limit=0)["waiting_count"],
+            "running": q_snap["current"] is not None,
+            "waiting_count": q_snap["waiting_count"],
+            "login_running": q_snap["login_current"] is not None,
+            "login_waiting_count": q_snap["login_waiting_count"],
         }
         return JSONResponse(envelope(True, "ok", info))
 
@@ -517,7 +524,12 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
                 if key in editable and val is not None:
                     if key == "port":
                         new_port = int(val)
-                        reserved_ports = {runtime.config.port, runtime.settings_store.get().browser_cdp_port}
+                        cur_settings = runtime.settings_store.get()
+                        reserved_ports = {
+                            runtime.config.port,
+                            cur_settings.browser_cdp_port,
+                            cur_settings.login_browser_cdp_port,
+                        }
                         runtime.instance_store.validate_port(
                             new_port,
                             exclude_game_id=game_id,
@@ -585,10 +597,31 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
             return JSONResponse(envelope(True, "ok", runtime.settings_store.get().to_dict()))
         try:
             body = await _read_json_body(request)
-            if "browser_cdp_port" in body and body["browser_cdp_port"] is not None:
-                cdp_port = int(body["browser_cdp_port"])
-                runtime.instance_store.validate_port(cdp_port, reserved_ports={runtime.config.port})
-                body["browser_cdp_port"] = cdp_port
+            cur_settings = runtime.settings_store.get()
+            next_task_cdp = (
+                int(body["browser_cdp_port"])
+                if body.get("browser_cdp_port") is not None
+                else cur_settings.browser_cdp_port
+            )
+            next_login_cdp = (
+                int(body["login_browser_cdp_port"])
+                if body.get("login_browser_cdp_port") is not None
+                else cur_settings.login_browser_cdp_port
+            )
+            if next_task_cdp == next_login_cdp:
+                raise ValueError(f"任务浏览器 CDP 端口 ({next_task_cdp}) 不能与登录浏览器 CDP 端口相同")
+            if body.get("browser_cdp_port") is not None:
+                runtime.instance_store.validate_port(
+                    next_task_cdp,
+                    reserved_ports={runtime.config.port, next_login_cdp},
+                )
+                body["browser_cdp_port"] = next_task_cdp
+            if body.get("login_browser_cdp_port") is not None:
+                runtime.instance_store.validate_port(
+                    next_login_cdp,
+                    reserved_ports={runtime.config.port, next_task_cdp},
+                )
+                body["login_browser_cdp_port"] = next_login_cdp
             if "self_update_check_time" in body and body["self_update_check_time"] is not None:
                 body["self_update_check_time"] = validate_hhmm(str(body["self_update_check_time"]))
             updated = runtime.settings_store.update(body)
@@ -671,11 +704,13 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
             return unauthorized()
         try:
             body = await _read_json_body(request)
+            pool = str(body.get("pool", "task") or "task")
             st = await runtime.browser_hub.start(
-                game_id=str(body.get("game_id", "shared")),
+                game_id=str(body.get("game_id", "shared-login" if pool == "login" else "shared")),
                 account_tag=str(body.get("account_tag", "default")),
+                pool=pool,
             )
-            return JSONResponse(envelope(True, "共享浏览器已启动", st))
+            return JSONResponse(envelope(True, f"共享浏览器 [{pool}] 已启动", st))
         except BrowserBusyError as err:
             return JSONResponse(envelope(False, str(err), code="BROWSER_BUSY"), status_code=409)
         except (BrowserHubError, ValueError) as err:
@@ -686,8 +721,9 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
             return unauthorized()
         try:
             body = await _read_json_body(request)
-            st = await runtime.browser_hub.stop(force=bool(body.get("force", False)))
-            return JSONResponse(envelope(True, "共享浏览器已停止", st))
+            pool = str(body.get("pool", "task") or "task")
+            st = await runtime.browser_hub.stop(force=bool(body.get("force", False)), pool=pool)
+            return JSONResponse(envelope(True, f"共享浏览器 [{pool}] 已停止", st))
         except BrowserBusyError as err:
             return JSONResponse(envelope(False, str(err), code="BROWSER_BUSY"), status_code=409)
         except (BrowserHubError, ValueError) as err:
@@ -698,12 +734,14 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
             return unauthorized()
         try:
             body = await _read_json_body(request)
+            pool = str(body.get("pool", "task") or "task")
             st = await runtime.browser_hub.restart(
                 game_id=str(body.get("game_id", "")),
                 account_tag=str(body.get("account_tag", "")),
                 force=bool(body.get("force", False)),
+                pool=pool,
             )
-            return JSONResponse(envelope(True, "共享浏览器已重启", st))
+            return JSONResponse(envelope(True, f"共享浏览器 [{pool}] 已重启", st))
         except BrowserBusyError as err:
             return JSONResponse(envelope(False, str(err), code="BROWSER_BUSY"), status_code=409)
         except (BrowserHubError, ValueError) as err:
@@ -713,12 +751,13 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
         if not is_authorized(request):
             return unauthorized()
         fmt = request.query_params.get("format", "jpeg")
+        pool = request.query_params.get("pool", "task")
         try:
             quality = _parse_int_query(request, "quality", 75, min_val=10, max_val=100)
         except ValueError as err:
             return JSONResponse(envelope(False, str(err)), status_code=400)
         try:
-            img_bytes, media = await runtime.browser_hub.capture_screenshot(fmt=fmt, quality=quality)
+            img_bytes, media = await runtime.browser_hub.capture_screenshot(fmt=fmt, quality=quality, pool=pool)
             return Response(content=img_bytes, media_type=media, headers={"Cache-Control": "no-store"})
         except BrowserHubError as err:
             return JSONResponse(envelope(False, str(err)), status_code=404)
@@ -813,14 +852,30 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
     async def queue_stop_current(request: Request) -> Response:
         if not is_authorized(request):
             return unauthorized()
-        res = await runtime.queue_manager.stop_current()
-        return JSONResponse(envelope(True, res.get("message", "已请求停止当前任务"), res))
+        try:
+            body = await _read_json_body(request)
+        except Exception:
+            body = {}
+        pool = str(body.get("pool") or request.query_params.get("pool") or "task")
+        try:
+            res = await runtime.queue_manager.stop_current(pool=pool)
+            return JSONResponse(envelope(True, res.get("message", "已请求停止当前任务"), res))
+        except QueueError as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
 
     async def queue_clear(request: Request) -> Response:
         if not is_authorized(request):
             return unauthorized()
-        cleared = runtime.queue_manager.clear_waiting()
-        return JSONResponse(envelope(True, f"已清空 {cleared} 个等待任务", {"cleared": cleared}))
+        try:
+            body = await _read_json_body(request)
+        except Exception:
+            body = {}
+        pool = str(body.get("pool") or request.query_params.get("pool") or "task")
+        try:
+            cleared = runtime.queue_manager.clear_waiting(pool=pool)
+            return JSONResponse(envelope(True, f"已清空 {cleared} 个等待任务 (pool={pool})", {"cleared": cleared, "pool": pool}))
+        except QueueError as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
 
     async def queue_events_stream(request: Request) -> Response:
         if not is_authorized(request):

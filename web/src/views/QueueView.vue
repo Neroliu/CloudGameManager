@@ -84,9 +84,9 @@ async function submitEnqueue() {
   }
 }
 
-async function stopCurrent() {
+async function stopCurrent(pool: 'task' | 'login' | 'all' = 'task') {
   try {
-    const res = await apiRequest('/api/queue/stop-current', { method: 'POST' })
+    const res = await apiRequest('/api/queue/stop-current', { method: 'POST', body: { pool } })
     notify(res.message, 'info')
     await refreshOverview(true)
   } catch (err) {
@@ -114,9 +114,9 @@ async function cancelTask(taskId: string) {
   }
 }
 
-async function clearWaiting() {
+async function clearWaiting(pool: 'task' | 'login' | 'all' = 'task') {
   try {
-    const res = await apiRequest('/api/queue/clear', { method: 'POST' })
+    const res = await apiRequest('/api/queue/clear', { method: 'POST', body: { pool } })
     notify(res.message, 'info')
     await refreshOverview(true)
   } catch (err) {
@@ -143,19 +143,19 @@ onBeforeUnmount(() => {
   <div class="space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <h2 class="text-base font-semibold">全局串行任务队列</h2>
+        <h2 class="text-base font-semibold">双串行队列（任务队列 + 登录队列）</h2>
         <p class="mt-0.5 text-xs text-muted">
-          所有来自 CloudGameUID / Web 后台的任务统一在此串行排队，并自动与共享无头浏览器租约联动。
+          游戏任务队列（任务浏览器池）与登录会话队列（登录浏览器池）独立并行执行，互不阻塞，同账号自动串行保护 Profile。
         </p>
       </div>
       <div class="flex items-center gap-2">
         <button
-          v-if="store.queue.waiting_count > 0"
+          v-if="store.queue.waiting_count > 0 || (store.queue.login_waiting_count || 0) > 0"
           type="button"
           class="elevated-card inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs text-rose-300 hover:border-rose-400/60"
-          @click="clearWaiting"
+          @click="clearWaiting('all')"
         >
-          <Trash2 class="h-3.5 w-3.5" /> 清空等待队列
+          <Trash2 class="h-3.5 w-3.5" /> 清空全部等待
         </button>
         <button
           type="button"
@@ -167,86 +167,171 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Active Task -->
-    <div class="surface-card rounded-2xl p-5">
-      <div class="flex items-center justify-between">
-        <h3 class="text-sm font-semibold">当前正在执行</h3>
-        <div v-if="store.queue.current" class="flex items-center gap-2">
-          <button
-            v-if="store.queue.current.kind === 'login_session'"
-            type="button"
-            class="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
-            @click="completeLogin(store.queue.current.task_id)"
-          >
-            <CheckCircle2 class="h-3.5 w-3.5" /> 完成登录并释放浏览器
-          </button>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/25"
-            @click="stopCurrent"
-          >
-            <StopCircle class="h-3.5 w-3.5" /> 强停当前任务
-          </button>
-        </div>
-      </div>
-
-      <div v-if="!store.queue.current" class="mt-4 rounded-xl bg-black/20 p-6 text-center text-xs text-muted">
-        当前队列空闲，没有正在执行的云游戏任务。
-      </div>
-      <div v-else class="mt-4 grid grid-cols-2 gap-3 rounded-xl bg-black/25 p-4 text-xs sm:grid-cols-5">
-        <div>
-          <span class="text-muted">Task ID</span>
-          <div class="mt-1 font-mono font-medium">{{ store.queue.current.task_id }}</div>
-        </div>
-        <div>
-          <span class="text-muted">游戏 / 账号</span>
-          <div class="mt-1 font-medium">{{ store.queue.current.game_id }} / {{ store.queue.current.account_tag }}</div>
-        </div>
-        <div>
-          <span class="text-muted">类型 / 来源</span>
-          <div class="mt-1">{{ store.queue.current.kind }} ({{ store.queue.current.source }})</div>
-        </div>
-        <div>
-          <span class="text-muted">状态</span>
-          <div class="mt-1">
-            <StatusBadge :tone="statusTone(store.queue.current.status)" pulse :label="store.queue.current.status" />
+    <!-- Dual Active + Waiting Panels -->
+    <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <!-- Task Queue Panel -->
+      <div class="surface-card rounded-2xl p-5 space-y-4">
+        <div class="flex items-center justify-between gap-2">
+          <h3 class="text-sm font-semibold">任务队列（Task Pool）</h3>
+          <div class="flex items-center gap-2">
+            <button
+              v-if="store.queue.waiting_count > 0"
+              type="button"
+              class="elevated-card rounded-lg px-2.5 py-1 text-xs text-rose-300"
+              @click="clearWaiting('task')"
+            >
+              清空等待
+            </button>
+            <button
+              v-if="store.queue.current"
+              type="button"
+              class="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-xs font-medium text-rose-300 hover:bg-rose-500/25"
+              @click="stopCurrent('task')"
+            >
+              <StopCircle class="h-3.5 w-3.5" /> 强停任务
+            </button>
           </div>
         </div>
-        <div>
-          <span class="text-muted">浏览器租约</span>
-          <div class="mt-1 font-mono text-sky-400">{{ store.queue.current.lease_id || '申请中...' }}</div>
-        </div>
-      </div>
-    </div>
 
-    <!-- Waiting Queue -->
-    <div class="surface-card rounded-2xl p-5">
-      <h3 class="text-sm font-semibold">等待队列（{{ store.queue.waiting_count }}）</h3>
-      <div v-if="store.queue.waiting.length === 0" class="mt-3 text-xs text-muted">暂无排队中的任务。</div>
-      <div v-else class="mt-3 space-y-2">
-        <div
-          v-for="t in store.queue.waiting"
-          :key="t.task_id"
-          class="elevated-card flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3 text-xs"
-        >
-          <div class="flex items-center gap-3">
-            <span class="flex h-6 w-6 items-center justify-center rounded-full bg-sky-500/20 font-mono text-sky-300">
-              #{{ t.position }}
-            </span>
-            <div>
-              <div class="font-medium">{{ t.game_id }} · {{ t.kind }}（账号：{{ t.account_tag }}）</div>
-              <div class="text-[11px] text-muted">
-                ID: {{ t.task_id }} · 来源: {{ t.source }} · 优先级: {{ t.priority }}
-              </div>
+        <div v-if="!store.queue.current" class="rounded-xl bg-black/20 p-5 text-center text-xs text-muted">
+          任务队列空闲。
+        </div>
+        <div v-else class="grid grid-cols-2 gap-3 rounded-xl bg-black/25 p-3.5 text-xs">
+          <div>
+            <span class="text-muted">Task ID / 来源</span>
+            <div class="mt-0.5 font-mono font-medium">{{ store.queue.current.task_id }} ({{ store.queue.current.source }})</div>
+          </div>
+          <div>
+            <span class="text-muted">游戏 / 账号</span>
+            <div class="mt-0.5 font-medium">{{ store.queue.current.game_id }} / {{ store.queue.current.account_tag }}</div>
+          </div>
+          <div>
+            <span class="text-muted">状态</span>
+            <div class="mt-0.5">
+              <StatusBadge :tone="statusTone(store.queue.current.status)" pulse :label="store.queue.current.status" />
             </div>
           </div>
-          <button
-            type="button"
-            class="rounded-lg px-2.5 py-1 text-rose-400 hover:bg-rose-500/10"
-            @click="cancelTask(t.task_id)"
-          >
-            取消排队
-          </button>
+          <div>
+            <span class="text-muted">任务池租约</span>
+            <div class="mt-0.5 font-mono text-sky-400">{{ store.queue.current.lease_id || '申请中...' }}</div>
+          </div>
+        </div>
+
+        <div>
+          <div class="text-xs font-medium text-muted">等待中的任务（{{ store.queue.waiting_count }}）</div>
+          <div v-if="store.queue.waiting.length === 0" class="mt-2 text-xs text-muted">暂无排队中的任务。</div>
+          <div v-else class="mt-2 space-y-2">
+            <div
+              v-for="t in store.queue.waiting"
+              :key="t.task_id"
+              class="elevated-card flex items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-xs"
+            >
+              <div class="flex items-center gap-2.5 min-w-0">
+                <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-sky-500/20 font-mono text-[11px] text-sky-300">
+                  #{{ t.position }}
+                </span>
+                <div class="truncate">
+                  <div class="font-medium truncate">{{ t.game_id }} · {{ t.kind }}（{{ t.account_tag }}）</div>
+                  <div class="text-[11px] text-muted">ID: {{ t.task_id }} · 优先级: {{ t.priority }}</div>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="shrink-0 rounded-lg px-2 py-1 text-rose-400 hover:bg-rose-500/10"
+                @click="cancelTask(t.task_id)"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Login Queue Panel -->
+      <div class="surface-card rounded-2xl p-5 space-y-4">
+        <div class="flex items-center justify-between gap-2">
+          <h3 class="text-sm font-semibold">登录队列（Login Pool）</h3>
+          <div class="flex items-center gap-2">
+            <button
+              v-if="(store.queue.login_waiting_count || 0) > 0"
+              type="button"
+              class="elevated-card rounded-lg px-2.5 py-1 text-xs text-rose-300"
+              @click="clearWaiting('login')"
+            >
+              清空等待
+            </button>
+            <button
+              v-if="store.queue.login_current"
+              type="button"
+              class="inline-flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+              @click="completeLogin(store.queue.login_current.task_id)"
+            >
+              <CheckCircle2 class="h-3.5 w-3.5" /> 完成登录
+            </button>
+            <button
+              v-if="store.queue.login_current"
+              type="button"
+              class="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-xs font-medium text-rose-300 hover:bg-rose-500/25"
+              @click="stopCurrent('login')"
+            >
+              <StopCircle class="h-3.5 w-3.5" /> 中止
+            </button>
+          </div>
+        </div>
+
+        <div v-if="!store.queue.login_current" class="rounded-xl bg-black/20 p-5 text-center text-xs text-muted">
+          登录队列空闲（与任务队列并行，不互相阻塞）。
+        </div>
+        <div v-else class="grid grid-cols-2 gap-3 rounded-xl bg-black/25 p-3.5 text-xs">
+          <div>
+            <span class="text-muted">Session ID / 来源</span>
+            <div class="mt-0.5 font-mono font-medium">{{ store.queue.login_current.task_id }} ({{ store.queue.login_current.source }})</div>
+          </div>
+          <div>
+            <span class="text-muted">游戏 / 账号</span>
+            <div class="mt-0.5 font-medium">{{ store.queue.login_current.game_id }} / {{ store.queue.login_current.account_tag }}</div>
+          </div>
+          <div>
+            <span class="text-muted">状态</span>
+            <div class="mt-0.5">
+              <StatusBadge :tone="statusTone(store.queue.login_current.status)" pulse :label="store.queue.login_current.status" />
+            </div>
+          </div>
+          <div>
+            <span class="text-muted">登录池租约</span>
+            <div class="mt-0.5 font-mono text-amber-300">{{ store.queue.login_current.lease_id || '申请中...' }}</div>
+          </div>
+        </div>
+
+        <div>
+          <div class="text-xs font-medium text-muted">等待中的登录会话（{{ store.queue.login_waiting_count ?? 0 }}）</div>
+          <div v-if="!store.queue.login_waiting || store.queue.login_waiting.length === 0" class="mt-2 text-xs text-muted">
+            暂无排队中的登录会话。
+          </div>
+          <div v-else class="mt-2 space-y-2">
+            <div
+              v-for="t in store.queue.login_waiting"
+              :key="t.task_id"
+              class="elevated-card flex items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-xs"
+            >
+              <div class="flex items-center gap-2.5 min-w-0">
+                <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-amber-500/20 font-mono text-[11px] text-amber-300">
+                  #{{ t.position }}
+                </span>
+                <div class="truncate">
+                  <div class="font-medium truncate">{{ t.game_id }} · 登录（{{ t.account_tag }}）</div>
+                  <div class="text-[11px] text-muted">ID: {{ t.task_id }} · 优先级: {{ t.priority }}</div>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="shrink-0 rounded-lg px-2 py-1 text-rose-400 hover:bg-rose-500/10"
+                @click="cancelTask(t.task_id)"
+              >
+                取消
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     </div>

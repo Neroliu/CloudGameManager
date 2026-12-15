@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import signal
@@ -284,14 +285,17 @@ class ProcessManager:
                 repo_dir=repo_dir,
                 venv_python=venv_python,
             )
-            env = adapter.build_launch_env(
-                instance=instance,
-                game_dir=game_dir,
-                repo_dir=repo_dir,
-                settings=self.settings_store.get(),
-                browser_cdp_url=self.browser_hub.cdp_url,
-                browser_profiles_dir=self.config.browser_profiles_dir,
-            )
+            env_kwargs: dict[str, Any] = {
+                "instance": instance,
+                "game_dir": game_dir,
+                "repo_dir": repo_dir,
+                "settings": self.settings_store.get(),
+                "browser_cdp_url": self.browser_hub.cdp_url,
+                "browser_profiles_dir": self.config.browser_profiles_dir,
+            }
+            if "browser_login_cdp_url" in inspect.signature(adapter.build_launch_env).parameters:
+                env_kwargs["browser_login_cdp_url"] = self.browser_hub.login_cdp_url
+            env = adapter.build_launch_env(**env_kwargs)
 
             logger.info("Starting game backend %s on port %d (cwd=%s)", game_id, instance.port, launch_cwd)
             kwargs: dict[str, Any] = {

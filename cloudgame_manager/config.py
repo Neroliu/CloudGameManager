@@ -86,6 +86,7 @@ class ManagerConfig:
     log_max_mb: int = 10
     log_backups: int = 10
     browser_cdp_port: int = 9222
+    login_browser_cdp_port: int = 9223
     browser_path: str = ""
     browser_headless: bool = True
     browser_idle_timeout_sec: int = 300
@@ -110,6 +111,7 @@ class ManagerConfig:
             ("CGM_BROWSER_PATH", "browser_path"),
             ("CGM_BROWSER_HEADLESS", "browser_headless"),
             ("CGM_BROWSER_CDP_PORT", "browser_cdp_port"),
+            ("CGM_LOGIN_BROWSER_CDP_PORT", "login_browser_cdp_port"),
             ("CGM_BROWSER_IDLE_TIMEOUT", "browser_idle_timeout_sec"),
             ("CGM_SELF_UPDATE_REPO_URL", "self_update_repo_url"),
             ("CGM_SELF_UPDATE_BRANCH", "self_update_branch"),
@@ -136,6 +138,7 @@ class ManagerConfig:
             log_max_mb=max(1, _env_int("CGM_LOG_MAX_MB", 10)),
             log_backups=max(1, _env_int("CGM_LOG_BACKUPS", 10)),
             browser_cdp_port=_env_int("CGM_BROWSER_CDP_PORT", 9222),
+            login_browser_cdp_port=_env_int("CGM_LOGIN_BROWSER_CDP_PORT", 9223),
             browser_path=detect_browser_path(),
             browser_headless=_env_bool("CGM_BROWSER_HEADLESS", True),
             browser_idle_timeout_sec=max(0, _env_int("CGM_BROWSER_IDLE_TIMEOUT", 300)),
@@ -162,6 +165,7 @@ class ManagerConfig:
                     "browser_path",
                     "browser_headless",
                     "browser_cdp_port",
+                    "login_browser_cdp_port",
                     "browser_idle_timeout_sec",
                     "self_update_repo_url",
                     "self_update_branch",

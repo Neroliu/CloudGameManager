@@ -85,10 +85,10 @@ onBeforeUnmount(() => {
           <component :is="item.icon" class="h-4 w-4" />
           <span>{{ item.label }}</span>
           <span
-            v-if="item.id === 'queue' && (store.queue.current || store.queue.waiting_count > 0)"
+            v-if="item.id === 'queue' && (store.queue.current || store.queue.waiting_count > 0 || store.queue.login_current || (store.queue.login_waiting_count || 0) > 0)"
             class="ml-auto rounded-full bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] text-sky-300"
           >
-            {{ (store.queue.current ? 1 : 0) + store.queue.waiting_count }}
+            {{ (store.queue.current ? 1 : 0) + store.queue.waiting_count + (store.queue.login_current ? 1 : 0) + (store.queue.login_waiting_count || 0) }}
           </span>
         </button>
       </nav>
