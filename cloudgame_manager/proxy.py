@@ -263,11 +263,105 @@ class GameProxy:
         settings_store: SettingsStore,
         instance_store: InstanceStore,
         process_manager: ProcessManager,
+        browser_hub: Any | None = None,
     ):
         self.catalog = catalog
         self.settings_store = settings_store
         self.instance_store = instance_store
         self.process_manager = process_manager
+        self.browser_hub = browser_hub if browser_hub is not None else getattr(process_manager, "browser_hub", None)
+
+    def _has_exclusive_login_lease(self, game_id: str) -> bool:
+        """True when `game_id` holds an active login browser lease and NOT an active task browser lease."""
+        hub = self.browser_hub
+        if hub is None or not hasattr(hub, "get_active_lease"):
+            return False
+        try:
+            login_lease = hub.get_active_lease(pool="login")
+            task_lease = hub.get_active_lease(pool="task")
+        except Exception:
+            return False
+        return bool(
+            login_lease is not None
+            and getattr(login_lease, "game_id", "") == game_id
+            and (task_lease is None or getattr(task_lease, "game_id", "") != game_id)
+        )
+
+    def _maybe_inject_login_purpose(
+        self,
+        game_id: str,
+        target_path: str,
+        method: str,
+        body: bytes | None,
+        fwd_headers: dict[str, str],
+    ) -> bytes | None:
+        """Defensively inject purpose='login' on POST /api/cloudgame/start when game_id holds only a login lease."""
+        if method.upper() != "POST" or target_path != "/api/cloudgame/start":
+            return body
+        if not self._has_exclusive_login_lease(game_id):
+            return body
+        raw = body or b""
+        if not raw.strip():
+            payload: Any = {}
+        else:
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except Exception:
+                return body
+        if not isinstance(payload, dict):
+            return body
+        if str(payload.get("purpose") or "").strip():
+            return body
+        payload["purpose"] = "login"
+        if not any(k.lower() == "content-type" for k in fwd_headers):
+            fwd_headers["Content-Type"] = "application/json"
+        logger.info(
+            "Proxy defensively injected purpose='login' for %s POST /api/cloudgame/start (active login lease)",
+            game_id,
+        )
+        return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def _maybe_annotate_stale_login_cdp_error(
+        self,
+        game_id: str,
+        target_path: str,
+        method: str,
+        status_code: int,
+        content: bytes,
+        ctype: str,
+    ) -> bytes:
+        """If a stale child backend fails login start by hitting task CDP port (:9222), append an upgrade hint."""
+        if method.upper() != "POST" or target_path != "/api/cloudgame/start" or status_code < 500:
+            return content
+        if not self._has_exclusive_login_lease(game_id):
+            return content
+        if "json" not in (ctype or "").lower():
+            return content
+        hub = self.browser_hub
+        task_port = getattr(hub, "cdp_port", 9222) if hub is not None else 9222
+        login_port = getattr(hub, "login_cdp_port", 9223) if hub is not None else 9223
+        try:
+            data = json.loads(content.decode("utf-8"))
+        except Exception:
+            return content
+        if not isinstance(data, dict):
+            return content
+        msg_text = " ".join(str(data.get(k) or "") for k in ("message", "error", "detail"))
+        if f":{task_port}" not in msg_text and "ECONNREFUSED" not in msg_text:
+            return content
+        hint = (
+            f"（提示：登录会话使用独立登录浏览器 :{login_port}，但子游戏 {game_id} 仍尝试连接任务浏览器 :{task_port}，"
+            f"通常是因为该游戏源码尚未更新到双浏览器版本或更新后未重启；请在控制台对 {game_id} 执行「更新」并重启后重试。）"
+        )
+        if hint in msg_text:
+            return content
+        if isinstance(data.get("message"), str) and data["message"]:
+            data["message"] = f"{data['message']} {hint}"
+        elif isinstance(data.get("error"), str) and data["error"]:
+            data["error"] = f"{data['error']} {hint}"
+        else:
+            data["message"] = hint
+        return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
     async def _resolve_ready_upstream(
         self,
@@ -332,6 +426,7 @@ class GameProxy:
         }
         fwd_headers.update(adapter.auth_headers(instance))
         body = await request.body() if request.method in ("POST", "PUT", "PATCH", "DELETE") else None
+        body = self._maybe_inject_login_purpose(game_id, target_path, request.method, body, fwd_headers)
 
         transport = httpx.AsyncHTTPTransport(uds=uds_path) if uds_path else None
         client = httpx.AsyncClient(
@@ -384,6 +479,9 @@ class GameProxy:
             await upstream.aclose()
             await client.aclose()
 
+        content = self._maybe_annotate_stale_login_cdp_error(
+            game_id, target_path, request.method, upstream.status_code, content, ctype
+        )
         return Response(
             content=content,
             status_code=upstream.status_code,

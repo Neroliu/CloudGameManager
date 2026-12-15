@@ -89,6 +89,8 @@ class ManagerRuntime:
             self.instance_store,
             self.log_manager,
             stop_game_callback=self.process_manager.stop,
+            is_running_callback=self.process_manager.is_running,
+            start_game_callback=self.process_manager.start,
         )
         self.queue_manager = TaskQueueManager(
             self.catalog,
@@ -103,6 +105,7 @@ class ManagerRuntime:
             self.settings_store,
             self.instance_store,
             self.process_manager,
+            browser_hub=self.browser_hub,
         )
         self.restart_requested: bool = False
         self._uvicorn_server: Any = None

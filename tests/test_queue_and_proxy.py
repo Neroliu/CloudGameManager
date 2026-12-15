@@ -1011,3 +1011,263 @@ async def test_dual_queues_concurrency_login_serialization_profile_deferral_and_
     finally:
         await runtime.shutdown()
         be.stop()
+
+
+@pytest.mark.asyncio
+async def test_installer_shallow_clone_update_advances_head_and_restarts_running_game(tmp_path: Path):
+    """Real local bare-repo test: shallow clone -> push new commit & branch switch -> update advances HEAD & restarts."""
+    import subprocess
+
+    from cloudgame_manager.catalog import GameCatalog
+    from cloudgame_manager.installer import GameInstaller
+    from cloudgame_manager.logging_setup import LogManager
+    from cloudgame_manager.storage import InstanceStore, SettingsStore
+
+    bare_repo = tmp_path / "upstream.git"
+    work_repo = tmp_path / "work"
+    subprocess.run(["git", "init", "--bare", str(bare_repo)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", str(bare_repo), str(work_repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(work_repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(work_repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(work_repo), "checkout", "-b", "master"], check=True, capture_output=True)
+
+    (work_repo / "marker.py").write_text('VERSION = "v1"\n', encoding="utf-8")
+    subprocess.run(["git", "-C", str(work_repo), "add", "marker.py"], check=True)
+    subprocess.run(["git", "-C", str(work_repo), "commit", "-m", "v1"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(work_repo), "push", "-u", "origin", "master"], check=True, capture_output=True)
+    sha1 = subprocess.run(
+        ["git", "-C", str(work_repo), "rev-parse", "--short", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    cfg = ManagerConfig.from_env(data_dir=tmp_path / "data")
+    cfg.ensure_dirs()
+    log_mgr = LogManager(cfg)
+    settings_store = SettingsStore(cfg)
+    instance_store = InstanceStore(cfg)
+    catalog = GameCatalog()
+
+    lifecycle_events: list[str] = []
+    running_state = {"okww": False}
+
+    async def fake_stop(gid: str):
+        lifecycle_events.append(f"stop:{gid}")
+        running_state[gid] = False
+
+    async def fake_start(gid: str):
+        lifecycle_events.append(f"start:{gid}")
+        running_state[gid] = True
+
+    installer = GameInstaller(
+        cfg,
+        catalog,
+        settings_store,
+        instance_store,
+        log_mgr,
+        stop_game_callback=fake_stop,
+        is_running_callback=lambda gid: running_state.get(gid, False),
+        start_game_callback=fake_start,
+    )
+
+    # 1. Initial shallow clone install (git clone --depth 1 --branch master)
+    install_job = installer.start_install(
+        "okww",
+        install_mode="git",
+        repo_url=str(bare_repo),
+        branch="master",
+        skip_deps=True,
+    )
+    done_install = await installer.wait_for_job(install_job.job_id)
+    assert done_install.status == "succeeded", done_install.error
+    repo_dir = cfg.game_dir("okww") / "repo"
+    assert (repo_dir / "marker.py").read_text(encoding="utf-8").strip() == 'VERSION = "v1"'
+    rec = instance_store.get("okww")
+    assert rec is not None and rec.commit_sha == sha1
+
+    # 2. Push commit v2 AND simulate stale/broken remote.origin.fetch refspec (like single-branch/old shallow clones)
+    (work_repo / "marker.py").write_text('VERSION = "v2"\n', encoding="utf-8")
+    subprocess.run(["git", "-C", str(work_repo), "commit", "-am", "v2"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(work_repo), "push", "origin", "master"], check=True, capture_output=True)
+    sha2 = subprocess.run(
+        ["git", "-C", str(work_repo), "rev-parse", "--short", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert sha2 != sha1
+
+    # Unset default remote.origin.fetch so plain `git fetch origin master` would leave refs/remotes/origin/master stale!
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "config", "--unset-all", "remote.origin.fetch"],
+        check=False,
+        capture_output=True,
+    )
+
+    running_state["okww"] = True
+    lifecycle_events.clear()
+    update_job = installer.start_update("okww", skip_deps=True)
+    done_update = await installer.wait_for_job(update_job.job_id)
+    assert done_update.status == "succeeded", done_update.error
+
+    # Verify HEAD + working tree actually advanced to sha2, logged old->new, and stopped+restarted the running game
+    assert (repo_dir / "marker.py").read_text(encoding="utf-8").strip() == 'VERSION = "v2"'
+    actual_head = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert actual_head == sha2
+    rec2 = instance_store.get("okww")
+    assert rec2 is not None and rec2.commit_sha == sha2
+    assert lifecycle_events == ["stop:okww", "start:okww"]
+    job_log_lines = [entry["message"] for entry in log_mgr.recent(installer.job_channel(update_job.job_id), limit=200)]
+    assert any(f"{sha1} -> {sha2}" in line for line in job_log_lines), job_log_lines
+
+    # 3. Also test existing-repo path with a newly pushed branch `dev` on the same shallow clone
+    subprocess.run(["git", "-C", str(work_repo), "checkout", "-b", "dev"], check=True, capture_output=True)
+    (work_repo / "marker.py").write_text('VERSION = "v3-dev"\n', encoding="utf-8")
+    subprocess.run(["git", "-C", str(work_repo), "commit", "-am", "v3-dev"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(work_repo), "push", "-u", "origin", "dev"], check=True, capture_output=True)
+    sha3 = subprocess.run(
+        ["git", "-C", str(work_repo), "rev-parse", "--short", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    switch_job = installer.start_install(
+        "okww",
+        install_mode="git",
+        repo_url=str(bare_repo),
+        branch="dev",
+        skip_deps=True,
+        reinstall=False,
+    )
+    done_switch = await installer.wait_for_job(switch_job.job_id)
+    assert done_switch.status == "succeeded", done_switch.error
+    assert (repo_dir / "marker.py").read_text(encoding="utf-8").strip() == 'VERSION = "v3-dev"'
+    rec3 = instance_store.get("okww")
+    assert rec3 is not None and rec3.commit_sha == sha3
+
+
+@pytest.mark.asyncio
+async def test_proxy_injects_login_purpose_and_annotates_stale_cdp_error(tmp_path: Path):
+    """Proxy injects purpose='login' on POST /api/cloudgame/start when only login lease is active,
+    and appends an actionable upgrade hint if a stale backend still fails with ECONNREFUSED on task CDP port.
+    """
+
+    class _StartCaptureBackend:
+        def __init__(self):
+            self.port = _find_free_port()
+            self.received_bodies: list[dict] = []
+            self.fail_stale_cdp = False
+            self._server: ThreadingHTTPServer | None = None
+            self._thread: threading.Thread | None = None
+
+        def start(self) -> None:
+            be = self
+
+            class H(BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args):
+                    pass
+
+                def _send(self, code: int, payload: dict):
+                    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    if self.path == "/api/cloudgame/start":
+                        be.received_bodies.append(body)
+                        if be.fail_stale_cdp:
+                            self._send(
+                                500,
+                                {
+                                    "success": False,
+                                    "message": "BrowserType.connect_over_cdp: connect ECONNREFUSED 127.0.0.1:19722",
+                                },
+                            )
+                            return
+                        self._send(200, {"success": True, "data": {"received": body}})
+                        return
+                    self._send(404, {"success": False})
+
+            self._server = ThreadingHTTPServer(("127.0.0.1", self.port), H)
+            self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+            self._thread.start()
+
+        def stop(self) -> None:
+            if self._server:
+                self._server.shutdown()
+                self._server.server_close()
+
+    be = _StartCaptureBackend()
+    be.start()
+    fake_browser = _make_fake_browser_script(tmp_path)
+    cfg = ManagerConfig.from_env(
+        data_dir=tmp_path / "data",
+        access_token="proxy-tok",
+        browser_path=str(fake_browser),
+        browser_cdp_port=19722,
+        login_browser_cdp_port=19723,
+    )
+
+    async def fake_probe(_cdp_url: str):
+        return {"Browser": "FakeChrome/130.0"}
+
+    runtime = ManagerRuntime(cfg, cdp_probe=fake_probe)
+    runtime.instance_store.upsert(
+        GameInstanceRecord(game_id="okww", installed=True, port=be.port, internal_token="tok-proxy")
+    )
+    runtime.process_manager.is_running = lambda gid: gid == "okww"  # type: ignore[method-assign]
+    app = create_app(runtime)
+
+    try:
+        headers = {"Authorization": "Bearer proxy-tok"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            # 1. Active login lease ONLY -> omitting purpose defensively injects purpose="login"
+            login_lease = await runtime.browser_hub.acquire_lease(
+                game_id="okww", account_tag="u1", purpose="login", pool="login"
+            )
+            r1 = await client.post(
+                "/api/games/okww/api/cloudgame/start",
+                headers=headers,
+                json={"account_tag": "u1"},
+            )
+            assert r1.status_code == 200
+            assert be.received_bodies[-1] == {"account_tag": "u1", "purpose": "login"}
+
+            # 2. Explicit purpose="task" is NOT overwritten
+            r2 = await client.post(
+                "/api/games/okww/api/cloudgame/start",
+                headers=headers,
+                json={"account_tag": "u1", "purpose": "task"},
+            )
+            assert r2.status_code == 200
+            assert be.received_bodies[-1] == {"account_tag": "u1", "purpose": "task"}
+
+            # 3. Stale backend hitting :19722 during login lease gets actionable upgrade/restart hint
+            be.fail_stale_cdp = True
+            r3 = await client.post(
+                "/api/games/okww/api/cloudgame/start",
+                headers=headers,
+                json={"account_tag": "u1", "purpose": "login"},
+            )
+            assert r3.status_code == 500
+            msg3 = r3.json()["message"]
+            assert ":19722" in msg3 and ":19723" in msg3 and "更新" in msg3
+            be.fail_stale_cdp = False
+
+            # 4. When okww ALSO holds a task lease (or after releasing login lease), body is left untouched
+            task_lease = await runtime.browser_hub.acquire_lease(
+                game_id="okww", account_tag="u2", purpose="task", pool="task"
+            )
+            r4 = await client.post(
+                "/api/games/okww/api/cloudgame/start",
+                headers=headers,
+                json={"account_tag": "u2"},
+            )
+            assert r4.status_code == 200
+            assert be.received_bodies[-1] == {"account_tag": "u2"}
+
+            await runtime.browser_hub.release_lease(task_lease.lease_id, pool="task")
+            await runtime.browser_hub.release_lease(login_lease.lease_id, pool="login")
+    finally:
+        await runtime.shutdown()
+        be.stop()

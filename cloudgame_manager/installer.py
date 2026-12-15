@@ -71,6 +71,8 @@ class GameInstaller:
         log_manager: LogManager,
         *,
         stop_game_callback: Callable[[str], Awaitable[Any]] | None = None,
+        is_running_callback: Callable[[str], bool] | None = None,
+        start_game_callback: Callable[[str], Awaitable[Any]] | None = None,
     ):
         self.config = config
         self.catalog = catalog
@@ -78,6 +80,8 @@ class GameInstaller:
         self.instance_store = instance_store
         self.log_manager = log_manager
         self._stop_game_callback = stop_game_callback
+        self._is_running_callback = is_running_callback
+        self._start_game_callback = start_game_callback
 
         self._game_locks: dict[str, asyncio.Lock] = {}
         self._jobs: dict[str, JobRecord] = {}
@@ -268,7 +272,7 @@ class GameInstaller:
             if rc != 0:
                 raise InstallerError(f"git submodule update 失败: {tail}")
 
-    async def _read_git_sha(self, repo_dir: Path) -> str:
+    async def _read_git_sha(self, repo_dir: Path, *, ref: str = "HEAD") -> str:
         git_bin = shutil.which("git")
         if not git_bin or not (repo_dir / ".git").exists():
             return ""
@@ -279,7 +283,7 @@ class GameInstaller:
                 str(repo_dir),
                 "rev-parse",
                 "--short",
-                "HEAD",
+                ref,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -287,6 +291,57 @@ class GameInstaller:
             return out.decode("utf-8", errors="replace").strip() if proc.returncode == 0 else ""
         except Exception:
             return ""
+
+    async def _fetch_and_reset_branch(
+        self,
+        job: JobRecord,
+        git_bin: str,
+        repo_dir: Path,
+        branch: str,
+        effective_url: str,
+    ) -> tuple[str, str]:
+        """Fetch an explicit branch refspec safely on shallow/single-branch clones and reset HEAD to FETCH_HEAD."""
+        target_branch = (branch or "main").strip()
+        old_sha = await self._read_git_sha(repo_dir)
+        await self._sync_origin_remote(job, git_bin, repo_dir, effective_url)
+
+        refspec = f"+refs/heads/{target_branch}:refs/remotes/origin/{target_branch}"
+        rc, tail = await self._run_command(
+            job,
+            [git_bin, "-C", str(repo_dir), "fetch", "--no-tags", "--depth", "1", "origin", refspec],
+        )
+        if rc != 0:
+            raise InstallerError(f"git fetch 失败: {tail}")
+
+        fetched_sha = await self._read_git_sha(repo_dir, ref="FETCH_HEAD")
+        if not fetched_sha:
+            raise InstallerError(f"git fetch 后无法解析 FETCH_HEAD ({target_branch})")
+
+        rc, tail = await self._run_command(
+            job,
+            [git_bin, "-C", str(repo_dir), "checkout", "-B", target_branch, "FETCH_HEAD", "--force"],
+        )
+        if rc != 0:
+            raise InstallerError(f"git checkout 失败: {tail}")
+
+        rc, tail = await self._run_command(
+            job,
+            [git_bin, "-C", str(repo_dir), "reset", "--hard", "FETCH_HEAD"],
+        )
+        if rc != 0:
+            raise InstallerError(f"git reset 失败: {tail}")
+
+        new_sha = await self._read_git_sha(repo_dir)
+        if not new_sha or new_sha != fetched_sha:
+            raise InstallerError(
+                f"更新后 HEAD ({new_sha or 'unknown'}) 与远程 FETCH_HEAD ({fetched_sha}) 不一致，请检查仓库状态或执行重装"
+            )
+
+        if old_sha and old_sha != new_sha:
+            self._emit_job_log(job, f"仓库代码已更新 ({target_branch}): {old_sha} -> {new_sha}")
+        else:
+            self._emit_job_log(job, f"仓库代码已是最新 ({target_branch}): {new_sha}")
+        return old_sha, new_sha
 
     def start_install(
         self,
@@ -468,15 +523,7 @@ class GameInstaller:
                         shutil.rmtree(repo_dir, ignore_errors=True)
                     if (repo_dir / ".git").exists():
                         self._emit_job_log(job, f"仓库已存在，同步远程地址并拉取最新代码 ({branch})...")
-                        await self._sync_origin_remote(job, git_bin, repo_dir, effective_url)
-                        rc, tail = await self._run_command(job, [git_bin, "-C", str(repo_dir), "fetch", "origin", branch])
-                        if rc != 0:
-                            raise InstallerError(f"git fetch 失败: {tail}")
-                        rc, tail = await self._run_command(
-                            job, [git_bin, "-C", str(repo_dir), "checkout", "-B", branch, f"origin/{branch}", "--force"]
-                        )
-                        if rc != 0:
-                            raise InstallerError(f"git checkout 失败: {tail}")
+                        await self._fetch_and_reset_branch(job, git_bin, repo_dir, branch, effective_url)
                     else:
                         if repo_dir.exists():
                             shutil.rmtree(repo_dir, ignore_errors=True)
@@ -633,6 +680,11 @@ class GameInstaller:
         async with lock:
             job.status = "running"
             try:
+                was_running = (
+                    bool(self._is_running_callback(job.game_id))
+                    if self._is_running_callback is not None
+                    else False
+                )
                 if self._stop_game_callback is not None:
                     job.stage = "停止运行中的进程"
                     job.progress = 10
@@ -641,6 +693,7 @@ class GameInstaller:
                 game_dir = self.config.game_dir(job.game_id)
                 venv_dir = game_dir / "venv"
                 venv_python = resolve_venv_python(venv_dir)
+                old_sha = existing.commit_sha
 
                 if existing.install_mode == "local":
                     repo_dir = Path(existing.local_source_path).resolve()
@@ -650,24 +703,19 @@ class GameInstaller:
                     git_bin = shutil.which("git")
                     if not git_bin:
                         raise InstallerError("未找到 git 命令")
+                    if not (repo_dir / ".git").exists():
+                        raise InstallerError(f"仓库目录缺少 .git ({repo_dir})，请执行重装")
                     job.stage = "拉取最新代码"
                     job.progress = 25
                     mirror_prefix = self.settings_store.get().git_mirror_prefix
+                    target_branch = (existing.branch or adapter.spec.default_branch or "main").strip()
                     effective_url = apply_git_mirror(
                         existing.repo_url or adapter.spec.default_repo_url,
                         mirror_prefix,
                     )
-                    await self._sync_origin_remote(job, git_bin, repo_dir, effective_url)
-                    rc, tail = await self._run_command(
-                        job, [git_bin, "-C", str(repo_dir), "fetch", "origin", existing.branch]
+                    old_sha, _new_sha = await self._fetch_and_reset_branch(
+                        job, git_bin, repo_dir, target_branch, effective_url
                     )
-                    if rc != 0:
-                        raise InstallerError(f"git fetch 失败: {tail}")
-                    rc, tail = await self._run_command(
-                        job, [git_bin, "-C", str(repo_dir), "reset", "--hard", f"origin/{existing.branch}"]
-                    )
-                    if rc != 0:
-                        raise InstallerError(f"git reset 失败: {tail}")
 
                     synced_submodules: list[str] = []
                     if (repo_dir / ".gitmodules").is_file() and (
@@ -741,11 +789,31 @@ class GameInstaller:
                 )
                 self.instance_store.upsert(existing)
 
+                if was_running and self._start_game_callback is not None:
+                    job.stage = "重启已更新的游戏进程"
+                    job.progress = 95
+                    self._emit_job_log(job, f"更新前 {job.game_id} 正在运行，正在使用新代码重启进程...")
+                    try:
+                        await self._start_game_callback(job.game_id)
+                        self._emit_job_log(job, f"游戏 {job.game_id} 已使用新代码重启并就绪")
+                    except Exception as restart_err:
+                        self._emit_job_log(
+                            job,
+                            f"代码更新已完成，但自动重启 {job.game_id} 失败（请检查进程日志后手动启动）: {restart_err}",
+                            level="WARNING",
+                        )
+                        logger.warning("Post-update restart failed for %s: %s", job.game_id, restart_err)
+
                 job.stage = "更新完成"
                 job.progress = 100
                 job.status = "succeeded"
                 job.finished_at = utc_now_iso()
-                self._emit_job_log(job, f"游戏 {job.game_id} 更新完成 (commit={existing.commit_sha or 'n/a'})")
+                sha_note = (
+                    f"{old_sha} -> {existing.commit_sha or 'n/a'}"
+                    if old_sha and existing.commit_sha and old_sha != existing.commit_sha
+                    else (existing.commit_sha or "n/a")
+                )
+                self._emit_job_log(job, f"游戏 {job.game_id} 更新完成 (commit={sha_note})")
             except Exception as err:
                 job.status = "failed"
                 job.error = str(err)

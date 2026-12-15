@@ -659,15 +659,29 @@ class SelfUpdater:
         job.stage = "拉取最新 CloudGameManager 代码"
         job.progress = 20
         if (repo_dir / ".git").exists():
+            old_repo_sha = self._detect_git_sha_sync(repo_dir)
             await self._run_command(job, [git_bin, "-C", str(repo_dir), "remote", "set-url", "origin", effective_url])
-            rc, tail = await self._run_command(job, [git_bin, "-C", str(repo_dir), "fetch", "--depth", "1", "origin", branch])
+            refspec = f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
+            rc, tail = await self._run_command(
+                job, [git_bin, "-C", str(repo_dir), "fetch", "--no-tags", "--depth", "1", "origin", refspec]
+            )
             if rc != 0:
                 raise SelfUpdateError(f"git fetch 失败: {tail}")
             rc, tail = await self._run_command(
-                job, [git_bin, "-C", str(repo_dir), "checkout", "-B", branch, f"origin/{branch}", "--force"]
+                job, [git_bin, "-C", str(repo_dir), "checkout", "-B", branch, "FETCH_HEAD", "--force"]
             )
             if rc != 0:
                 raise SelfUpdateError(f"git checkout 失败: {tail}")
+            rc, tail = await self._run_command(
+                job, [git_bin, "-C", str(repo_dir), "reset", "--hard", "FETCH_HEAD"]
+            )
+            if rc != 0:
+                raise SelfUpdateError(f"git reset 失败: {tail}")
+            synced_sha = self._detect_git_sha_sync(repo_dir)
+            if old_repo_sha and synced_sha and old_repo_sha != synced_sha:
+                self._emit_job_log(job, f"overlay 代码已更新 ({branch}): {old_repo_sha[:12]} -> {synced_sha[:12]}")
+            else:
+                self._emit_job_log(job, f"overlay 代码已是最新 ({branch}): {(synced_sha or 'n/a')[:12]}")
         else:
             if repo_dir.exists():
                 shutil.rmtree(repo_dir, ignore_errors=True)
@@ -746,14 +760,15 @@ class SelfUpdater:
 
         job.stage = "拉取远程更新"
         job.progress = 35
-        rc, tail = await self._run_command(job, [git_bin, "-C", str(repo_dir), "fetch", "origin", branch])
+        refspec = f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
+        rc, tail = await self._run_command(job, [git_bin, "-C", str(repo_dir), "fetch", "--no-tags", "origin", refspec])
         if rc != 0:
             raise SelfUpdateError(f"git fetch 失败: {tail}")
 
         if force:
-            rc, tail = await self._run_command(job, [git_bin, "-C", str(repo_dir), "reset", "--hard", f"origin/{branch}"])
+            rc, tail = await self._run_command(job, [git_bin, "-C", str(repo_dir), "reset", "--hard", "FETCH_HEAD"])
         else:
-            rc, tail = await self._run_command(job, [git_bin, "-C", str(repo_dir), "pull", "--ff-only", "origin", branch])
+            rc, tail = await self._run_command(job, [git_bin, "-C", str(repo_dir), "merge", "--ff-only", "FETCH_HEAD"])
         if rc != 0:
             raise SelfUpdateError(f"更新代码失败: {tail}")
 
