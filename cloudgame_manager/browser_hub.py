@@ -52,6 +52,7 @@ def build_shared_chromium_args(
     args = [
         "--remote-debugging-address=127.0.0.1",
         f"--remote-debugging-port={cdp_port}",
+        "--remote-allow-origins=*",
         f"--user-data-dir={profile_dir}",
         f"--window-size={width},{height}",
         "--no-first-run",

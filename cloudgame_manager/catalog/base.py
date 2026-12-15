@@ -69,7 +69,10 @@ def apply_proxy_and_extra_env(
             continue
         env[key] = str(v)
 
-    if any(env.get(p) for p in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy")):
+    if any(
+        env.get(p)
+        for p in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
+    ):
         merged_no_proxy = merge_no_proxy(env.get("NO_PROXY") or env.get("no_proxy") or "")
         env["NO_PROXY"] = merged_no_proxy
         env["no_proxy"] = merged_no_proxy

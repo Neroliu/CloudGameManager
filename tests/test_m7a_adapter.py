@@ -101,6 +101,24 @@ def test_m7a_install_launch_and_env(tmp_path: Path):
     assert env["MARCH7TH_DOCKER_STARTED"] == "true"
     assert env["M7A_USE_PAID_TIME"] == "true"
 
+    # Verify M7A_DRIVER_PATH and ALL_PROXY -> NO_PROXY loopback guard
+    fake_driver = tmp_path / "chromedriver"
+    fake_driver.write_text("#!/bin/sh\n", encoding="utf-8")
+    with mock.patch.dict("os.environ", {"M7A_DRIVER_PATH": str(fake_driver), "ALL_PROXY": "socks5://10.0.0.1:1080"}, clear=False):
+        env_proxy = adapter.build_launch_env(
+            instance=inst,
+            game_dir=game_dir,
+            repo_dir=repo_dir,
+            settings=settings,
+            browser_cdp_url="http://127.0.0.1:9222",
+            browser_login_cdp_url="http://127.0.0.1:9223",
+            browser_profiles_dir=profiles_dir,
+        )
+    assert env_proxy["M7A_DRIVER_PATH"] == str(fake_driver)
+    assert env_proxy["MARCH7TH_DRIVER_PATH"] == str(fake_driver)
+    assert env_proxy["M7A_LOGIN_CDP_URL"] == "http://127.0.0.1:9223"
+    assert "127.0.0.1" in env_proxy["NO_PROXY"] and "localhost" in env_proxy["NO_PROXY"]
+
 
 @pytest.mark.asyncio
 async def test_m7a_execute_queued_task_and_abort():

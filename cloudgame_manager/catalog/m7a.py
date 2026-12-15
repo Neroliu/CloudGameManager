@@ -21,6 +21,7 @@ from cloudgame_manager.models import GameInstanceRecord, ManagerSettings, Queued
 
 def _detect_driver_path() -> str:
     for candidate in (
+        os.environ.get("M7A_DRIVER_PATH", ""),
         os.environ.get("MARCH7TH_DRIVER_PATH", ""),
         "/usr/bin/chromedriver",
         "/usr/local/bin/chromedriver",

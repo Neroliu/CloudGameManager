@@ -120,6 +120,9 @@ def test_browser_hub_chromium_args_and_target_selection(tmp_path: Path):
     from cloudgame_manager.browser_hub import build_shared_chromium_args
 
     args = build_shared_chromium_args(cdp_port=9222, profile_dir=tmp_path / "p")
+    assert "--remote-debugging-address=127.0.0.1" in args
+    assert "--remote-debugging-port=9222" in args
+    assert "--remote-allow-origins=*" in args
     assert "--disable-blink-features=AutomationControlled" in args
     assert "--force-device-scale-factor=1" in args
     assert "--force-color-profile=srgb" in args
