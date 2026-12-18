@@ -7,6 +7,7 @@ import copy
 import logging
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -20,11 +21,27 @@ from cloudgame_manager.models import GameInstanceRecord, ManagerSettings, Queued
 logger = logging.getLogger("cloudgame_manager.catalog")
 
 _LOOPBACK_NO_PROXY = ("127.0.0.1", "localhost", "::1")
-_FAILED_RESULT_STATES = frozenset({"failed", "error", "login_required", "timeout", "cancelled", "stopped", "aborted"})
+_FAILED_RESULT_STATES = frozenset(
+    {"failed", "error", "login_required", "timeout", "cancelled", "stopped", "aborted", "no_playtime", "zero_duration"}
+)
 
 
 class UnresponsiveBackendError(RuntimeError):
     """Raised when a child game backend becomes unresponsive during task polling."""
+
+
+class CloudPlaytimeExhaustedError(RuntimeError):
+    """Raised when a cloud game backend stops early because cloud gaming playtime is exhausted."""
+
+    def __init__(
+        self,
+        message: str,
+        cloud_quota: dict[str, Any] | None = None,
+        stop_reason: str = "no_playtime",
+    ) -> None:
+        super().__init__(message)
+        self.cloud_quota: dict[str, Any] = copy.deepcopy(cloud_quota) if isinstance(cloud_quota, dict) else {}
+        self.stop_reason: str = str(stop_reason or "no_playtime")
 
 
 def format_exception_brief(exc: BaseException) -> str:
@@ -422,6 +439,7 @@ class GameAdapter(ABC):
         start_path: str,
         start_body: dict[str, Any],
         error_prefix: str = "任务执行失败",
+        on_status: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         headers = self.auth_headers(instance)
         start_resp = await client.post(f"{base_url}{start_path}", json=start_body, headers=headers, timeout=30.0)
@@ -485,6 +503,17 @@ class GameAdapter(ABC):
             running = bool(data.get("running", False))
             status_run_id = str(data.get("run_id") or "").strip()
 
+            is_stale_run = bool(started_run_id and status_run_id and status_run_id != started_run_id)
+            if not is_stale_run and on_status is not None and isinstance(data.get("cloud_quota"), dict):
+                try:
+                    on_status(data)
+                except Exception as cb_err:
+                    logger.debug(
+                        "on_status callback ignored error for %s: %s",
+                        instance.game_id,
+                        format_exception_brief(cb_err),
+                    )
+
             if running:
                 seen_running = True
                 continue
@@ -506,6 +535,21 @@ class GameAdapter(ABC):
             err_msg = data.get("last_error") or data.get("error")
             exit_code = data.get("last_exit_code")
             last_result = str(data.get("last_result") or "").strip().lower()
+            cloud_quota = data.get("cloud_quota") if isinstance(data.get("cloud_quota"), dict) else None
+            is_playtime_exhausted = last_result in ("no_playtime", "zero_duration") or (
+                isinstance(cloud_quota, dict)
+                and cloud_quota.get("exhausted") is True
+                and exit_code not in (None, 0)
+            )
+            if is_playtime_exhausted:
+                default_msg = "云游戏可用时长已耗尽，任务提前结束"
+                if isinstance(cloud_quota, dict) and cloud_quota.get("raw_summary"):
+                    default_msg = f"云游戏可用时长已耗尽 ({cloud_quota['raw_summary']})"
+                raise CloudPlaytimeExhaustedError(
+                    str(err_msg or default_msg),
+                    cloud_quota=cloud_quota or {},
+                    stop_reason="no_playtime",
+                )
             if exit_code not in (None, 0) or err_msg or last_result in _FAILED_RESULT_STATES:
                 raise RuntimeError(
                     str(err_msg or f"{error_prefix} (exit_code={exit_code}, result={last_result or 'error'})")
@@ -570,6 +614,7 @@ class GameAdapter(ABC):
         instance: GameInstanceRecord,
         task: QueuedTask,
         stop_event: asyncio.Event,
+        on_status: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Dispatch a queued task to the running game backend and wait until completion."""
 

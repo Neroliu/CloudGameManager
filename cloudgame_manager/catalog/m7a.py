@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -209,6 +210,7 @@ class M7aAdapter(GameAdapter):
         instance: GameInstanceRecord,
         task: QueuedTask,
         stop_event: asyncio.Event,
+        on_status: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         payload = dict(task.payload or {})
         account_tag = task.account_tag or payload.get("account_tag") or "default"
@@ -253,6 +255,7 @@ class M7aAdapter(GameAdapter):
             stop_event=stop_event,
             start_path=start_path,
             start_body=body,
+            on_status=on_status,
         )
 
     async def abort_running_task(

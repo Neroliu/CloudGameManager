@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import inspect
 import logging
 import time
 import uuid
@@ -13,7 +15,11 @@ import httpx
 
 from cloudgame_manager.browser_hub import BrowserBusyError, BrowserHub
 from cloudgame_manager.catalog import GameCatalog
-from cloudgame_manager.catalog.base import UnresponsiveBackendError, format_exception_brief
+from cloudgame_manager.catalog.base import (
+    CloudPlaytimeExhaustedError,
+    UnresponsiveBackendError,
+    format_exception_brief,
+)
 from cloudgame_manager.models import QueuedTask, utc_now_iso
 from cloudgame_manager.process_manager import ProcessManager
 from cloudgame_manager.storage import InstanceStore, QueueHistoryStore, SettingsStore
@@ -421,12 +427,24 @@ class TaskQueueManager:
 
     @staticmethod
     def _is_unresponsive_backend_error(err: BaseException) -> bool:
+        if isinstance(err, CloudPlaytimeExhaustedError):
+            return False
         if isinstance(err, (UnresponsiveBackendError, httpx.TimeoutException, httpx.TransportError)):
             return True
         cause = err.__cause__
         if isinstance(cause, (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError)):
             return True
         return False
+
+    @staticmethod
+    def _adapter_accepts_on_status(adapter: Any) -> bool:
+        try:
+            sig = inspect.signature(adapter.execute_queued_task)
+        except (TypeError, ValueError):
+            return False
+        if "on_status" in sig.parameters:
+            return True
+        return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
 
     async def _try_abort_running_task(
         self,
@@ -519,6 +537,17 @@ class TaskQueueManager:
                     k: v for k, v in (task.payload or {}).items() if k != "task_config_overrides"
                 }
 
+                def _on_task_status(status_data: dict[str, Any]) -> None:
+                    quota = status_data.get("cloud_quota")
+                    if not isinstance(quota, dict):
+                        return
+                    quota_copy = copy.deepcopy(quota)
+                    prev_result = task.result if isinstance(task.result, dict) else {}
+                    if prev_result.get("cloud_quota") == quota_copy:
+                        return
+                    task.result = {**prev_result, "cloud_quota": quota_copy}
+                    self._broadcast("task_progress", task, {"pool": lane.name, "cloud_quota": quota_copy})
+
                 applied_snapshots: list[tuple[str, dict[str, Any]]] = []
                 async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
                     try:
@@ -531,22 +560,35 @@ class TaskQueueManager:
                                 applied_snapshots=applied_snapshots,
                             )
 
+                        exec_kwargs: dict[str, Any] = {
+                            "client": client,
+                            "base_url": base_url,
+                            "instance": instance,
+                            "task": dispatch_task,
+                            "stop_event": stop_event,
+                        }
+                        if self._adapter_accepts_on_status(adapter):
+                            exec_kwargs["on_status"] = _on_task_status
+
                         res = await asyncio.wait_for(
-                            adapter.execute_queued_task(
-                                client=client,
-                                base_url=base_url,
-                                instance=instance,
-                                task=dispatch_task,
-                                stop_event=stop_event,
-                            ),
+                            adapter.execute_queued_task(**exec_kwargs),
                             timeout=float(task.timeout_sec),
                         )
+                        if (
+                            isinstance(res, dict)
+                            and "cloud_quota" not in res
+                            and isinstance(task.result, dict)
+                            and "cloud_quota" in task.result
+                        ):
+                            merged_res: Any = {**res, "cloud_quota": task.result["cloud_quota"]}
+                        else:
+                            merged_res = res
                         if stop_event.is_set():
                             final_status = "cancelled"
-                            task.result = res
+                            task.result = merged_res
                         else:
                             final_status = "completed"
-                            task.result = res
+                            task.result = merged_res
                     except asyncio.TimeoutError:
                         stop_event.set()
                         abort_ok = await self._try_abort_running_task(
@@ -560,6 +602,24 @@ class TaskQueueManager:
                             restart_reason = f"task {task.task_id} timed out ({task.timeout_sec}s) and abort failed"
                         final_status = "timeout"
                         task.error = f"任务执行超时 ({task.timeout_sec}s)"
+                    except CloudPlaytimeExhaustedError as err:
+                        # Clean early stop when cloud playtime is exhausted: preserve quota & stop_reason, do NOT restart backend
+                        prev_result = task.result if isinstance(task.result, dict) else {}
+                        quota = err.cloud_quota or prev_result.get("cloud_quota") or {}
+                        task.result = {
+                            **prev_result,
+                            "stop_reason": err.stop_reason,
+                            "last_result": "no_playtime",
+                            "cloud_quota": copy.deepcopy(quota) if isinstance(quota, dict) else {},
+                        }
+                        final_status = "failed"
+                        task.error = str(err).strip() or "云游戏可用时长已耗尽"
+                        logger.info(
+                            "Task %s [pool=%s] stopped early due to exhausted cloud playtime: %s",
+                            task.task_id,
+                            lane.name,
+                            task.error,
+                        )
                     except Exception as err:
                         if self._is_unresponsive_backend_error(err):
                             abort_ok = await self._try_abort_running_task(
