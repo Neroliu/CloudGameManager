@@ -137,6 +137,8 @@ def test_browser_hub_chromium_args_and_target_selection(tmp_path: Path):
     assert "--force-color-profile=srgb" in args
     assert "--webrtc-ip-handling-policy=default" in args
     assert "--enable-unsafe-swiftshader" in args
+    assert "--headless=new" in args
+    assert "--screen-info={1280x720}" in args
 
     # Prefer non-about:blank page target for screenshot
     targets = [
@@ -146,6 +148,42 @@ def test_browser_hub_chromium_args_and_target_selection(tmp_path: Path):
     ]
     chosen = BrowserHub._select_screenshot_target(targets)
     assert chosen is not None and chosen["webSocketDebuggerUrl"] == "ws://game"
+
+
+def test_build_shared_chromium_args_screen_info_headless_only(tmp_path: Path):
+    from cloudgame_manager.browser_hub import build_shared_chromium_args
+
+    headless_1080p = build_shared_chromium_args(
+        cdp_port=9222,
+        profile_dir=tmp_path / "p1080",
+        headless=True,
+        width=1920,
+        height=1080,
+    )
+    assert "--headless=new" in headless_1080p
+    assert "--window-size=1920,1080" in headless_1080p
+    assert "--screen-info={1920x1080}" in headless_1080p
+
+    headless_custom = build_shared_chromium_args(
+        cdp_port=9222,
+        profile_dir=tmp_path / "pcustom",
+        headless=True,
+        width=2560,
+        height=1440,
+    )
+    assert "--window-size=2560,1440" in headless_custom
+    assert "--screen-info={2560x1440}" in headless_custom
+
+    headed = build_shared_chromium_args(
+        cdp_port=9222,
+        profile_dir=tmp_path / "pheaded",
+        headless=False,
+        width=1920,
+        height=1080,
+    )
+    assert "--headless=new" not in headed
+    assert "--window-size=1920,1080" in headed
+    assert not any(arg.startswith("--screen-info") for arg in headed)
 
 
 @pytest.mark.asyncio

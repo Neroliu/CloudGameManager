@@ -76,6 +76,7 @@ def build_shared_chromium_args(
         args.append("--password-store=basic")
     if headless:
         args.append("--headless=new")
+        args.append(f"--screen-info={{{width}x{height}}}")
     if mute_audio:
         args.append("--mute-audio")
     for item in extra_args or []:
