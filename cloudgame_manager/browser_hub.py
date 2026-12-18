@@ -176,7 +176,17 @@ class _BrowserPool:
             return
         log_file = self.config.logs_dir / "browser.log"
         while True:
-            raw = await stream.readline()
+            try:
+                raw = await stream.readline()
+            except ValueError as err:
+                self.log_manager.write_channel_line(
+                    "browser",
+                    f"[chromium:{self.name}:{stream_name}] [truncated oversized output line: {err}]",
+                    level="WARNING",
+                    logger_name=f"cloudgame_manager.browser.{self.name}",
+                    file_path=log_file,
+                )
+                continue
             if not raw:
                 break
             text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -250,6 +260,7 @@ class _BrowserPool:
         kwargs: dict[str, Any] = {
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
+            "limit": 1024 * 1024,
         }
         if sys.platform != "win32":
             kwargs["start_new_session"] = True
@@ -264,54 +275,116 @@ class _BrowserPool:
         self._stdout_task = asyncio.create_task(self._pipe_stream(self._process.stdout, "stdout"))
         self._stderr_task = asyncio.create_task(self._pipe_stream(self._process.stderr, "stderr"))
 
-        deadline = time.monotonic() + 20.0
-        while time.monotonic() < deadline:
-            if not self._is_process_alive():
-                rc = self._process.returncode if self._process else -1
-                await self.stop_process(reason="early exit")
-                raise BrowserHubError(
-                    f"共享无头浏览器 [{self.name}] 启动后提前退出 (exit_code={rc})，请查看 browser.log"
-                )
-            info = await self._probe_cdp_ready(self.cdp_url)
-            if info is not None:
-                logger.info(
-                    "Shared Chromium [%s] ready on %s (%s)",
-                    self.name,
-                    self.cdp_url,
-                    info.get("Browser", "Chromium"),
-                )
-                return
-            await asyncio.sleep(0.25)
+        try:
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                if not self._is_process_alive():
+                    rc = self._process.returncode if self._process else -1
+                    await self.stop_process(reason="early exit")
+                    raise BrowserHubError(
+                        f"共享无头浏览器 [{self.name}] 启动后提前退出 (exit_code={rc})，请查看 browser.log"
+                    )
+                info = await self._probe_cdp_ready(self.cdp_url)
+                if info is not None:
+                    logger.info(
+                        "Shared Chromium [%s] ready on %s (%s)",
+                        self.name,
+                        self.cdp_url,
+                        info.get("Browser", "Chromium"),
+                    )
+                    return
+                await asyncio.sleep(0.25)
 
-        await self.stop_process(reason="cdp timeout")
-        raise BrowserHubError(f"共享无头浏览器 [{self.name}] 在 {self.cdp_url} 启动超时，请检查 Chromium 依赖与日志")
+            await self.stop_process(reason="cdp timeout")
+            raise BrowserHubError(f"共享无头浏览器 [{self.name}] 在 {self.cdp_url} 启动超时，请检查 Chromium 依赖与日志")
+        except BaseException:
+            if self._process is not None or self._stdout_task is not None or self._stderr_task is not None:
+                await self.stop_process(reason="launch aborted")
+            raise
+
+    @staticmethod
+    def _is_pgrp_alive(pgid: int) -> bool:
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return False
 
     async def stop_process(self, *, reason: str = "") -> None:
         proc = self._process
         self._process = None
         if proc is not None:
             logger.info("Stopping shared Chromium [%s] (pid=%s, reason=%s)", self.name, proc.pid, reason or "requested")
-            if proc.returncode is None:
-                try:
-                    if sys.platform != "win32":
-                        os.killpg(proc.pid, signal.SIGTERM)
-                    else:
-                        proc.terminate()
-                except ProcessLookupError:
-                    pass
-                except Exception:
+            if sys.platform != "win32":
+                pgid = proc.pid if (proc.pid and proc.pid > 0 and proc.pid != os.getpgrp()) else 0
+                pgrp_had_processes = False
+                if pgid:
+                    try:
+                        os.killpg(pgid, signal.SIGTERM)
+                        pgrp_had_processes = True
+                    except (ProcessLookupError, PermissionError):
+                        pgrp_had_processes = False
+                    except Exception:
+                        if proc.returncode is None:
+                            try:
+                                proc.terminate()
+                            except Exception:
+                                pass
+                elif proc.returncode is None:
                     try:
                         proc.terminate()
                     except Exception:
                         pass
+
+                killed_group = False
+                if proc.returncode is None:
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=6.0)
+                    except asyncio.TimeoutError:
+                        killed_group = True
+                        if pgid:
+                            try:
+                                os.killpg(pgid, signal.SIGKILL)
+                            except (ProcessLookupError, PermissionError):
+                                pass
+                            except Exception:
+                                try:
+                                    proc.kill()
+                                except Exception:
+                                    pass
+                        else:
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=3.0)
+                        except Exception:
+                            pass
+
+                # Even if leader already exited (or exited before renderer/SwiftShader GPU children),
+                # verify the process group is empty and SIGKILL any straggler children.
+                if pgid and pgrp_had_processes and not killed_group:
+                    grace_deadline = time.monotonic() + 0.5
+                    while self._is_pgrp_alive(pgid) and time.monotonic() < grace_deadline:
+                        await asyncio.sleep(0.05)
+                    if self._is_pgrp_alive(pgid):
+                        try:
+                            os.killpg(pgid, signal.SIGKILL)
+                        except (ProcessLookupError, PermissionError):
+                            pass
+            elif proc.returncode is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=6.0)
                 except asyncio.TimeoutError:
                     try:
-                        if sys.platform != "win32":
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        else:
-                            proc.kill()
+                        proc.kill()
                     except Exception:
                         pass
                     try:
@@ -319,11 +392,14 @@ class _BrowserPool:
                     except Exception:
                         pass
 
-        for t in (self._stdout_task, self._stderr_task):
-            if t is not None and not t.done():
-                t.cancel()
+        pipe_tasks = [t for t in (self._stdout_task, self._stderr_task) if t is not None]
         self._stdout_task = None
         self._stderr_task = None
+        for t in pipe_tasks:
+            if not t.done():
+                t.cancel()
+        if pipe_tasks:
+            await asyncio.gather(*pipe_tasks, return_exceptions=True)
         self._active_profile_dir = None
         self._active_game_id = ""
         self._active_account_tag = ""
@@ -533,8 +609,8 @@ class BrowserHub:
                                 p._lease = None
                                 p._lease_expires_monotonic = 0.0
                                 p._last_activity_at = now
-                                if p.name == "task" and p._is_process_alive():
-                                    await p.stop_process(reason="task lease expired")
+                                if p._process is not None:
+                                    await p.stop_process(reason=f"{p.name} lease expired")
                         if (
                             p._lease is None
                             and p._is_process_alive()
@@ -598,7 +674,7 @@ class BrowserHub:
             ):
                 target._last_activity_at = time.monotonic()
             else:
-                if target._is_process_alive():
+                if target._process is not None:
                     await target.stop_process(reason="profile or settings change")
                 await target.launch(game_id, account_tag, profile_dir, viewport=viewport)
         return await self.get_status()
@@ -699,7 +775,7 @@ class BrowserHub:
                         purpose,
                     )
                 else:
-                    if target._is_process_alive():
+                    if target._process is not None:
                         logger.info(
                             "Switching shared Chromium [%s] profile/settings: %s/%s -> %s/%s",
                             target.name,
@@ -711,7 +787,7 @@ class BrowserHub:
                         await target.stop_process(reason="switch profile or settings")
                     await target.launch(game_id, account_tag, profile_dir, viewport=viewport)
             else:
-                if target._is_process_alive():
+                if target._process is not None:
                     await target.stop_process(reason="exclusive engine lease")
 
             expires_at = ""
@@ -753,9 +829,10 @@ class BrowserHub:
     ) -> bool:
         """Release an active browser lease from the given pool (or whichever pool holds lease_id).
 
-        When ``stop_browser`` is ``None`` (default), releasing a ``task`` pool lease immediately
-        tears down its shared Chromium process so no cloud-game WebRTC stream or RAM can linger,
-        while ``login`` pool keeps its idle-timeout hot-reuse behavior.
+        When ``stop_browser`` is ``None`` (default), releasing either a ``task`` or ``login`` pool
+        lease immediately tears down its shared Chromium process so no WebRTC stream, SwiftShader
+        GPU memory, or stale tabs can linger. Callers may pass ``stop_browser=False`` explicitly to
+        keep the browser warm until idle timeout or profile switch.
         """
         released: BrowserLease | None = None
         async with self._lock:
@@ -773,10 +850,10 @@ class BrowserHub:
                         released.game_id,
                         released.account_tag,
                     )
-                    should_stop = (p.name == "task") if stop_browser is None else bool(stop_browser)
-                    if should_stop and p._is_process_alive():
+                    should_stop = True if stop_browser is None else bool(stop_browser)
+                    if should_stop and p._process is not None:
                         await p.stop_process(
-                            reason="task lease released" if stop_browser is None else "release_lease stop_browser"
+                            reason=f"{p.name} lease released" if stop_browser is None else "release_lease stop_browser"
                         )
                     break
         if released is not None:

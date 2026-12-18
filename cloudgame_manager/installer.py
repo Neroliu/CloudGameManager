@@ -87,6 +87,7 @@ class GameInstaller:
         self._jobs: dict[str, JobRecord] = {}
         self._job_tasks: dict[str, asyncio.Task[None]] = {}
         self._active_job_by_game: dict[str, str] = {}
+        self._max_completed_jobs: int = 50
 
     def _lock_for(self, game_id: str) -> asyncio.Lock:
         lock = self._game_locks.get(game_id)
@@ -116,6 +117,29 @@ class GameInstaller:
 
     def job_channel(self, job_id: str) -> str:
         return f"job:{job_id}"
+
+    def _finalize_job_resources(self, job: JobRecord) -> None:
+        """Close completed job's RotatingFileHandler FD, drop finished Task ref, and bound job history."""
+        if self._active_job_by_game.get(job.game_id) == job.job_id:
+            self._active_job_by_game.pop(job.game_id, None)
+        self._job_tasks.pop(job.job_id, None)
+        self.log_manager.close_channel(self.job_channel(job.job_id), drop_buffer=False)
+        self._prune_completed_jobs()
+
+    def _prune_completed_jobs(self) -> None:
+        completed = [
+            (jid, rec)
+            for jid, rec in self._jobs.items()
+            if rec.status not in ("pending", "running")
+        ]
+        excess = len(completed) - self._max_completed_jobs
+        if excess <= 0:
+            return
+        completed.sort(key=lambda pair: (pair[1].finished_at or pair[1].started_at or ""))
+        for old_jid, _ in completed[:excess]:
+            self._jobs.pop(old_jid, None)
+            self._job_tasks.pop(old_jid, None)
+            self.log_manager.close_channel(self.job_channel(old_jid), drop_buffer=True)
 
     def _emit_job_log(self, job: JobRecord, message: str, *, level: str = "INFO") -> None:
         log_path = Path(job.log_file) if job.log_file else (self.config.job_logs_dir / f"{job.job_id}.log")
@@ -153,11 +177,16 @@ class GameInstaller:
             env=self._build_cmd_env(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            limit=1024 * 1024,
         )
         tail_lines: list[str] = []
         assert proc.stdout is not None
         while True:
-            raw = await proc.stdout.readline()
+            try:
+                raw = await proc.stdout.readline()
+            except ValueError as err:
+                self._emit_job_log(job, f"[truncated oversized output line: {err}]", level="WARNING")
+                continue
             if not raw:
                 break
             line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -664,8 +693,7 @@ class GameInstaller:
                 self._emit_job_log(job, f"安装失败: {err}", level="ERROR")
                 logger.exception("Install job %s for %s failed", job.job_id, job.game_id)
             finally:
-                if self._active_job_by_game.get(job.game_id) == job.job_id:
-                    self._active_job_by_game.pop(job.game_id, None)
+                self._finalize_job_resources(job)
 
     async def _run_update_job(
         self,
@@ -821,8 +849,7 @@ class GameInstaller:
                 self._emit_job_log(job, f"更新失败: {err}", level="ERROR")
                 logger.exception("Update job %s for %s failed", job.job_id, job.game_id)
             finally:
-                if self._active_job_by_game.get(job.game_id) == job.job_id:
-                    self._active_job_by_game.pop(job.game_id, None)
+                self._finalize_job_resources(job)
 
     async def _run_uninstall_job(
         self,
@@ -877,5 +904,4 @@ class GameInstaller:
                 job.finished_at = utc_now_iso()
                 self._emit_job_log(job, f"卸载失败: {err}", level="ERROR")
             finally:
-                if self._active_job_by_game.get(job.game_id) == job.job_id:
-                    self._active_job_by_game.pop(job.game_id, None)
+                self._finalize_job_resources(job)

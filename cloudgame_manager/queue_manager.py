@@ -294,6 +294,12 @@ class TaskQueueManager:
         if lane.login_done_event is not None:
             lane.login_done_event.set()
 
+        if cur.kind == "login_session":
+            # _execute_single()'s finally block owns adapter.release_browser(..., purpose="login")
+            # and browser_hub.release_lease(..., stop_browser=True) once woken by the events above,
+            # avoiding duplicate simultaneous POST /api/cloudgame/stop requests.
+            return {"stopped": True, "pool": lane.name, "task_id": cur.task_id}
+
         adapter = self.catalog.get(cur.game_id)
         instance = self.instance_store.get(cur.game_id)
         if adapter and instance and self.process_manager.is_running(cur.game_id):
@@ -301,12 +307,7 @@ class TaskQueueManager:
                 base_url, uds_path = self.process_manager.get_upstream_endpoint(cur.game_id)
                 transport = httpx.AsyncHTTPTransport(uds=uds_path) if uds_path else None
                 async with httpx.AsyncClient(transport=transport, timeout=20.0, trust_env=False) as client:
-                    if cur.kind == "login_session":
-                        await adapter.release_browser(
-                            client=client, base_url=base_url, instance=instance, purpose="login"
-                        )
-                    else:
-                        await adapter.abort_running_task(client=client, base_url=base_url, instance=instance)
+                    await adapter.abort_running_task(client=client, base_url=base_url, instance=instance)
             except Exception:
                 pass
         return {"stopped": True, "pool": lane.name, "task_id": cur.task_id}
@@ -602,7 +603,7 @@ class TaskQueueManager:
                     try:
                         base_url, uds_path = self.process_manager.get_upstream_endpoint(task.game_id)
                         transport = httpx.AsyncHTTPTransport(uds=uds_path) if uds_path else None
-                        async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+                        async with httpx.AsyncClient(transport=transport, timeout=20.0, trust_env=False) as client:
                             await adapter.release_browser(
                                 client=client,
                                 base_url=base_url,
@@ -614,7 +615,7 @@ class TaskQueueManager:
             if lease_id:
                 await self.browser_hub.release_lease(
                     lease_id,
-                    stop_browser=(lane.name == "task"),
+                    stop_browser=True,
                     pool=lane.name,
                 )
             if needs_process_restart and not self._stopping and self.process_manager.is_running(task.game_id):

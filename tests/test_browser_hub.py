@@ -183,10 +183,9 @@ async def test_browser_hub_dual_pools_and_cross_pool_profile_safety(tmp_path: Pa
         assert st["pools"]["login"]["running"] is True
         assert st["pools"]["task"]["pid"] != st["pools"]["login"]["pid"]
 
-        # 2. Cross-pool active-lease conflict: cannot acquire SAME profile in sibling pool while leased
+        # 2. Default release_lease immediately tears down login Chromium; cross-pool active-lease conflict still blocks
         await hub.release_lease(login_lease.lease_id, pool="login")
-        # Login pool keeps idle Chromium warm for hot-reuse until idle timeout or profile switch
-        assert (await hub.get_status())["pools"]["login"]["running"] is True
+        assert (await hub.get_status())["pools"]["login"]["running"] is False
         with pytest.raises(BrowserBusyError):
             await hub.acquire_lease(game_id="okww", account_tag="userA", purpose="login", pool="login")
 
@@ -199,9 +198,9 @@ async def test_browser_hub_dual_pools_and_cross_pool_profile_safety(tmp_path: Pa
         assert st_after["pools"]["login"]["running"] is True
         assert st_after["pools"]["login"]["active_account_tag"] == "userA"
 
-        # 4. Cross-pool IDLE sibling stop: release login lease (stays warm on userA), then task acquires userA ->
-        #    idle login Chromium is stopped cleanly before task pool opens userA!
-        await hub.release_lease(login_lease_a.lease_id, pool="login")
+        # 4. Cross-pool IDLE sibling stop: when caller explicitly passes stop_browser=False to keep login warm on userA,
+        #    task acquiring userA still stops the idle login Chromium cleanly before opening userA!
+        await hub.release_lease(login_lease_a.lease_id, pool="login", stop_browser=False)
         assert (await hub.get_status())["pools"]["login"]["running"] is True
         task_lease_a = await hub.acquire_lease(game_id="okww", account_tag="userA", purpose="task", pool="task")
         st_swap = await hub.get_status()

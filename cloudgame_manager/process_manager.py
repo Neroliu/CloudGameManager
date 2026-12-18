@@ -143,7 +143,17 @@ class ProcessManager:
         log_file = self.config.game_dir(game_id) / "logs" / "process.log"
         channel = self.game_channel(game_id)
         while True:
-            raw = await stream.readline()
+            try:
+                raw = await stream.readline()
+            except ValueError as err:
+                self.log_manager.write_channel_line(
+                    channel,
+                    f"[truncated oversized {stream_name} line: {err}]",
+                    level="WARNING",
+                    logger_name=f"game.{game_id}.{stream_name}",
+                    file_path=log_file,
+                )
+                continue
             if not raw:
                 break
             text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -188,9 +198,14 @@ class ProcessManager:
                     await asyncio.wait_for(proc.wait(), timeout=3.0)
                 except Exception:
                     pass
-        for t in (mp.stdout_task, mp.stderr_task):
-            if t is not None and not t.done():
+        pipe_tasks = [t for t in (mp.stdout_task, mp.stderr_task) if t is not None]
+        mp.stdout_task = None
+        mp.stderr_task = None
+        for t in pipe_tasks:
+            if not t.done():
                 t.cancel()
+        if pipe_tasks:
+            await asyncio.gather(*pipe_tasks, return_exceptions=True)
         mp.healthy = False
 
     async def _check_auto_restart_tick(self) -> None:
@@ -303,6 +318,7 @@ class ProcessManager:
                 "env": env,
                 "stdout": asyncio.subprocess.PIPE,
                 "stderr": asyncio.subprocess.PIPE,
+                "limit": 1024 * 1024,
             }
             if sys.platform != "win32":
                 kwargs["start_new_session"] = True

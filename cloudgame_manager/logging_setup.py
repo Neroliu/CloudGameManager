@@ -300,14 +300,33 @@ class LogManager:
         return entry
 
     def recent(self, channel: str, *, limit: int = 200, level: str = "", keyword: str = "") -> list[dict[str, Any]]:
-        buf = self._ensure_buffer(channel)
+        with self._lock:
+            buf = self._buffers.get(channel)
+        if buf is None:
+            return []
         return buf.recent(limit=limit, level=level, keyword=keyword)
 
     def subscribe(self, channel: str) -> asyncio.Queue[dict[str, Any]]:
         return self._ensure_buffer(channel).subscribe()
 
     def unsubscribe(self, channel: str, q: asyncio.Queue[dict[str, Any]]) -> None:
-        self._ensure_buffer(channel).unsubscribe(q)
+        with self._lock:
+            buf = self._buffers.get(channel)
+        if buf is not None:
+            buf.unsubscribe(q)
+
+    def close_channel(self, channel: str, *, drop_buffer: bool = False) -> None:
+        """Close and remove the RotatingFileHandler for a completed channel (and optionally evict its ring buffer)."""
+        with self._lock:
+            fh = self._file_handlers.pop(channel, None)
+            if drop_buffer:
+                self._buffers.pop(channel, None)
+        if fh is not None:
+            try:
+                fh.flush()
+                fh.close()
+            except Exception:
+                pass
 
     def list_channels(self) -> list[str]:
         with self._lock:

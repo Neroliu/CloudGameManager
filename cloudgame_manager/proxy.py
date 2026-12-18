@@ -434,57 +434,64 @@ class GameProxy:
             trust_env=False,
             timeout=httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0),
         )
+        upstream: httpx.Response | None = None
+        handoff_to_stream = False
         try:
-            req = client.build_request(request.method, url, headers=fwd_headers, content=body)
-            upstream = await asyncio.wait_for(client.send(req, stream=True), timeout=180.0)
-        except httpx.ConnectError:
-            await client.aclose()
-            return JSONResponse(
-                _envelope(False, f"无法连接到游戏子服务 {game_id} ({base_url})", code="UPSTREAM_UNREACHABLE"),
-                status_code=502,
-            )
-        except (httpx.TimeoutException, asyncio.TimeoutError):
-            await client.aclose()
-            return JSONResponse(
-                _envelope(False, f"请求游戏子服务 {game_id} 超时", code="UPSTREAM_TIMEOUT"),
-                status_code=504,
-            )
-        except Exception as err:
-            await client.aclose()
-            logger.exception("Proxy error forwarding %s %s to %s", request.method, target_path, game_id)
-            return JSONResponse(
-                _envelope(False, f"转发请求失败: {err}", code="PROXY_ERROR"),
-                status_code=502,
-            )
+            try:
+                req = client.build_request(request.method, url, headers=fwd_headers, content=body)
+                upstream = await asyncio.wait_for(client.send(req, stream=True), timeout=180.0)
+            except httpx.ConnectError:
+                return JSONResponse(
+                    _envelope(False, f"无法连接到游戏子服务 {game_id} ({base_url})", code="UPSTREAM_UNREACHABLE"),
+                    status_code=502,
+                )
+            except (httpx.TimeoutException, asyncio.TimeoutError):
+                return JSONResponse(
+                    _envelope(False, f"请求游戏子服务 {game_id} 超时", code="UPSTREAM_TIMEOUT"),
+                    status_code=504,
+                )
+            except Exception as err:
+                logger.exception("Proxy error forwarding %s %s to %s", request.method, target_path, game_id)
+                return JSONResponse(
+                    _envelope(False, f"转发请求失败: {err}", code="PROXY_ERROR"),
+                    status_code=502,
+                )
 
-        resp_headers = {
-            k: v
-            for k, v in upstream.headers.items()
-            if k.lower() not in {"content-length", "transfer-encoding", "connection", "content-encoding"}
-        }
-        ctype = upstream.headers.get("content-type", "")
-        if "text/event-stream" in ctype.lower():
-            resp_headers["Cache-Control"] = "no-cache"
-            resp_headers["X-Accel-Buffering"] = "no"
-            return self._build_sse_streaming_response(request, client, upstream, resp_headers)
+            resp_headers = {
+                k: v
+                for k, v in upstream.headers.items()
+                if k.lower() not in {"content-length", "transfer-encoding", "connection", "content-encoding"}
+            }
+            ctype = upstream.headers.get("content-type", "")
+            if "text/event-stream" in ctype.lower():
+                resp_headers["Cache-Control"] = "no-cache"
+                resp_headers["X-Accel-Buffering"] = "no"
+                streaming_resp = self._build_sse_streaming_response(request, client, upstream, resp_headers)
+                handoff_to_stream = True
+                return streaming_resp
 
-        try:
-            content = await asyncio.wait_for(upstream.aread(), timeout=180.0)
-        except (httpx.TimeoutException, asyncio.TimeoutError):
-            return JSONResponse(
-                _envelope(False, f"读取游戏子服务 {game_id} 响应超时", code="UPSTREAM_TIMEOUT"),
-                status_code=504,
-            )
+            try:
+                content = await asyncio.wait_for(upstream.aread(), timeout=180.0)
+            except (httpx.TimeoutException, asyncio.TimeoutError):
+                return JSONResponse(
+                    _envelope(False, f"读取游戏子服务 {game_id} 响应超时", code="UPSTREAM_TIMEOUT"),
+                    status_code=504,
+                )
+            status_code = upstream.status_code
         finally:
-            await upstream.aclose()
-            await client.aclose()
+            if not handoff_to_stream:
+                try:
+                    if upstream is not None:
+                        await upstream.aclose()
+                finally:
+                    await client.aclose()
 
         content = self._maybe_annotate_stale_login_cdp_error(
-            game_id, target_path, request.method, upstream.status_code, content, ctype
+            game_id, target_path, request.method, status_code, content, ctype
         )
         return Response(
             content=content,
-            status_code=upstream.status_code,
+            status_code=status_code,
             headers=resp_headers,
             media_type=ctype or None,
         )
@@ -520,8 +527,10 @@ class GameProxy:
                         break
                     yield chunk
             finally:
-                await upstream.aclose()
-                await client.aclose()
+                try:
+                    await upstream.aclose()
+                finally:
+                    await client.aclose()
 
         return StreamingResponse(
             event_iter(),
