@@ -312,39 +312,117 @@ class _BrowserPool:
         except PermissionError:
             return False
 
+    async def _try_cdp_browser_close(self, cdp_url: str, *, timeout: float = 1.0) -> bool:
+        """Best-effort CDP Browser.close so Chromium flushes Cookies/LocalStorage cleanly."""
+        try:
+            async def _send_close() -> bool:
+                if self._cdp_probe is not None:
+                    res = self._cdp_probe(cdp_url)
+                    info = await res if asyncio.iscoroutine(res) else res
+                else:
+                    async with httpx.AsyncClient(timeout=min(timeout, 0.8), trust_env=False) as client:
+                        resp = await client.get(f"{cdp_url}/json/version")
+                        info = resp.json() if resp.status_code == 200 else None
+                if not isinstance(info, dict):
+                    return False
+                ws_url = str(info.get("webSocketDebuggerUrl") or "").strip()
+                if not ws_url:
+                    return False
+
+                import websockets
+
+                async with websockets.connect(
+                    ws_url,
+                    open_timeout=min(timeout, 0.8),
+                    close_timeout=0.3,
+                ) as ws:
+                    await ws.send(json.dumps({"id": 1, "method": "Browser.close"}))
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=0.3)
+                        msg = json.loads(raw)
+                        if isinstance(msg, dict) and "error" in msg:
+                            return False
+                    except Exception:
+                        # Chromium may close the DevTools socket immediately upon accepting Browser.close
+                        pass
+                return True
+
+            return await asyncio.wait_for(_send_close(), timeout=timeout)
+        except Exception:
+            return False
+
+    async def _sweep_pgrp_stragglers(self, pgid: int, *, grace_sec: float = 0.5) -> None:
+        """Sweep any remaining straggler children in process group `pgid` with SIGTERM -> grace -> SIGKILL."""
+        if not pgid or not self._is_pgrp_alive(pgid):
+            return
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            return
+        except Exception:
+            pass
+        grace_deadline = time.monotonic() + grace_sec
+        while self._is_pgrp_alive(pgid) and time.monotonic() < grace_deadline:
+            await asyncio.sleep(0.05)
+        if self._is_pgrp_alive(pgid):
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
     async def stop_process(self, *, reason: str = "") -> None:
         proc = self._process
         self._process = None
+        launched_cdp_port = self._cdp_port if self._active_launch_fingerprint is not None else 0
         if proc is not None:
             logger.info("Stopping shared Chromium [%s] (pid=%s, reason=%s)", self.name, proc.pid, reason or "requested")
-            if sys.platform != "win32":
-                pgid = proc.pid if (proc.pid and proc.pid > 0 and proc.pid != os.getpgrp()) else 0
-                pgrp_had_processes = False
-                if pgid:
+            # Step 1a: If root is still alive and CDP was launched, try graceful CDP Browser.close first.
+            if (
+                proc.returncode is None
+                and launched_cdp_port > 0
+                and reason not in ("early exit", "cdp timeout", "launch aborted")
+            ):
+                if await self._try_cdp_browser_close(f"http://127.0.0.1:{launched_cdp_port}", timeout=1.0):
                     try:
-                        os.killpg(pgid, signal.SIGTERM)
-                        pgrp_had_processes = True
-                    except (ProcessLookupError, PermissionError):
-                        pgrp_had_processes = False
-                    except Exception:
-                        if proc.returncode is None:
-                            try:
-                                proc.terminate()
-                            except Exception:
-                                pass
-                elif proc.returncode is None:
-                    try:
-                        proc.terminate()
-                    except Exception:
+                        await asyncio.wait_for(proc.wait(), timeout=3.0)
+                    except asyncio.TimeoutError:
                         pass
 
-                killed_group = False
+            # Step 1b: Gracefully terminate ONLY the root Chromium process (SIGTERM to proc.pid ONLY,
+            # NOT killpg!) so NetworkService / StorageService / zygote stay alive while the browser
+            # flushes Cookies, Local Storage, and Session Storage WALs cleanly to disk.
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    pass
+
+            # Step 2: ONLY AFTER root exited (or timed out), sweep any remaining straggler/orphan
+            # children in process group `pgid` (SIGTERM -> 0.5s grace -> SIGKILL).
+            if sys.platform != "win32":
+                pgid = proc.pid if (proc.pid and proc.pid > 0 and proc.pid != os.getpgrp()) else 0
                 if proc.returncode is None:
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=6.0)
-                    except asyncio.TimeoutError:
-                        killed_group = True
-                        if pgid:
+                    if pgid:
+                        try:
+                            os.killpg(pgid, signal.SIGTERM)
+                        except (ProcessLookupError, PermissionError):
+                            pass
+                        except Exception:
+                            pass
+                        grace_deadline = time.monotonic() + 0.5
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=0.5)
+                        except asyncio.TimeoutError:
+                            pass
+                        while self._is_pgrp_alive(pgid) and time.monotonic() < grace_deadline:
+                            await asyncio.sleep(0.05)
+                        if proc.returncode is None or self._is_pgrp_alive(pgid):
                             try:
                                 os.killpg(pgid, signal.SIGKILL)
                             except (ProcessLookupError, PermissionError):
@@ -354,43 +432,27 @@ class _BrowserPool:
                                     proc.kill()
                                 except Exception:
                                     pass
-                        else:
-                            try:
-                                proc.kill()
-                            except Exception:
-                                pass
+                    else:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    if proc.returncode is None:
                         try:
                             await asyncio.wait_for(proc.wait(), timeout=3.0)
                         except Exception:
                             pass
-
-                # Even if leader already exited (or exited before renderer/SwiftShader GPU children),
-                # verify the process group is empty and SIGKILL any straggler children.
-                if pgid and pgrp_had_processes and not killed_group:
-                    grace_deadline = time.monotonic() + 0.5
-                    while self._is_pgrp_alive(pgid) and time.monotonic() < grace_deadline:
-                        await asyncio.sleep(0.05)
-                    if self._is_pgrp_alive(pgid):
-                        try:
-                            os.killpg(pgid, signal.SIGKILL)
-                        except (ProcessLookupError, PermissionError):
-                            pass
+                else:
+                    await self._sweep_pgrp_stragglers(pgid, grace_sec=0.5)
             elif proc.returncode is None:
                 try:
-                    proc.terminate()
+                    proc.kill()
                 except Exception:
                     pass
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=6.0)
-                except asyncio.TimeoutError:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=3.0)
-                    except Exception:
-                        pass
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
+                except Exception:
+                    pass
 
         pipe_tasks = [t for t in (self._stdout_task, self._stderr_task) if t is not None]
         self._stdout_task = None
@@ -639,7 +701,7 @@ class BrowserHub:
                 f"账号 Profile ({sibling._lease.game_id}/{sibling._lease.account_tag}) "
                 f"正被 {sibling.name} 浏览器池占用 ({sibling._lease.purpose})"
             )
-        if sibling._is_process_alive() and sibling._active_profile_dir == profile_dir:
+        if sibling._process is not None and sibling._active_profile_dir == profile_dir:
             logger.info(
                 "Stopping idle [%s] Chromium holding profile %s before [%s] pool opens it",
                 sibling.name,
@@ -982,7 +1044,7 @@ class BrowserHub:
                 if p._lease is not None and Path(p._lease.profile_dir) == profile_dir:
                     raise BrowserBusyError(f"该账号 Profile 正在被 [{p.name}] 浏览器池占用，无法删除")
             for p in self._pools.values():
-                if p._is_process_alive() and p._active_profile_dir == profile_dir:
+                if p._process is not None and p._active_profile_dir == profile_dir:
                     await p.stop_process(reason="delete profile")
             if not profile_dir.exists():
                 return False

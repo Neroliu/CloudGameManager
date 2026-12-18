@@ -252,6 +252,276 @@ sys.exit(0)
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups only")
+async def test_stop_process_signals_root_before_sweeping_straggler_children(tmp_path: Path):
+    """stop_process() must send SIGTERM to root PID ONLY first so children stay alive during flush,
+    then sweep any straggler children in PGID afterward."""
+    ready_file = tmp_path / "ready.txt"
+    events_file = tmp_path / "events.log"
+    child_script = tmp_path / "child_service.py"
+    root_script = tmp_path / "root_browser.py"
+
+    child_script.write_text(
+        f"""
+import signal, time
+
+def on_term(_sig, _frame):
+    with open({str(events_file)!r}, "a", encoding="utf-8") as f:
+        f.write("child_sigterm\\n")
+        f.flush()
+
+signal.signal(signal.SIGTERM, on_term)
+while True:
+    time.sleep(0.5)
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    root_script.write_text(
+        f"""
+import os, signal, subprocess, sys, time
+
+child = subprocess.Popen(
+    [sys.executable, {str(child_script)!r}],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+
+def on_term(_sig, _frame):
+    # Simulate Chromium flushing Cookies / Local Storage WAL via NetworkService/StorageService
+    time.sleep(0.15)
+    child_alive = (child.poll() is None)
+    with open({str(events_file)!r}, "a", encoding="utf-8") as f:
+        f.write(f"root_flushed:child_alive={{child_alive}}\\n")
+        f.flush()
+    os._exit(0)
+
+signal.signal(signal.SIGTERM, on_term)
+with open({str(ready_file)!r}, "w", encoding="utf-8") as f:
+    f.write(str(child.pid))
+    f.flush()
+while True:
+    time.sleep(0.5)
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    cfg = ManagerConfig.from_env(data_dir=tmp_path / "data")
+    cfg.ensure_dirs()
+    lm = LogManager(cfg)
+    lm.setup()
+    settings = SettingsStore(cfg)
+    hub = BrowserHub(cfg, settings, lm)
+    pool = hub.get_pool("login")
+
+    child_pid = 0
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(root_script),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        pool._process = proc
+        pool._stdout_task = asyncio.create_task(pool._pipe_stream(proc.stdout, "stdout"))
+        pool._stderr_task = asyncio.create_task(pool._pipe_stream(proc.stderr, "stderr"))
+
+        for _ in range(100):
+            if ready_file.is_file() and ready_file.read_text(encoding="utf-8").strip():
+                break
+            await asyncio.sleep(0.02)
+        child_pid = int(ready_file.read_text(encoding="utf-8").strip())
+        # Give child a moment to install its SIGTERM handler
+        await asyncio.sleep(0.1)
+        assert _pid_alive(proc.pid)
+        assert _pid_alive(child_pid)
+
+        await pool.stop_process(reason="release_lease stop_browser")
+
+        events = [line.strip() for line in events_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert events, "Expected shutdown events from root and child"
+        assert events[0] == "root_flushed:child_alive=True", (
+            f"Root must finish flushing with child still alive BEFORE child receives SIGTERM; got {events}"
+        )
+        assert "child_sigterm" in events[1:], f"Expected post-exit PGID SIGTERM sweep on straggler child; got {events}"
+
+        for _ in range(50):
+            if not _pid_alive(child_pid):
+                break
+            await asyncio.sleep(0.02)
+        assert not _pid_alive(child_pid), "SIGTERM-ignoring straggler child must still be SIGKILLed afterward"
+        assert pool._stdout_task is None
+        assert pool._stderr_task is None
+    finally:
+        if child_pid > 0 and _pid_alive(child_pid):
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except OSError:
+                pass
+        await hub.shutdown()
+        lm.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_stop_process_tries_cdp_browser_close_before_sigterm(tmp_path: Path):
+    """When CDP webSocketDebuggerUrl is reachable, stop_process() sends Browser.close first."""
+    import json
+    import websockets
+
+    close_trigger = tmp_path / "cdp_close.flag"
+    sigterm_flag = tmp_path / "got_sigterm.flag"
+    received_methods: list[str] = []
+
+    async def ws_handler(websocket):
+        async for raw in websocket:
+            msg = json.loads(raw)
+            received_methods.append(str(msg.get("method", "")))
+            if msg.get("method") == "Browser.close":
+                close_trigger.write_text("close", encoding="utf-8")
+                await websocket.send(json.dumps({"id": msg.get("id", 1), "result": {}}))
+                return
+
+    fake_script = tmp_path / "fake_cdp_browser.py"
+    fake_script.write_text(
+        f"""#!{sys.executable}
+import pathlib, signal, sys, time
+flag = pathlib.Path({str(close_trigger)!r})
+term = pathlib.Path({str(sigterm_flag)!r})
+def on_term(_s, _f):
+    term.write_text("sigterm", encoding="utf-8")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, on_term)
+for _ in range(600):
+    if flag.exists():
+        sys.exit(0)
+    time.sleep(0.02)
+""",
+        encoding="utf-8",
+    )
+    fake_script.chmod(fake_script.stat().st_mode | stat.S_IEXEC)
+
+    async with websockets.serve(ws_handler, "127.0.0.1", 0) as server:
+        ws_port = server.sockets[0].getsockname()[1]
+
+        async def fake_probe(_cdp_url: str):
+            return {
+                "Browser": "FakeChrome/130.0",
+                "webSocketDebuggerUrl": f"ws://127.0.0.1:{ws_port}/devtools/browser/test",
+            }
+
+        cfg = ManagerConfig.from_env(
+            data_dir=tmp_path / "data",
+            browser_path=str(fake_script),
+            login_browser_cdp_port=19853,
+        )
+        cfg.ensure_dirs()
+        lm = LogManager(cfg)
+        lm.setup()
+        settings = SettingsStore(cfg)
+        hub = BrowserHub(cfg, settings, lm, cdp_probe=fake_probe)
+        try:
+            lease = await hub.acquire_lease(game_id="oknte", account_tag="cdp_user", purpose="login", pool="login")
+            pid = (await hub.get_status())["pools"]["login"]["pid"]
+            assert pid is not None
+
+            await hub.release_lease(lease.lease_id, stop_browser=True, pool="login")
+            assert received_methods == ["Browser.close"]
+            assert not sigterm_flag.exists(), "Browser should have exited cleanly via CDP Browser.close without SIGTERM"
+            assert not _pid_alive(pid)
+        finally:
+            await hub.shutdown()
+            lm.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_login_and_task_pools_resolve_identical_profile_dir_for_at_and_cjk_tags(tmp_path: Path):
+    """Login (:9223) and task (:9222) pools must always launch Chromium with the exact same --user-data-dir
+    for account_tags containing '@' and CJK characters."""
+    from cloudgame_manager.browser_hub import BrowserBusyError
+
+    argv_log = tmp_path / "argv.log"
+    fake_script = tmp_path / "record_args_browser.py"
+    fake_script.write_text(
+        f"""#!{sys.executable}
+import json, sys, time
+with open({str(argv_log)!r}, "a", encoding="utf-8") as f:
+    f.write(json.dumps(sys.argv[1:], ensure_ascii=False) + "\\n")
+    f.flush()
+time.sleep(60)
+""",
+        encoding="utf-8",
+    )
+    fake_script.chmod(fake_script.stat().st_mode | stat.S_IEXEC)
+
+    cfg = ManagerConfig.from_env(
+        data_dir=tmp_path / "data",
+        browser_path=str(fake_script),
+        browser_cdp_port=19922,
+        login_browser_cdp_port=19923,
+    )
+    cfg.ensure_dirs()
+    lm = LogManager(cfg)
+    lm.setup()
+    settings = SettingsStore(cfg)
+
+    expected_launches = 0
+
+    async def fake_probe(_cdp_url: str):
+        if argv_log.is_file() and len(argv_log.read_text(encoding="utf-8").splitlines()) >= expected_launches:
+            return {"Browser": "FakeChrome/130.0"}
+        return None
+
+    hub = BrowserHub(cfg, settings, lm, cdp_probe=fake_probe)
+    try:
+        import json
+
+        complex_tag = "oknte_o9cq802CJNFmx-GxMGGE4gndA8qs@im._账号1_3"
+        expected_dir = cfg.browser_profile_dir("oknte", complex_tag)
+        assert expected_dir == cfg.browser_profiles_dir / "oknte" / "oknte_o9cq802CJNFmx-GxMGGE4gndA8qs_im___1_3"
+
+        expected_launches = 1
+        login_lease = await hub.acquire_lease(
+            game_id="oknte", account_tag=complex_tag, purpose="login", pool="login"
+        )
+        assert login_lease.profile_dir == str(expected_dir)
+        assert login_lease.cdp_url == "http://127.0.0.1:19923"
+        assert hub.is_profile_leased_in_other_pool("task", "oknte", complex_tag) is True
+
+        # Task pool must refuse opening the exact same profile while login pool holds it
+        with pytest.raises(BrowserBusyError):
+            await hub.acquire_lease(game_id="oknte", account_tag=complex_tag, purpose="task", pool="task")
+
+        await hub.release_lease(login_lease.lease_id, stop_browser=True, pool="login")
+        assert hub.is_profile_leased_in_other_pool("task", "oknte", complex_tag) is False
+
+        expected_launches = 2
+        task_lease = await hub.acquire_lease(
+            game_id="oknte", account_tag=complex_tag, purpose="task", pool="task"
+        )
+        assert task_lease.profile_dir == str(expected_dir)
+        assert task_lease.profile_dir == login_lease.profile_dir
+        assert task_lease.cdp_url == "http://127.0.0.1:19922"
+        await hub.release_lease(task_lease.lease_id, stop_browser=True, pool="task")
+
+        # Verify actual --user-data-dir flags passed to both Chromium launches match identically
+        launches = [json.loads(line) for line in argv_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(launches) == 2
+        login_udd = [a for a in launches[0] if a.startswith("--user-data-dir=")]
+        task_udd = [a for a in launches[1] if a.startswith("--user-data-dir=")]
+        assert login_udd == [f"--user-data-dir={expected_dir}"]
+        assert task_udd == [f"--user-data-dir={expected_dir}"]
+        assert "--remote-debugging-port=19923" in launches[0]
+        assert "--remote-debugging-port=19922" in launches[1]
+    finally:
+        await hub.shutdown()
+        lm.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_launch_cancellation_cleans_up_process_and_pipe_tasks(tmp_path: Path):
     fake_bin = _make_fake_browser_script(tmp_path)
     cfg = ManagerConfig.from_env(
