@@ -13,6 +13,7 @@ import httpx
 
 from cloudgame_manager.browser_hub import BrowserBusyError, BrowserHub
 from cloudgame_manager.catalog import GameCatalog
+from cloudgame_manager.catalog.base import UnresponsiveBackendError, format_exception_brief
 from cloudgame_manager.models import QueuedTask, utc_now_iso
 from cloudgame_manager.process_manager import ProcessManager
 from cloudgame_manager.storage import InstanceStore, QueueHistoryStore, SettingsStore
@@ -182,7 +183,7 @@ class TaskQueueManager:
         position = next((i + 1 for i, t in enumerate(lane.waiting) if t.task_id == task.task_id), len(lane.waiting))
 
         logger.info(
-            "Enqueued task %s [pool=%s] (game=%s, kind=%s, account=%s, source=%s, priority=%d, pos=%d)",
+            "Enqueued task %s [pool=%s] (game=%s, kind=%s, account=%s, source=%s, priority=%d, timeout=%ds, pos=%d)",
             task.task_id,
             pool_name,
             task.game_id,
@@ -190,6 +191,7 @@ class TaskQueueManager:
             task.account_tag,
             task.source,
             task.priority,
+            task.timeout_sec,
             position,
         )
         self._broadcast("task_enqueued", task, {"position": position, "pool": pool_name})
@@ -416,6 +418,34 @@ class TaskQueueManager:
                 except asyncio.TimeoutError:
                     pass
 
+    @staticmethod
+    def _is_unresponsive_backend_error(err: BaseException) -> bool:
+        if isinstance(err, (UnresponsiveBackendError, httpx.TimeoutException, httpx.TransportError)):
+            return True
+        cause = err.__cause__
+        if isinstance(cause, (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError)):
+            return True
+        return False
+
+    async def _try_abort_running_task(
+        self,
+        *,
+        adapter: Any,
+        client: httpx.AsyncClient,
+        base_url: str,
+        instance: Any,
+    ) -> bool:
+        try:
+            res = await adapter.abort_running_task(client=client, base_url=base_url, instance=instance)
+        except Exception as err:
+            logger.warning(
+                "abort_running_task failed for %s: %s",
+                instance.game_id,
+                format_exception_brief(err),
+            )
+            return False
+        return res is not False
+
     async def _execute_single(self, lane: _QueueLane, task: QueuedTask) -> None:
         lane.current = task
         stop_event = asyncio.Event()
@@ -425,6 +455,8 @@ class TaskQueueManager:
         adapter = None
         instance = None
         final_status = "failed"
+        needs_process_restart = False
+        restart_reason = ""
 
         task.status = "preparing"
         task.started_at = utc_now_iso()
@@ -516,9 +548,32 @@ class TaskQueueManager:
                             task.result = res
                     except asyncio.TimeoutError:
                         stop_event.set()
-                        await adapter.abort_running_task(client=client, base_url=base_url, instance=instance)
+                        abort_ok = await self._try_abort_running_task(
+                            adapter=adapter,
+                            client=client,
+                            base_url=base_url,
+                            instance=instance,
+                        )
+                        if not abort_ok:
+                            needs_process_restart = True
+                            restart_reason = f"task {task.task_id} timed out ({task.timeout_sec}s) and abort failed"
                         final_status = "timeout"
                         task.error = f"任务执行超时 ({task.timeout_sec}s)"
+                    except Exception as err:
+                        if self._is_unresponsive_backend_error(err):
+                            abort_ok = await self._try_abort_running_task(
+                                adapter=adapter,
+                                client=client,
+                                base_url=base_url,
+                                instance=instance,
+                            )
+                            if not abort_ok:
+                                needs_process_restart = True
+                                restart_reason = (
+                                    f"task {task.task_id} lost backend responsiveness "
+                                    f"({format_exception_brief(err)}) and abort failed"
+                                )
+                        raise
                     finally:
                         if applied_snapshots:
                             await adapter.restore_task_config_snapshots(
@@ -533,13 +588,14 @@ class TaskQueueManager:
             if self._stopping:
                 raise
         except Exception as err:
+            err_text = str(err).strip() or type(err).__name__
             if stop_event.is_set():
                 final_status = "cancelled"
-                task.error = task.error or str(err)
+                task.error = task.error or err_text
             else:
                 final_status = "failed"
-                task.error = str(err)
-                logger.exception("Task %s [pool=%s] failed: %s", task.task_id, lane.name, err)
+                task.error = err_text
+                logger.exception("Task %s [pool=%s] failed: %s", task.task_id, lane.name, err_text)
         finally:
             if task.kind == "login_session" and adapter is not None and instance is not None:
                 if self.process_manager.is_running(task.game_id):
@@ -556,8 +612,26 @@ class TaskQueueManager:
                     except Exception:
                         pass
             if lease_id:
-                await self.browser_hub.release_lease(lease_id, pool=lane.name)
-            # Only flip to terminal status AFTER config restore + browser detach + lease release complete
+                await self.browser_hub.release_lease(
+                    lease_id,
+                    stop_browser=(lane.name == "task"),
+                    pool=lane.name,
+                )
+            if needs_process_restart and not self._stopping and self.process_manager.is_running(task.game_id):
+                logger.warning(
+                    "Restarting unresponsive game backend %s (%s)",
+                    task.game_id,
+                    restart_reason or "abort failed",
+                )
+                try:
+                    await self.process_manager.restart(task.game_id)
+                except Exception as restart_err:
+                    logger.error(
+                        "Failed to restart unresponsive game backend %s: %s",
+                        task.game_id,
+                        format_exception_brief(restart_err),
+                    )
+            # Only flip to terminal status AFTER config restore + browser detach/teardown + recovery complete
             task.status = final_status
             task.finished_at = utc_now_iso()
             self.history_store.append(task)

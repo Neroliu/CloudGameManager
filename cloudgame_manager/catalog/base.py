@@ -23,6 +23,16 @@ _LOOPBACK_NO_PROXY = ("127.0.0.1", "localhost", "::1")
 _FAILED_RESULT_STATES = frozenset({"failed", "error", "login_required", "timeout", "cancelled", "stopped", "aborted"})
 
 
+class UnresponsiveBackendError(RuntimeError):
+    """Raised when a child game backend becomes unresponsive during task polling."""
+
+
+def format_exception_brief(exc: BaseException) -> str:
+    """Format an exception with its class name so exceptions with empty str(exc) (e.g. httpx.ReadTimeout) are readable."""
+    msg = str(exc).strip()
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
 def resolve_effective_browser_path(settings: ManagerSettings) -> str:
     """Resolve browser executable path from mutable settings, CGM_BROWSER_PATH, or system detection."""
     return (settings.browser_path or detect_browser_path()).strip()
@@ -285,7 +295,12 @@ class GameAdapter(ABC):
                 timeout=15.0,
             )
         except Exception as err:
-            logger.debug("release_browser(purpose=%s) ignored error for %s: %s", purpose, instance.game_id, err)
+            logger.debug(
+                "release_browser(purpose=%s) ignored error for %s: %s",
+                purpose,
+                instance.game_id,
+                format_exception_brief(err),
+            )
 
     async def apply_task_config_overrides(
         self,
@@ -367,7 +382,12 @@ class GameAdapter(ABC):
                         parsed.get("message") if isinstance(parsed, dict) else resp.text[:200],
                     )
             except Exception as err:
-                logger.error("Error restoring baseline config for %s/%s: %s", instance.game_id, task_id, err)
+                logger.error(
+                    "Error restoring baseline config for %s/%s: %s",
+                    instance.game_id,
+                    task_id,
+                    format_exception_brief(err),
+                )
 
     async def _execute_custom_http_task(
         self,
@@ -435,7 +455,9 @@ class GameAdapter(ABC):
             except httpx.HTTPError as err:
                 consecutive_errors += 1
                 if consecutive_errors >= max_poll_errors:
-                    raise RuntimeError(f"轮询任务状态连续失败 ({consecutive_errors} 次): {err}") from err
+                    raise UnresponsiveBackendError(
+                        f"轮询任务状态连续失败 ({consecutive_errors} 次): {format_exception_brief(err)}"
+                    ) from err
                 continue
 
             if st_resp.status_code in (401, 403):
@@ -498,15 +520,19 @@ class GameAdapter(ABC):
         instance: GameInstanceRecord,
         wait_stopped_sec: float = 15.0,
         poll_interval: float = 0.5,
-    ) -> None:
+    ) -> bool:
         headers = self.auth_headers(instance)
         try:
-            await client.post(f"{base_url}/api/task/stop", json={}, headers=headers, timeout=20.0)
+            resp = await client.post(f"{base_url}/api/task/stop", json={}, headers=headers, timeout=20.0)
         except Exception as err:
-            logger.debug("POST /api/task/stop failed for %s: %s", instance.game_id, err)
+            logger.warning("POST /api/task/stop failed for %s: %s", instance.game_id, format_exception_brief(err))
+            return False
+        if resp.status_code >= 500:
+            logger.warning("POST /api/task/stop returned HTTP %s for %s", resp.status_code, instance.game_id)
+            return False
 
         if wait_stopped_sec <= 0:
-            return
+            return True
 
         deadline = time.monotonic() + wait_stopped_sec
         while time.monotonic() < deadline:
@@ -515,12 +541,25 @@ class GameAdapter(ABC):
                 parsed = _safe_json(resp)
                 data = parsed.get("data") if isinstance(parsed, dict) else None
                 if isinstance(data, dict) and not data.get("running", False):
-                    return
+                    return True
+                if resp.status_code >= 500:
+                    return False
                 if resp.status_code >= 400 or not isinstance(data, dict):
-                    return
-            except Exception:
-                return
+                    return True
+            except Exception as err:
+                logger.warning(
+                    "GET /api/task/status during abort failed for %s: %s",
+                    instance.game_id,
+                    format_exception_brief(err),
+                )
+                return False
             await asyncio.sleep(poll_interval)
+        logger.warning(
+            "Timed out waiting %.1fs for %s task to stop after /api/task/stop",
+            wait_stopped_sec,
+            instance.game_id,
+        )
+        return False
 
     @abstractmethod
     async def execute_queued_task(
@@ -541,5 +580,8 @@ class GameAdapter(ABC):
         client: httpx.AsyncClient,
         base_url: str,
         instance: GameInstanceRecord,
-    ) -> None:
-        """Request immediate stop of the currently running task on the game backend."""
+    ) -> bool | None:
+        """Request immediate stop of the currently running task on the game backend.
+
+        Returns False when the backend could not be reached or failed to stop cleanly.
+        """

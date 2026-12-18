@@ -67,10 +67,13 @@ def build_shared_chromium_args(
         "--force-device-scale-factor=1",
         "--force-color-profile=srgb",
         "--webrtc-ip-handling-policy=default",
+        "--enable-unsafe-swiftshader",
         "--lang=zh-CN",
     ]
     if sys.platform != "win32":
         args.extend(["--no-sandbox", "--disable-setuid-sandbox"])
+    if sys.platform.startswith("linux"):
+        args.append("--password-store=basic")
     if headless:
         args.append("--headless=new")
     if mute_audio:
@@ -530,6 +533,8 @@ class BrowserHub:
                                 p._lease = None
                                 p._lease_expires_monotonic = 0.0
                                 p._last_activity_at = now
+                                if p.name == "task" and p._is_process_alive():
+                                    await p.stop_process(reason="task lease expired")
                         if (
                             p._lease is None
                             and p._is_process_alive()
@@ -743,10 +748,15 @@ class BrowserHub:
         self,
         lease_id: str,
         *,
-        stop_browser: bool = False,
+        stop_browser: bool | None = None,
         pool: str | None = None,
     ) -> bool:
-        """Release an active browser lease from the given pool (or whichever pool holds lease_id)."""
+        """Release an active browser lease from the given pool (or whichever pool holds lease_id).
+
+        When ``stop_browser`` is ``None`` (default), releasing a ``task`` pool lease immediately
+        tears down its shared Chromium process so no cloud-game WebRTC stream or RAM can linger,
+        while ``login`` pool keeps its idle-timeout hot-reuse behavior.
+        """
         released: BrowserLease | None = None
         async with self._lock:
             candidates = [self.get_pool(pool)] if pool else list(self._pools.values())
@@ -763,8 +773,11 @@ class BrowserHub:
                         released.game_id,
                         released.account_tag,
                     )
-                    if stop_browser and p._is_process_alive():
-                        await p.stop_process(reason="release_lease stop_browser")
+                    should_stop = (p.name == "task") if stop_browser is None else bool(stop_browser)
+                    if should_stop and p._is_process_alive():
+                        await p.stop_process(
+                            reason="task lease released" if stop_browser is None else "release_lease stop_browser"
+                        )
                     break
         if released is not None:
             await self._notify_lease_released(released)

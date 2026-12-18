@@ -802,6 +802,9 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
             game_id = str(body.get("game_id", "")).strip()
             if not game_id:
                 raise ValueError("game_id is required")
+            raw_timeout = body.get("timeout_sec")
+            if raw_timeout is None:
+                raw_timeout = body.get("timeout_seconds")
             res = runtime.queue_manager.submit_task(
                 game_id=game_id,
                 kind=str(body.get("kind", "run_tasks")),
@@ -810,7 +813,7 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
                 source=str(body.get("source", "api")),
                 requester=body.get("requester") if isinstance(body.get("requester"), dict) else {},
                 priority=int(body["priority"]) if body.get("priority") is not None else None,
-                timeout_sec=int(body["timeout_sec"]) if body.get("timeout_sec") is not None else None,
+                timeout_sec=int(raw_timeout) if raw_timeout is not None else None,
             )
             return JSONResponse(envelope(True, "任务已入队", res), status_code=202)
         except (QueueError, ValueError) as err:

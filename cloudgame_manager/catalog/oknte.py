@@ -287,5 +287,5 @@ class OknteAdapter(GameAdapter):
         client: httpx.AsyncClient,
         base_url: str,
         instance: GameInstanceRecord,
-    ) -> None:
-        await self._abort_http_task(client=client, base_url=base_url, instance=instance)
+    ) -> bool:
+        return await self._abort_http_task(client=client, base_url=base_url, instance=instance)

@@ -352,6 +352,10 @@ class ProcessManager:
         await self.stop(game_id)
         return await self.start(game_id)
 
+    async def restart_game(self, game_id: str) -> dict[str, Any]:
+        """Alias for restart()."""
+        return await self.restart(game_id)
+
     async def ensure_running(self, game_id: str, *, allow_wake: bool = True) -> GameInstanceRecord:
         instance = self.instance_store.get(game_id)
         if instance is None or not instance.installed:
@@ -361,6 +365,15 @@ class ProcessManager:
             if mp.healthy or await self._probe_health(instance):
                 mp.healthy = True
                 return instance
+            if allow_wake and instance.auto_wake:
+                logger.warning(
+                    "Game %s (pid=%d) is alive but failed health check; restarting",
+                    game_id,
+                    mp.process.pid,
+                )
+                await self.restart(game_id)
+                return instance
+            raise ProcessManagerError(f"游戏 {game_id} 进程无响应（健康检查失败）")
         if allow_wake and instance.auto_wake:
             await self.start(game_id)
             return instance

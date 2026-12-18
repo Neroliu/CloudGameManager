@@ -56,20 +56,29 @@ async def test_browser_hub_hot_reuse_switch_and_exclusive_lease(tmp_path: Path):
             await hub.delete_profile("okww", "userA")
 
         await hub.release_lease(lease1.lease_id)
+        # Task pool immediately stops Chromium upon default lease release
+        st_after_release = await hub.get_status()
+        assert st_after_release["running"] is False
+        assert st_after_release["pid"] is None
 
-        # 3. Re-acquiring same (okww, userA) hot-reuses the exact same Chromium PID
+        # 3. Explicit stop_browser=False keeps Chromium alive and hot-reuses the exact same PID
         lease2 = await hub.acquire_lease(game_id="okww", account_tag="userA", purpose="task", mode="cdp")
         st2 = await hub.get_status()
-        assert st2["pid"] == pid1
-        await hub.release_lease(lease2.lease_id)
+        pid2 = st2["pid"]
+        assert pid2 is not None and pid2 != pid1
+        await hub.release_lease(lease2.lease_id, stop_browser=False)
+
+        lease2b = await hub.acquire_lease(game_id="okww", account_tag="userA", purpose="task", mode="cdp")
+        assert (await hub.get_status())["pid"] == pid2
+        await hub.release_lease(lease2b.lease_id, stop_browser=False)
 
         # 4. Switching to (okww, userB) replaces the Chromium process cleanly
         lease3 = await hub.acquire_lease(game_id="okww", account_tag="userB", purpose="login", mode="cdp")
         st3 = await hub.get_status()
         assert st3["running"] is True
         assert st3["active_account_tag"] == "userB"
-        assert st3["pid"] != pid1
-        await hub.release_lease(lease3.lease_id)
+        assert st3["pid"] != pid2
+        await hub.release_lease(lease3.lease_id, stop_browser=False)
 
         # 5. Exclusive mode stops shared Chromium so no two browsers coexist
         lease4 = await hub.acquire_lease(game_id="okww", account_tag="userB", purpose="task", mode="exclusive")
@@ -88,12 +97,12 @@ async def test_browser_hub_hot_reuse_switch_and_exclusive_lease(tmp_path: Path):
         settings.update({"browser_cdp_port": 19444})
         assert hub.cdp_url == "http://127.0.0.1:19444"
 
-        # 8. Viewport / launch fingerprint change invalidates hot-reuse
+        # 8. Viewport / launch fingerprint change invalidates hot-reuse (when kept warm via stop_browser=False)
         lease5 = await hub.acquire_lease(
             game_id="okww", account_tag="userB", purpose="task", mode="cdp", viewport=(1280, 720)
         )
         pid5 = (await hub.get_status())["pid"]
-        await hub.release_lease(lease5.lease_id)
+        await hub.release_lease(lease5.lease_id, stop_browser=False)
 
         lease6 = await hub.acquire_lease(
             game_id="okww", account_tag="userB", purpose="task", mode="cdp", viewport=(1920, 1080)
@@ -127,6 +136,7 @@ def test_browser_hub_chromium_args_and_target_selection(tmp_path: Path):
     assert "--force-device-scale-factor=1" in args
     assert "--force-color-profile=srgb" in args
     assert "--webrtc-ip-handling-policy=default" in args
+    assert "--enable-unsafe-swiftshader" in args
 
     # Prefer non-about:blank page target for screenshot
     targets = [
@@ -175,23 +185,36 @@ async def test_browser_hub_dual_pools_and_cross_pool_profile_safety(tmp_path: Pa
 
         # 2. Cross-pool active-lease conflict: cannot acquire SAME profile in sibling pool while leased
         await hub.release_lease(login_lease.lease_id, pool="login")
+        # Login pool keeps idle Chromium warm for hot-reuse until idle timeout or profile switch
+        assert (await hub.get_status())["pools"]["login"]["running"] is True
         with pytest.raises(BrowserBusyError):
             await hub.acquire_lease(game_id="okww", account_tag="userA", purpose="login", pool="login")
 
-        # 3. Cross-pool IDLE sibling stop: release task lease (keeping task Chromium idle on userA),
-        #    then login pool acquires userA -> task pool's idle Chromium is stopped cleanly first!
+        # 3. Releasing task lease immediately tears down task Chromium; login pool can then acquire userA cleanly
         await hub.release_lease(task_lease.lease_id, pool="task")
-        assert (await hub.get_status())["pools"]["task"]["running"] is True
+        assert (await hub.get_status())["pools"]["task"]["running"] is False
         login_lease_a = await hub.acquire_lease(game_id="okww", account_tag="userA", purpose="login", pool="login")
         st_after = await hub.get_status()
         assert st_after["pools"]["task"]["running"] is False
         assert st_after["pools"]["login"]["running"] is True
         assert st_after["pools"]["login"]["active_account_tag"] == "userA"
 
-        # 4. delete_profile checks BOTH pools (refuses while leased in login pool)
+        # 4. Cross-pool IDLE sibling stop: release login lease (stays warm on userA), then task acquires userA ->
+        #    idle login Chromium is stopped cleanly before task pool opens userA!
+        await hub.release_lease(login_lease_a.lease_id, pool="login")
+        assert (await hub.get_status())["pools"]["login"]["running"] is True
+        task_lease_a = await hub.acquire_lease(game_id="okww", account_tag="userA", purpose="task", pool="task")
+        st_swap = await hub.get_status()
+        assert st_swap["pools"]["login"]["running"] is False
+        assert st_swap["pools"]["task"]["running"] is True
+        await hub.release_lease(task_lease_a.lease_id, pool="task")
+        assert (await hub.get_status())["pools"]["task"]["running"] is False
+
+        # 5. delete_profile checks BOTH pools (refuses while leased in login pool)
+        login_lease_a2 = await hub.acquire_lease(game_id="okww", account_tag="userA", purpose="login", pool="login")
         with pytest.raises(BrowserBusyError):
             await hub.delete_profile("okww", "userA")
-        await hub.release_lease(login_lease_a.lease_id, pool="login")
+        await hub.release_lease(login_lease_a2.lease_id, pool="login")
         assert await hub.delete_profile("okww", "userA") is True
         assert (await hub.get_status())["pools"]["login"]["running"] is False
     finally:
