@@ -8,6 +8,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import textwrap
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -66,53 +67,337 @@ def _has_dotnet10_sdk(dotnet_bin: str) -> bool:
 
 def _build_release_download_script(url: str, dest_dir: Path) -> str:
     """Inline Python snippet downloading, verifying, and atomically swapping the BGI Headless archive."""
-    return (
-        "import os, shutil, tarfile, tempfile, urllib.request\n"
+    header = (
+        "import http.client, os, re, shutil, tarfile, tempfile, time, urllib.error, urllib.request, zlib\n"
         f"url = {url!r}\n"
         f"dest = {str(dest_dir)!r}\n"
-        "parent = os.path.dirname(os.path.abspath(dest))\n"
-        "os.makedirs(parent, exist_ok=True)\n"
-        "tmp = tempfile.NamedTemporaryFile(suffix='.tar.gz', delete=False)\n"
-        "tmp_path = tmp.name\n"
-        "tmp.close()\n"
-        "staging = tempfile.mkdtemp(prefix='.bgi-bin-staging-', dir=parent)\n"
-        "backup = dest + '.bak.' + str(os.getpid())\n"
-        "swapped = False\n"
-        "try:\n"
-        "    print(f'Downloading BetterGI Headless release: {url}', flush=True)\n"
-        "    req = urllib.request.Request(url, headers={'User-Agent': 'CloudGameManager'})\n"
-        "    with urllib.request.urlopen(req, timeout=300) as r, open(tmp_path, 'wb') as f:\n"
-        "        shutil.copyfileobj(r, f)\n"
-        "    print('Extracting BetterGI Headless archive...', flush=True)\n"
-        "    with tarfile.open(tmp_path, 'r:gz') as tf:\n"
-        "        if hasattr(tarfile, 'data_filter'):\n"
-        "            tf.extractall(staging, filter='data')\n"
-        "        else:\n"
-        "            tf.extractall(staging)\n"
-        "    exe = os.path.join(staging, 'BetterGI.Headless')\n"
-        "    dll = os.path.join(staging, 'BetterGI.Headless.dll')\n"
-        "    if not os.path.isfile(exe) and not os.path.isfile(dll):\n"
-        "        raise RuntimeError('BetterGI release archive missing BetterGI.Headless executable')\n"
-        "    if os.path.isfile(exe):\n"
-        "        os.chmod(exe, 0o755)\n"
-        "    if os.path.exists(dest):\n"
-        "        os.replace(dest, backup)\n"
-        "    try:\n"
-        "        os.replace(staging, dest)\n"
-        "        swapped = True\n"
-        "    except Exception:\n"
-        "        if os.path.exists(backup) and not os.path.exists(dest):\n"
-        "            os.replace(backup, dest)\n"
-        "        raise\n"
-        "    if os.path.exists(backup):\n"
-        "        shutil.rmtree(backup, ignore_errors=True)\n"
-        "    print(f'BetterGI Headless ready at {dest}', flush=True)\n"
-        "finally:\n"
-        "    if os.path.exists(tmp_path):\n"
-        "        os.unlink(tmp_path)\n"
-        "    if not swapped and os.path.exists(staging):\n"
-        "        shutil.rmtree(staging, ignore_errors=True)\n"
     )
+    body = textwrap.dedent(
+        r"""
+        dest = os.path.abspath(dest)
+        parent = os.path.dirname(dest)
+        os.makedirs(parent, exist_ok=True)
+        tmp = tempfile.NamedTemporaryFile(prefix='.bgi-download-', suffix='.tar.gz', dir=parent, delete=False)
+        tmp_path = tmp.name
+        tmp.close()
+        staging = tempfile.mkdtemp(prefix='.bgi-bin-staging-', dir=parent)
+        backup = dest + '.bak.' + str(os.getpid())
+        swapped = False
+        max_attempts = 6
+        chunk_size = 1024 * 1024
+        report_step = 50 * 1024 * 1024
+        try:
+            retry_delay_base = max(0.0, float(os.environ.get('BGI_DOWNLOAD_RETRY_DELAY', '2') or '2'))
+        except ValueError:
+            retry_delay_base = 2.0
+
+        def _sleep_backoff(attempt_idx):
+            delay = min(retry_delay_base * attempt_idx, 10.0)
+            if delay > 0:
+                time.sleep(delay)
+
+        def _reset_file():
+            with open(tmp_path, 'wb'):
+                pass
+
+        def _download_archive(force_fresh=False):
+            if force_fresh:
+                _reset_file()
+            expected_total = None
+            last_error = 'unknown download error'
+            is_http = url.lower().startswith(('http://', 'https://'))
+            for attempt in range(1, max_attempts + 1):
+                downloaded = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
+                requested_range = is_http and downloaded > 0
+                headers = {'User-Agent': 'CloudGameManager', 'Accept-Encoding': 'identity'}
+                if force_fresh:
+                    headers['Cache-Control'] = 'no-cache'
+                if requested_range:
+                    headers['Range'] = f'bytes={downloaded}-'
+                    print(
+                        f'Resuming BetterGI Headless download (attempt {attempt}/{max_attempts}, '
+                        f'offset={downloaded / 1048576:.2f} MB)...',
+                        flush=True,
+                    )
+                elif attempt == 1:
+                    print(f'Downloading BetterGI Headless release: {url}', flush=True)
+                else:
+                    print(
+                        f'Retrying BetterGI Headless download from start (attempt {attempt}/{max_attempts})...',
+                        flush=True,
+                    )
+
+                req = urllib.request.Request(url, headers=headers)
+                try:
+                    with urllib.request.urlopen(req, timeout=60) as r:
+                        status = getattr(r, 'status', None)
+                        if status is None:
+                            status = 200
+                        cr_header = (r.headers.get('Content-Range') or '').strip()
+                        cl_header = (r.headers.get('Content-Length') or '').strip()
+
+                        if status == 206:
+                            m = re.match(r'^bytes\s+(\d+)-(\d+)/(\d+|\*)$', cr_header, re.IGNORECASE)
+                            if not m:
+                                _reset_file()
+                                expected_total = None
+                                raise OSError(f'Invalid Content-Range header on 206 response: {cr_header!r}')
+                            range_start = int(m.group(1))
+                            total_str = m.group(3)
+                            if range_start != downloaded:
+                                _reset_file()
+                                expected_total = None
+                                raise OSError(
+                                    f'Range start mismatch: requested {downloaded}, server returned {range_start}'
+                                )
+                            if total_str.isdigit():
+                                total_val = int(total_str)
+                                if expected_total is not None and total_val != expected_total:
+                                    _reset_file()
+                                    expected_total = None
+                                    raise OSError(
+                                        f'Remote archive size changed: expected {expected_total}, got {total_val}'
+                                    )
+                                expected_total = total_val
+                            elif expected_total is None and cl_header.isdigit():
+                                expected_total = range_start + int(cl_header)
+                            open_mode = 'ab'
+                        elif status == 200:
+                            if requested_range:
+                                print(
+                                    'Server returned 200 OK (no Range support); restarting download from byte 0',
+                                    flush=True,
+                                )
+                            downloaded = 0
+                            expected_total = int(cl_header) if cl_header.isdigit() else None
+                            open_mode = 'wb'
+                        else:
+                            raise OSError(f'Unexpected HTTP status {status}')
+
+                        last_reported_bytes = downloaded
+                        last_reported_pct = int(downloaded * 100 // expected_total) if expected_total else -1
+                        read_chunk = getattr(r, 'read1', r.read)
+                        with open(tmp_path, open_mode) as f:
+                            while True:
+                                try:
+                                    chunk = read_chunk(chunk_size)
+                                except http.client.IncompleteRead as inc:
+                                    if inc.partial:
+                                        f.write(inc.partial)
+                                        downloaded += len(inc.partial)
+                                    raise
+                                if not chunk:
+                                    break
+                                f.write(chunk)
+                                downloaded += len(chunk)
+                                if expected_total:
+                                    pct = int(downloaded * 100 // expected_total)
+                                    if (downloaded - last_reported_bytes) >= report_step or (pct - last_reported_pct) >= 10:
+                                        print(
+                                            f'Downloading BetterGI Headless: {downloaded / 1048576:.1f} / '
+                                            f'{expected_total / 1048576:.1f} MB ({pct}%)',
+                                            flush=True,
+                                        )
+                                        last_reported_bytes = downloaded
+                                        last_reported_pct = pct
+                                elif (downloaded - last_reported_bytes) >= report_step:
+                                    print(
+                                        f'Downloading BetterGI Headless: {downloaded / 1048576:.1f} MB',
+                                        flush=True,
+                                    )
+                                    last_reported_bytes = downloaded
+                except urllib.error.HTTPError as err:
+                    if err.code == 416:
+                        cr = (err.headers.get('Content-Range') or '').strip() if err.headers else ''
+                        m = re.match(r'^bytes\s+\*/(\d+)$', cr, re.IGNORECASE)
+                        if m and expected_total is None:
+                            expected_total = int(m.group(1))
+                        downloaded = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
+                        if expected_total is not None and downloaded == expected_total and downloaded > 0:
+                            print(
+                                f'Downloaded BetterGI Headless archive: {downloaded / 1048576:.2f} MB ({downloaded} bytes)',
+                                flush=True,
+                            )
+                            return
+                        _reset_file()
+                        expected_total = None
+                        last_error = f'HTTP 416 Range Not Satisfiable (Content-Range={cr!r})'
+                        if attempt < max_attempts:
+                            print(
+                                f'Download attempt {attempt}/{max_attempts} got HTTP 416; resetting to byte 0 and retrying...',
+                                flush=True,
+                            )
+                            _sleep_backoff(attempt)
+                            continue
+                        raise RuntimeError(
+                            f'BetterGI release download failed after {max_attempts} attempts: {last_error}'
+                        ) from err
+                    if err.code in (408, 429, 500, 502, 503, 504):
+                        last_error = f'HTTP {err.code} {err.reason}'
+                        if attempt < max_attempts:
+                            print(
+                                f'Download attempt {attempt}/{max_attempts} failed ({last_error}), retrying...',
+                                flush=True,
+                            )
+                            _sleep_backoff(attempt)
+                            continue
+                        raise RuntimeError(
+                            f'BetterGI release download failed after {max_attempts} attempts: {last_error}'
+                        ) from err
+                    raise
+                except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as err:
+                    downloaded = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
+                    exp_desc = (
+                        f'{expected_total / 1048576:.2f} MB ({expected_total} bytes)'
+                        if expected_total is not None
+                        else 'unknown size'
+                    )
+                    last_error = (
+                        f'{type(err).__name__}: {err} '
+                        f'(received {downloaded} bytes, expected {exp_desc})'
+                    )
+                    if attempt < max_attempts:
+                        print(
+                            f'Download attempt {attempt}/{max_attempts} interrupted '
+                            f'({downloaded / 1048576:.2f} MB / {exp_desc}): {err}; resuming...',
+                            flush=True,
+                        )
+                        _sleep_backoff(attempt)
+                        continue
+                    raise RuntimeError(
+                        f'BetterGI release download failed after {max_attempts} attempts: {last_error}'
+                    ) from err
+
+                downloaded = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
+                if expected_total is not None:
+                    if expected_total == 0:
+                        last_error = 'empty download response (Content-Length: 0)'
+                        if attempt < max_attempts:
+                            print(
+                                f'Download attempt {attempt}/{max_attempts} returned Content-Length: 0, retrying...',
+                                flush=True,
+                            )
+                            _sleep_backoff(attempt)
+                            continue
+                        raise RuntimeError(
+                            f'BetterGI release download failed after {max_attempts} attempts: {last_error}'
+                        )
+                    if downloaded == expected_total:
+                        print(
+                            f'Downloaded BetterGI Headless archive: {downloaded / 1048576:.2f} MB ({downloaded} bytes)',
+                            flush=True,
+                        )
+                        return
+                    if downloaded > expected_total:
+                        last_error = (
+                            f'received {downloaded} bytes, expected {expected_total} bytes (oversized stream)'
+                        )
+                        _reset_file()
+                        expected_total = None
+                        if attempt < max_attempts:
+                            print(
+                                f'Download attempt {attempt}/{max_attempts} oversized ({last_error}); restarting...',
+                                flush=True,
+                            )
+                            _sleep_backoff(attempt)
+                            continue
+                        raise RuntimeError(
+                            f'BetterGI release download failed after {max_attempts} attempts: {last_error}'
+                        )
+                    last_error = (
+                        f'incomplete stream: received {downloaded} / {expected_total} bytes '
+                        f'({downloaded / 1048576:.2f} / {expected_total / 1048576:.2f} MB)'
+                    )
+                    if attempt < max_attempts:
+                        print(
+                            f'Download attempt {attempt}/{max_attempts} incomplete: '
+                            f'{downloaded / 1048576:.2f} / {expected_total / 1048576:.2f} MB '
+                            f'({downloaded}/{expected_total} bytes), resuming...',
+                            flush=True,
+                        )
+                        _sleep_backoff(attempt)
+                        continue
+                    raise RuntimeError(
+                        f'BetterGI release download failed after {max_attempts} attempts: {last_error}'
+                    )
+
+                if downloaded > 0:
+                    print(
+                        f'Downloaded BetterGI Headless archive: {downloaded / 1048576:.2f} MB ({downloaded} bytes)',
+                        flush=True,
+                    )
+                    return
+                last_error = 'empty download response (received 0 bytes)'
+                if attempt < max_attempts:
+                    print(
+                        f'Download attempt {attempt}/{max_attempts} returned 0 bytes, retrying...',
+                        flush=True,
+                    )
+                    _sleep_backoff(attempt)
+                    continue
+                raise RuntimeError(
+                    f'BetterGI release download failed after {max_attempts} attempts: {last_error}'
+                )
+
+        try:
+            for extract_attempt in (1, 2):
+                _download_archive(force_fresh=(extract_attempt > 1))
+                print('Extracting BetterGI Headless archive...', flush=True)
+                try:
+                    with tarfile.open(tmp_path, 'r:gz') as tf:
+                        if hasattr(tarfile, 'data_filter'):
+                            tf.extractall(staging, filter='data')
+                        else:
+                            tf.extractall(staging)
+                    break
+                except (EOFError, tarfile.TarError, zlib.error) as err:
+                    if extract_attempt == 1:
+                        print(
+                            f'Archive extraction failed ({type(err).__name__}: {err}); '
+                            f're-downloading archive from scratch...',
+                            flush=True,
+                        )
+                        if os.path.exists(staging):
+                            shutil.rmtree(staging, ignore_errors=True)
+                        staging = tempfile.mkdtemp(prefix='.bgi-bin-staging-', dir=parent)
+                        _reset_file()
+                        _sleep_backoff(1)
+                        continue
+                    raise RuntimeError(
+                        f'BetterGI release archive extraction failed after re-download ({type(err).__name__}: {err})'
+                    ) from err
+
+            exe = os.path.join(staging, 'BetterGI.Headless')
+            dll = os.path.join(staging, 'BetterGI.Headless.dll')
+            if not os.path.isfile(exe) and not os.path.isfile(dll):
+                raise RuntimeError('BetterGI release archive missing BetterGI.Headless executable')
+            if os.path.isfile(exe):
+                os.chmod(exe, 0o755)
+            if os.path.exists(backup):
+                shutil.rmtree(backup, ignore_errors=True)
+            if os.path.exists(dest):
+                os.replace(dest, backup)
+            try:
+                os.replace(staging, dest)
+                swapped = True
+            except Exception:
+                if os.path.exists(backup) and not os.path.exists(dest):
+                    os.replace(backup, dest)
+                raise
+            if os.path.exists(backup):
+                shutil.rmtree(backup, ignore_errors=True)
+            print(f'BetterGI Headless ready at {dest}', flush=True)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            if not swapped and os.path.exists(staging):
+                shutil.rmtree(staging, ignore_errors=True)
+        """
+    ).lstrip("\n")
+    return header + body
 
 
 class BgiAdapter(GameAdapter):

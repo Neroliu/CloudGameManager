@@ -387,3 +387,292 @@ async def test_bgi_reinstall_and_uninstall_clean_bin_dir(tmp_path: Path):
     assert u_res.status == "succeeded", u_res.error
     assert not (game_dir / "bin").exists()
     assert user_file.is_file()
+
+
+def _build_dummy_bgi_archive(tmp_path: Path, payload_size: int = 256 * 1024) -> bytes:
+    """Create a real .tar.gz containing BetterGI.Headless + incompressible payload bytes."""
+    import io
+    import os
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        exe_data = b"#!/bin/sh\necho bgi-ok\n"
+        exe_info = tarfile.TarInfo("BetterGI.Headless")
+        exe_info.size = len(exe_data)
+        exe_info.mode = 0o755
+        tf.addfile(exe_info, io.BytesIO(exe_data))
+
+        blob = os.urandom(payload_size)
+        blob_info = tarfile.TarInfo("payload.bin")
+        blob_info.size = len(blob)
+        tf.addfile(blob_info, io.BytesIO(blob))
+    return buf.getvalue()
+
+
+def _start_local_server(handler_cls):
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def test_bgi_download_resumes_206_and_uses_dest_parent_not_tmp(tmp_path: Path):
+    import os
+    import re
+    import subprocess
+    import sys
+    from http.server import BaseHTTPRequestHandler
+
+    from cloudgame_manager.catalog.bgi import _build_release_download_script
+
+    archive_bytes = _build_dummy_bgi_archive(tmp_path)
+    total = len(archive_bytes)
+    cut_point = total // 2
+    dest_dir = tmp_path / "games" / "bgi" / "bin"
+    dest_parent = dest_dir.parent
+    isolated_tmp = tmp_path / "isolated_tmp"
+    isolated_tmp.mkdir()
+
+    seen_ranges: list[str | None] = []
+    observed_temp_files_in_parent: list[str] = []
+    observed_temp_files_in_tmpdir: list[str] = []
+
+    class TruncateThenResumeHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            self.close_connection = True
+            rng = self.headers.get("Range")
+            seen_ranges.append(rng)
+            if dest_parent.exists():
+                observed_temp_files_in_parent.extend(
+                    p.name for p in dest_parent.iterdir() if p.name.startswith(".bgi-download-")
+                )
+            observed_temp_files_in_tmpdir.extend(p.name for p in isolated_tmp.iterdir())
+
+            if len(seen_ranges) == 1:
+                # Attempt 1: send 200 OK with full Content-Length, but drop connection halfway
+                self.send_response(200)
+                self.send_header("Content-Length", str(total))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(archive_bytes[:cut_point])
+                self.wfile.flush()
+                return
+
+            # Attempt 2: honor Range header with 206 Partial Content
+            m = re.match(r"^bytes=(\d+)-$", rng or "")
+            assert m is not None, f"expected Range header, got {rng!r}"
+            start = int(m.group(1))
+            rest = archive_bytes[start:]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{total - 1}/{total}")
+            self.send_header("Content-Length", str(len(rest)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(rest)
+            self.wfile.flush()
+
+    server, thread = _start_local_server(TruncateThenResumeHandler)
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/bgi-headless-linux-x64.tar.gz"
+        script = _build_release_download_script(url, dest_dir)
+        env = dict(os.environ)
+        env["BGI_DOWNLOAD_RETRY_DELAY"] = "0"
+        env["TMPDIR"] = str(isolated_tmp)
+        env["TEMP"] = str(isolated_tmp)
+        env["TMP"] = str(isolated_tmp)
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, check=True)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert seen_ranges == [None, f"bytes={cut_point}-"]
+    assert observed_temp_files_in_parent, "expected .bgi-download-*.tar.gz inside dest_dir.parent"
+    assert observed_temp_files_in_tmpdir == [], f"temp archive leaked into TMPDIR: {observed_temp_files_in_tmpdir}"
+    assert "incomplete" in proc.stdout.lower()
+    assert "BetterGI Headless ready" in proc.stdout
+    assert (dest_dir / "BetterGI.Headless").is_file()
+    assert (dest_dir / "payload.bin").is_file()
+    # Temp archive and staging directory cleaned up after success
+    leftovers = [p.name for p in dest_parent.iterdir() if p.name.startswith(".bgi-")]
+    assert leftovers == []
+
+
+def test_bgi_download_restarts_cleanly_on_200_without_range_support(tmp_path: Path):
+    import os
+    import subprocess
+    import sys
+    from http.server import BaseHTTPRequestHandler
+
+    from cloudgame_manager.catalog.bgi import _build_release_download_script
+
+    archive_bytes = _build_dummy_bgi_archive(tmp_path)
+    total = len(archive_bytes)
+    cut_point = total // 3
+    dest_dir = tmp_path / "games" / "bgi" / "bin"
+    seen_ranges: list[str | None] = []
+
+    class NoRangeServerHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            self.close_connection = True
+            seen_ranges.append(self.headers.get("Range"))
+            self.send_response(200)
+            self.send_header("Content-Length", str(total))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if len(seen_ranges) == 1:
+                self.wfile.write(archive_bytes[:cut_point])
+            else:
+                # Server ignores Range and sends full 200 OK payload
+                self.wfile.write(archive_bytes)
+            self.wfile.flush()
+
+    server, thread = _start_local_server(NoRangeServerHandler)
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/bgi-headless-linux-x64.tar.gz"
+        script = _build_release_download_script(url, dest_dir)
+        env = dict(os.environ)
+        env["BGI_DOWNLOAD_RETRY_DELAY"] = "0"
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, check=True)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert seen_ranges == [None, f"bytes={cut_point}-"]
+    assert "200 OK" in proc.stdout
+    assert "BetterGI Headless ready" in proc.stdout
+    assert (dest_dir / "BetterGI.Headless").is_file()
+    assert (dest_dir / "payload.bin").is_file()
+
+
+def test_bgi_download_permanently_truncated_preserves_existing_dest_and_cleans_up(tmp_path: Path):
+    import os
+    import subprocess
+    import sys
+    from http.server import BaseHTTPRequestHandler
+
+    from cloudgame_manager.catalog.bgi import _build_release_download_script
+
+    archive_bytes = _build_dummy_bgi_archive(tmp_path)
+    total = len(archive_bytes)
+    cut_point = total // 4
+    dest_dir = tmp_path / "games" / "bgi" / "bin"
+    dest_dir.mkdir(parents=True)
+    existing_marker = dest_dir / "BetterGI.Headless"
+    existing_marker.write_text("existing-good-version", encoding="utf-8")
+
+    attempts = 0
+
+    class AlwaysTruncatedHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            nonlocal attempts
+            self.close_connection = True
+            attempts += 1
+            rng = self.headers.get("Range")
+            if rng:
+                # Claim 206 for the rest, then immediately drop connection with 0 bytes
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {cut_point}-{total - 1}/{total}")
+                self.send_header("Content-Length", str(total - cut_point))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.flush()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(total))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(archive_bytes[:cut_point])
+            self.wfile.flush()
+
+    server, thread = _start_local_server(AlwaysTruncatedHandler)
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/bgi-headless-linux-x64.tar.gz"
+        script = _build_release_download_script(url, dest_dir)
+        env = dict(os.environ)
+        env["BGI_DOWNLOAD_RETRY_DELAY"] = "0"
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, check=False)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert proc.returncode != 0
+    assert attempts == 6
+    combined = proc.stdout + "\n" + proc.stderr
+    assert str(cut_point) in combined
+    assert str(total) in combined
+    # Existing dest_dir stays completely untouched
+    assert existing_marker.read_text(encoding="utf-8") == "existing-good-version"
+    # Temp download file and staging directory cleaned up
+    leftovers = [p.name for p in dest_dir.parent.iterdir() if p.name.startswith(".bgi-")]
+    assert leftovers == []
+
+
+def test_bgi_download_retries_from_scratch_on_corrupted_stream_without_content_length(tmp_path: Path):
+    import os
+    import subprocess
+    import sys
+    from http.server import BaseHTTPRequestHandler
+
+    from cloudgame_manager.catalog.bgi import _build_release_download_script
+
+    archive_bytes = _build_dummy_bgi_archive(tmp_path)
+    cut_point = len(archive_bytes) // 2
+    dest_dir = tmp_path / "games" / "bgi" / "bin"
+    attempts = 0
+
+    class ProxyNoLengthCorruptOnceHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            nonlocal attempts
+            attempts += 1
+            self.send_response(200)
+            # Intentionally omit Content-Length (simulating proxy stripping header)
+            self.end_headers()
+            if attempts == 1:
+                self.wfile.write(archive_bytes[:cut_point])
+            else:
+                self.wfile.write(archive_bytes)
+            self.wfile.flush()
+
+    server, thread = _start_local_server(ProxyNoLengthCorruptOnceHandler)
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/bgi-headless-linux-x64.tar.gz"
+        script = _build_release_download_script(url, dest_dir)
+        env = dict(os.environ)
+        env["BGI_DOWNLOAD_RETRY_DELAY"] = "0"
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, check=True)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert attempts == 2
+    assert "re-downloading archive from scratch" in proc.stdout
+    assert "BetterGI Headless ready" in proc.stdout
+    assert (dest_dir / "BetterGI.Headless").is_file()

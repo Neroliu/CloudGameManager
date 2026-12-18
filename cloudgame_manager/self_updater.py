@@ -12,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import uuid
+import zlib
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
@@ -542,20 +543,165 @@ class SelfUpdater:
         proxy = settings.https_proxy or settings.http_proxy or None
         self._emit_job_log(job, f"下载预构建 WebUI 资源包: {effective_url}")
 
-        tmp_fd, tmp_name = tempfile.mkstemp(suffix=".tar.gz")
+        target_static_dir = target_static_dir.resolve()
+        parent = target_static_dir.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".webui-download-", suffix=".tar.gz", dir=str(parent))
         os.close(tmp_fd)
         tmp_path = Path(tmp_name)
+
+        max_attempts = 4
         try:
+            retry_delay_base = max(0.0, float(os.environ.get("CGM_WEBUI_DOWNLOAD_RETRY_DELAY", "1.5") or "1.5"))
+        except ValueError:
+            retry_delay_base = 1.5
+
+        def _reset_tmp() -> None:
+            tmp_path.write_bytes(b"")
+
+        async def _download_with_resume(*, force_fresh: bool = False) -> None:
+            if force_fresh:
+                _reset_tmp()
+            expected_total: int | None = None
+            last_error = "unknown download error"
             async with httpx.AsyncClient(timeout=120.0, follow_redirects=True, proxy=proxy) as client:
-                async with client.stream(
-                    "GET", effective_url, headers={"User-Agent": "CloudGameManager"}
-                ) as resp:
-                    if resp.status_code >= 400:
-                        raise SelfUpdateError(f"下载 WebUI 资源包失败 (HTTP {resp.status_code})")
-                    with tmp_path.open("wb") as f:
-                        async for chunk in resp.aiter_bytes():
-                            f.write(chunk)
-            safe_extract_tar_gz(tmp_path, target_static_dir)
+                for attempt in range(1, max_attempts + 1):
+                    downloaded = tmp_path.stat().st_size if tmp_path.exists() else 0
+                    headers = {"User-Agent": "CloudGameManager", "Accept-Encoding": "identity"}
+                    if force_fresh:
+                        headers["Cache-Control"] = "no-cache"
+                    requested_range = downloaded > 0
+                    if requested_range:
+                        headers["Range"] = f"bytes={downloaded}-"
+
+                    try:
+                        async with client.stream("GET", effective_url, headers=headers) as resp:
+                            status = resp.status_code
+                            cr_header = (resp.headers.get("content-range") or "").strip()
+                            cl_header = (resp.headers.get("content-length") or "").strip()
+
+                            if status == 416:
+                                m_416 = re.match(r"^bytes\s+\*/(\d+)$", cr_header, re.IGNORECASE)
+                                if m_416 and expected_total is None:
+                                    expected_total = int(m_416.group(1))
+                                if expected_total is not None and downloaded == expected_total and downloaded > 0:
+                                    return
+                                _reset_tmp()
+                                expected_total = None
+                                last_error = f"HTTP 416 Range Not Satisfiable (Content-Range={cr_header!r})"
+                                if attempt < max_attempts:
+                                    self._emit_job_log(
+                                        job,
+                                        f"WebUI 下载第 {attempt}/{max_attempts} 次收到 HTTP 416，重置并重试...",
+                                        level="WARNING",
+                                    )
+                                    await asyncio.sleep(min(retry_delay_base * attempt, 6.0))
+                                    continue
+                                raise SelfUpdateError(f"下载 WebUI 资源包失败: {last_error}")
+
+                            if status in (408, 429, 500, 502, 503, 504):
+                                last_error = f"HTTP {status}"
+                                if attempt < max_attempts:
+                                    self._emit_job_log(
+                                        job,
+                                        f"WebUI 下载第 {attempt}/{max_attempts} 次失败 ({last_error})，准备重试...",
+                                        level="WARNING",
+                                    )
+                                    await asyncio.sleep(min(retry_delay_base * attempt, 6.0))
+                                    continue
+                                raise SelfUpdateError(f"下载 WebUI 资源包失败 ({last_error})")
+
+                            if status >= 400:
+                                raise SelfUpdateError(f"下载 WebUI 资源包失败 (HTTP {status})")
+
+                            if status == 206:
+                                m_206 = re.match(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", cr_header, re.IGNORECASE)
+                                if not m_206 or int(m_206.group(1)) != downloaded:
+                                    _reset_tmp()
+                                    expected_total = None
+                                    raise OSError(f"无效的 206 Content-Range 响应头: {cr_header!r}")
+                                total_str = m_206.group(3)
+                                if total_str.isdigit():
+                                    total_val = int(total_str)
+                                    if expected_total is not None and total_val != expected_total:
+                                        _reset_tmp()
+                                        expected_total = None
+                                        raise OSError(f"远端文件大小变化: {expected_total} -> {total_val}")
+                                    expected_total = total_val
+                                elif expected_total is None and cl_header.isdigit():
+                                    expected_total = downloaded + int(cl_header)
+                                open_mode = "ab"
+                            elif status == 200:
+                                downloaded = 0
+                                expected_total = int(cl_header) if cl_header.isdigit() else None
+                                open_mode = "wb"
+                            else:
+                                raise SelfUpdateError(f"下载 WebUI 资源包收到异常状态码 (HTTP {status})")
+
+                            with tmp_path.open(open_mode) as f:
+                                async for chunk in resp.aiter_bytes():
+                                    f.write(chunk)
+                    except SelfUpdateError:
+                        raise
+                    except (httpx.HTTPError, OSError) as err:
+                        downloaded = tmp_path.stat().st_size if tmp_path.exists() else 0
+                        last_error = f"{type(err).__name__}: {err} (received {downloaded} bytes)"
+                        if attempt < max_attempts:
+                            self._emit_job_log(
+                                job,
+                                f"WebUI 下载第 {attempt}/{max_attempts} 次中断 ({last_error})，断点续传中...",
+                                level="WARNING",
+                            )
+                            await asyncio.sleep(min(retry_delay_base * attempt, 6.0))
+                            continue
+                        raise SelfUpdateError(f"下载 WebUI 资源包失败: {last_error}") from err
+
+                    downloaded = tmp_path.stat().st_size if tmp_path.exists() else 0
+                    if expected_total is not None:
+                        if expected_total == 0:
+                            last_error = "empty response (Content-Length: 0)"
+                        elif downloaded == expected_total:
+                            return
+                        elif downloaded > expected_total:
+                            last_error = f"received {downloaded} bytes, expected {expected_total} bytes"
+                            _reset_tmp()
+                            expected_total = None
+                        else:
+                            last_error = f"truncated stream: received {downloaded} / {expected_total} bytes"
+                        if attempt < max_attempts:
+                            self._emit_job_log(
+                                job,
+                                f"WebUI 下载第 {attempt}/{max_attempts} 次不完整 ({last_error})，续传重试...",
+                                level="WARNING",
+                            )
+                            await asyncio.sleep(min(retry_delay_base * attempt, 6.0))
+                            continue
+                        raise SelfUpdateError(f"下载 WebUI 资源包不完整: {last_error}")
+
+                    if downloaded > 0:
+                        return
+                    last_error = "empty response (0 bytes)"
+                    if attempt < max_attempts:
+                        await asyncio.sleep(min(retry_delay_base * attempt, 6.0))
+                        continue
+                    raise SelfUpdateError(f"下载 WebUI 资源包失败: {last_error}")
+
+        try:
+            for extract_attempt in (1, 2):
+                await _download_with_resume(force_fresh=(extract_attempt > 1))
+                try:
+                    safe_extract_tar_gz(tmp_path, target_static_dir)
+                    break
+                except (EOFError, tarfile.TarError, zlib.error) as err:
+                    if extract_attempt == 1:
+                        self._emit_job_log(
+                            job,
+                            f"WebUI 压缩包解压失败 ({type(err).__name__}: {err})，正在重新完整下载...",
+                            level="WARNING",
+                        )
+                        _reset_tmp()
+                        continue
+                    raise
             self._emit_job_log(job, f"预构建 WebUI 已安全解压至 {target_static_dir}")
             return True
         except Exception as err:

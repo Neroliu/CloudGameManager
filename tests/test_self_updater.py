@@ -364,3 +364,93 @@ async def test_daily_scheduler_persists_check_date_and_skips_rolled_back_sha(tmp
         assert applied2 == ["applied"]
     finally:
         lm.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_webui_download_verifies_content_length_and_resumes_206(tmp_path: Path):
+    import os
+    import re
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from cloudgame_manager.models import JobRecord
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        html = b"<html><body>resumed-webui</body></html>"
+        info = tarfile.TarInfo("index.html")
+        info.size = len(html)
+        tf.addfile(info, io.BytesIO(html))
+        blob = os.urandom(64 * 1024)
+        blob_info = tarfile.TarInfo("assets/app.js")
+        blob_info.size = len(blob)
+        tf.addfile(blob_info, io.BytesIO(blob))
+    archive_bytes = buf.getvalue()
+    total = len(archive_bytes)
+    cut_point = total // 2
+    seen_ranges: list[str | None] = []
+
+    class WebuiResumeHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            self.close_connection = True
+            rng = self.headers.get("Range")
+            seen_ranges.append(rng)
+            if len(seen_ranges) == 1:
+                self.send_response(200)
+                self.send_header("Content-Length", str(total))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(archive_bytes[:cut_point])
+                self.wfile.flush()
+                return
+            m = re.match(r"^bytes=(\d+)-$", rng or "")
+            assert m is not None, f"expected Range header, got {rng!r}"
+            start = int(m.group(1))
+            rest = archive_bytes[start:]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{total - 1}/{total}")
+            self.send_header("Content-Length", str(len(rest)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(rest)
+            self.wfile.flush()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), WebuiResumeHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    cfg = ManagerConfig.from_env(data_dir=tmp_path / "data")
+    cfg.ensure_dirs()
+    lm = LogManager(cfg)
+    lm.setup()
+    settings_store = SettingsStore(cfg)
+    settings_store.update(
+        {"self_update_webui_url": f"http://127.0.0.1:{server.server_port}/webui.tar.gz"}
+    )
+    updater = SelfUpdater(cfg, settings_store, lm, app_root=tmp_path / "builtin")
+    job = JobRecord(
+        job_id="webui-dl-1",
+        game_id="cloudgame-manager",
+        action="self_update",
+        log_file=str(cfg.job_logs_dir / "webui-dl-1.log"),
+    )
+    target_static = tmp_path / "overlay" / "static"
+
+    try:
+        with patch.dict("os.environ", {"CGM_WEBUI_DOWNLOAD_RETRY_DELAY": "0"}, clear=False):
+            ok = await updater._download_and_extract_webui(job, target_static)
+        assert ok is True
+        assert seen_ranges == [None, f"bytes={cut_point}-"]
+        assert (target_static / "index.html").read_text(encoding="utf-8") == "<html><body>resumed-webui</body></html>"
+        leftovers = [p.name for p in target_static.parent.iterdir() if p.name.startswith(".webui-")]
+        assert leftovers == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        lm.shutdown()
