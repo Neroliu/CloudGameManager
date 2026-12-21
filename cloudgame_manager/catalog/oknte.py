@@ -37,7 +37,7 @@ class OknteAdapter(GameAdapter):
         id="oknte",
         name="OK-NTE Headless",
         game_name="异环 (Neverness to Everness)",
-        description="异环无头云游戏自动化服务（支持共享 Chromium CDP、《异环云游戏》手机号验证码与人机验证登录、日常一条龙/单任务与 LLM 识图）",
+        description="异环无头云游戏自动化服务（支持共享 Chromium CDP、《异环云游戏》完美通行证官方验证登录、日常一条龙/单任务与 LLM 识图）",
         default_repo_url="https://github.com/Neroliu/ok-nte.git",
         default_branch="main",
         default_port=15077,
