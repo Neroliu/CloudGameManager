@@ -49,7 +49,8 @@ def test_okef_install_launch_and_env(tmp_path: Path):
     assert len(steps_uv) == 2
     assert "requirements.txt" in " ".join(steps_uv[0][1])
     assert "--index-url" in steps_uv[0][1]
-    assert "ok-script==2.0.22" in steps_uv[1][1]
+    assert "ok-script==3.0.18" in steps_uv[1][0]
+    assert "ok-script==3.0.18" in steps_uv[1][1]
     assert "--no-deps" in steps_uv[1][1]
 
     steps_pip = adapter.build_install_commands(
@@ -58,7 +59,9 @@ def test_okef_install_launch_and_env(tmp_path: Path):
         use_uv=False,
     )
     assert "-m" in steps_pip[0][1] and "pip" in steps_pip[0][1]
-    assert "ok-script==2.0.22" in steps_pip[1][1]
+    assert "ok-script==3.0.18" in steps_pip[1][0]
+    assert "ok-script==3.0.18" in steps_pip[1][1]
+    assert "--no-deps" in steps_pip[1][1]
 
     inst = GameInstanceRecord(
         game_id="okef",

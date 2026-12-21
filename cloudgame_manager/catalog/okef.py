@@ -86,7 +86,7 @@ class OkefAdapter(GameAdapter):
                     [uv_bin, "pip", "install", "--python", str(venv_python), *index_args, "-r", str(req_file)],
                 ),
                 (
-                    "安装 ok-script==2.0.22 (无 Windows 依赖)",
+                    "安装 ok-script==3.0.18 (无 Windows 依赖)",
                     [
                         uv_bin,
                         "pip",
@@ -95,7 +95,7 @@ class OkefAdapter(GameAdapter):
                         str(venv_python),
                         "--no-deps",
                         *index_args,
-                        "ok-script==2.0.22",
+                        "ok-script==3.0.18",
                     ],
                 ),
             ]
@@ -106,7 +106,7 @@ class OkefAdapter(GameAdapter):
                     [str(venv_python), "-m", "pip", "install", "--no-cache-dir", *index_args, "-r", str(req_file)],
                 ),
                 (
-                    "安装 ok-script==2.0.22 (无 Windows 依赖)",
+                    "安装 ok-script==3.0.18 (无 Windows 依赖)",
                     [
                         str(venv_python),
                         "-m",
@@ -115,7 +115,7 @@ class OkefAdapter(GameAdapter):
                         "--no-cache-dir",
                         "--no-deps",
                         *index_args,
-                        "ok-script==2.0.22",
+                        "ok-script==3.0.18",
                     ],
                 ),
             ]
