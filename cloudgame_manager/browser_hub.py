@@ -69,6 +69,7 @@ def build_shared_chromium_args(
         "--webrtc-ip-handling-policy=default",
         "--enable-unsafe-swiftshader",
         "--lang=zh-CN",
+        "--accept-lang=zh-CN,zh",
     ]
     if sys.platform != "win32":
         args.extend(["--no-sandbox", "--disable-setuid-sandbox"])
@@ -258,10 +259,16 @@ class _BrowserPool:
             height,
         )
 
+        launch_env = os.environ.copy()
+        launch_env["LANGUAGE"] = "zh_CN:zh"
+        if not launch_env.get("LANG"):
+            launch_env["LANG"] = "C.UTF-8"
+
         kwargs: dict[str, Any] = {
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
             "limit": 1024 * 1024,
+            "env": launch_env,
         }
         if sys.platform != "win32":
             kwargs["start_new_session"] = True

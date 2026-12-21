@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import stat
 import sys
 from pathlib import Path
@@ -137,6 +138,8 @@ def test_browser_hub_chromium_args_and_target_selection(tmp_path: Path):
     assert "--force-color-profile=srgb" in args
     assert "--webrtc-ip-handling-policy=default" in args
     assert "--enable-unsafe-swiftshader" in args
+    assert "--lang=zh-CN" in args
+    assert "--accept-lang=zh-CN,zh" in args
     assert "--headless=new" in args
     assert "--screen-info={1280x720}" in args
 
@@ -254,6 +257,62 @@ async def test_browser_hub_dual_pools_and_cross_pool_profile_safety(tmp_path: Pa
         await hub.release_lease(login_lease_a2.lease_id, pool="login")
         assert await hub.delete_profile("okww", "userA") is True
         assert (await hub.get_status())["pools"]["login"]["running"] is False
+    finally:
+        await hub.shutdown()
+        lm.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_browser_hub_launch_sets_zh_cn_locale_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    out_file = tmp_path / "launch_capture.json"
+    script = tmp_path / "fake_chromium_env.sh"
+    py_snippet = (
+        "import json, os, pathlib, sys, time; "
+        f"p = pathlib.Path({str(out_file)!r}); "
+        "tmp = p.with_suffix('.tmp'); "
+        "tmp.write_text("
+        "json.dumps({'LANGUAGE': os.environ.get('LANGUAGE'), 'LANG': os.environ.get('LANG'), 'argv': sys.argv[1:]}), "
+        "encoding='utf-8'); "
+        "tmp.replace(p); "
+        "time.sleep(60)"
+    )
+    script.write_text(f"#!/bin/sh\nexec {sys.executable} -c \"{py_snippet}\" \"$@\"\n", encoding="utf-8")
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+
+    monkeypatch.delenv("LANGUAGE", raising=False)
+    monkeypatch.delenv("LANG", raising=False)
+
+    cfg = ManagerConfig.from_env(data_dir=tmp_path / "data", browser_path=str(script), browser_cdp_port=19622)
+    cfg.ensure_dirs()
+    lm = LogManager(cfg)
+    lm.setup()
+    settings = SettingsStore(cfg)
+
+    async def fake_probe(_cdp_url: str):
+        if not out_file.is_file():
+            return None
+        return {"Browser": "FakeChrome/130.0"}
+
+    hub = BrowserHub(cfg, settings, lm, cdp_probe=fake_probe)
+    try:
+        lease = await hub.acquire_lease(game_id="bgi", account_tag="acc1", purpose="task", mode="cdp")
+        assert out_file.is_file()
+        captured = json.loads(out_file.read_text(encoding="utf-8"))
+        assert captured["LANGUAGE"] == "zh_CN:zh"
+        assert captured["LANG"] == "C.UTF-8"
+        assert "--lang=zh-CN" in captured["argv"]
+        assert "--accept-lang=zh-CN,zh" in captured["argv"]
+        await hub.release_lease(lease.lease_id)
+
+        # Preserve existing non-empty LANG while still enforcing LANGUAGE=zh_CN:zh
+        out_file.unlink()
+        monkeypatch.setenv("LANG", "en_US.UTF-8")
+        monkeypatch.setenv("LANGUAGE", "en_US:en")
+        lease2 = await hub.acquire_lease(game_id="bgi", account_tag="acc1", purpose="task", mode="cdp")
+        captured2 = json.loads(out_file.read_text(encoding="utf-8"))
+        assert captured2["LANGUAGE"] == "zh_CN:zh"
+        assert captured2["LANG"] == "en_US.UTF-8"
+        await hub.release_lease(lease2.lease_id)
     finally:
         await hub.shutdown()
         lm.shutdown()

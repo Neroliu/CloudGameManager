@@ -23,7 +23,9 @@ ENV PYTHONUNBUFFERED=1 \
     CGM_IN_DOCKER=true \
     CGM_BROWSER_HEADLESS=true \
     CGM_BROWSER_PATH=/usr/local/bin/chromium-container \
-    TZ=Asia/Shanghai
+    TZ=Asia/Shanghai \
+    LANG=C.UTF-8 \
+    LANGUAGE=zh_CN:zh
 
 # Install shared headless Chromium + driver + Git + CJK fonts + OpenCV/ONNX system libraries + tini
 RUN apt-get update && apt-get install -y --no-install-recommends \
