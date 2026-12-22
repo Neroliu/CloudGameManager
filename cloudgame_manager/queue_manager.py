@@ -21,6 +21,7 @@ from cloudgame_manager.catalog.base import (
     format_exception_brief,
 )
 from cloudgame_manager.models import QueuedTask, utc_now_iso
+from cloudgame_manager.native_hub import NativeStreamHub
 from cloudgame_manager.process_manager import ProcessManager
 from cloudgame_manager.storage import InstanceStore, QueueHistoryStore, SettingsStore
 
@@ -57,6 +58,7 @@ class TaskQueueManager:
         history_store: QueueHistoryStore,
         process_manager: ProcessManager,
         browser_hub: BrowserHub,
+        native_hub: NativeStreamHub | None = None,
     ):
         self.catalog = catalog
         self.settings_store = settings_store
@@ -64,6 +66,7 @@ class TaskQueueManager:
         self.history_store = history_store
         self.process_manager = process_manager
         self.browser_hub = browser_hub
+        self.native_hub = native_hub
 
         self._lanes: dict[str, _QueueLane] = {
             "task": _QueueLane(name="task"),
@@ -72,6 +75,8 @@ class TaskQueueManager:
         self._stopping = False
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self.browser_hub.set_lease_released_callback(self._on_browser_lease_released)
+        if self.native_hub is not None:
+            self.native_hub.set_lease_released_callback(self._on_browser_lease_released)
 
     @staticmethod
     def pool_for_kind(kind: str) -> str:
@@ -361,6 +366,9 @@ class TaskQueueManager:
             sib_dir = self.browser_hub.config.browser_profile_dir(sibling.current.game_id, sibling.current.account_tag)
             if sib_dir == target_dir:
                 return True
+        if lane.name == "login" and self.native_hub is not None:
+            if self.native_hub.has_active_lease(task.game_id, task.account_tag):
+                return True
         return self.browser_hub.is_profile_leased_in_other_pool(lane.name, task.game_id, task.account_tag)
 
     def _pop_next_eligible(self, lane: _QueueLane) -> QueuedTask | None:
@@ -425,6 +433,36 @@ class TaskQueueManager:
                 except asyncio.TimeoutError:
                     pass
 
+    async def _acquire_native_lease_with_conflict_wait(
+        self,
+        *,
+        lane: _QueueLane,
+        task: QueuedTask,
+        stop_event: asyncio.Event,
+    ):
+        assert self.native_hub is not None
+        deadline = time.monotonic() + float(task.timeout_sec)
+        while True:
+            if stop_event.is_set():
+                raise asyncio.CancelledError("cancelled while waiting for account profile conflict")
+            if self.browser_hub.is_profile_leased_in_other_pool(lane.name, task.game_id, task.account_tag):
+                if time.monotonic() >= deadline:
+                    raise BrowserBusyError(
+                        f"账号 Profile ({task.game_id}/{task.account_tag}) 正被登录浏览器池占用，等待超时"
+                    )
+                lane.wake_event.clear()
+                try:
+                    await asyncio.wait_for(lane.wake_event.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            return await self.native_hub.acquire_lease(
+                game_id=task.game_id,
+                account_tag=task.account_tag,
+                purpose="task",
+                ttl_sec=task.timeout_sec + 30,
+            )
+
     @staticmethod
     def _is_unresponsive_backend_error(err: BaseException) -> bool:
         if isinstance(err, CloudPlaytimeExhaustedError):
@@ -471,6 +509,7 @@ class TaskQueueManager:
         lane.current_stop_event = stop_event
         lane.login_done_event = asyncio.Event() if task.kind == "login_session" else None
         lease_id = ""
+        native_lease_id = ""
         adapter = None
         instance = None
         final_status = "failed"
@@ -497,16 +536,37 @@ class TaskQueueManager:
             # 1. Ensure target game subprocess is running (auto_wake if enabled)
             instance = await self.process_manager.ensure_running(task.game_id, allow_wake=True)
 
-            # 2. Acquire exclusive BrowserHub lease in this lane's dedicated pool ('task' or 'login')
-            lease = await self._acquire_lease_with_conflict_wait(
-                lane=lane,
-                task=task,
-                mode=instance.browser_mode,
-                viewport=adapter.spec.preferred_viewport,
-                stop_event=stop_event,
-            )
-            lease_id = lease.lease_id
-            task.lease_id = lease_id
+            # 2. Acquire either NativeStreamHub lease (native transport mode) or BrowserHub lease
+            use_native = False
+            if instance.transport_mode == "native" and task.kind != "login_session":
+                if self.native_hub is not None and self.native_hub.is_available():
+                    use_native = True
+                else:
+                    logger.warning(
+                        "Game %s has transport_mode='native', but cgm-webrtc binary is unavailable; "
+                        "falling back to BrowserHub Chromium for task %s",
+                        task.game_id,
+                        task.task_id,
+                    )
+
+            if use_native:
+                native_lease = await self._acquire_native_lease_with_conflict_wait(
+                    lane=lane,
+                    task=task,
+                    stop_event=stop_event,
+                )
+                native_lease_id = native_lease.lease_id
+                task.lease_id = native_lease_id
+            else:
+                lease = await self._acquire_lease_with_conflict_wait(
+                    lane=lane,
+                    task=task,
+                    mode=instance.browser_mode,
+                    viewport=adapter.spec.preferred_viewport,
+                    stop_event=stop_event,
+                )
+                lease_id = lease.lease_id
+                task.lease_id = lease_id
 
             # 3. Execute task or hold login session
             task.status = "running"
@@ -678,6 +738,8 @@ class TaskQueueManager:
                     stop_browser=True,
                     pool=lane.name,
                 )
+            if native_lease_id and self.native_hub is not None:
+                await self.native_hub.release_lease(native_lease_id)
             if needs_process_restart and not self._stopping and self.process_manager.is_running(task.game_id):
                 logger.warning(
                     "Restarting unresponsive game backend %s (%s)",

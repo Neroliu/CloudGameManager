@@ -22,6 +22,7 @@ from cloudgame_manager.config import ManagerConfig
 from cloudgame_manager.installer import resolve_venv_python
 from cloudgame_manager.logging_setup import LogManager
 from cloudgame_manager.models import GameInstanceRecord
+from cloudgame_manager.native_hub import NativeStreamHub
 from cloudgame_manager.storage import InstanceStore, SettingsStore
 
 logger = logging.getLogger("cloudgame_manager.process")
@@ -55,6 +56,7 @@ class ProcessManager:
         instance_store: InstanceStore,
         browser_hub: BrowserHub,
         log_manager: LogManager,
+        native_hub: NativeStreamHub | None = None,
     ):
         self.config = config
         self.catalog = catalog
@@ -62,6 +64,7 @@ class ProcessManager:
         self.instance_store = instance_store
         self.browser_hub = browser_hub
         self.log_manager = log_manager
+        self.native_hub = native_hub
 
         self._procs: dict[str, _ManagedProc] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -308,8 +311,15 @@ class ProcessManager:
                 "browser_cdp_url": self.browser_hub.cdp_url,
                 "browser_profiles_dir": self.config.browser_profiles_dir,
             }
-            if "browser_login_cdp_url" in inspect.signature(adapter.build_launch_env).parameters:
+            sig_params = inspect.signature(adapter.build_launch_env).parameters
+            if "browser_login_cdp_url" in sig_params:
                 env_kwargs["browser_login_cdp_url"] = self.browser_hub.login_cdp_url
+            if "transport_mode" in sig_params:
+                env_kwargs["transport_mode"] = instance.transport_mode
+            if "native_sidecar_url" in sig_params:
+                env_kwargs["native_sidecar_url"] = self.native_hub.url if self.native_hub is not None else ""
+            if "native_sidecar_token" in sig_params:
+                env_kwargs["native_sidecar_token"] = self.native_hub.token if self.native_hub is not None else ""
             env = adapter.build_launch_env(**env_kwargs)
 
             logger.info("Starting game backend %s on port %d (cwd=%s)", game_id, instance.port, launch_cwd)

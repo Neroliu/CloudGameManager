@@ -27,6 +27,8 @@ const form = reactive<ManagerSettings>({
   browser_mute_audio: true,
   browser_cdp_port: 9222,
   login_browser_cdp_port: 9223,
+  native_sidecar_port: 9225,
+  native_sidecar_idle_timeout_minutes: 10,
   browser_idle_timeout_sec: 300,
   browser_window_width: 1280,
   browser_window_height: 720,
@@ -431,6 +433,22 @@ onMounted(async () => {
           <label class="inline-flex items-center gap-2 cursor-pointer">
             <input v-model="form.auto_wake_on_proxy" type="checkbox" class="accent-sky-500" /> 收到代理转发请求时自动唤醒子进程
           </label>
+        </div>
+      </div>
+
+      <div class="border-t border-theme pt-4">
+        <h3 class="mb-3 text-xs font-semibold uppercase tracking-wider text-muted">
+          原生协议流媒体侧车（NativeStreamHub / cgm-webrtc）
+        </h3>
+        <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <div>
+            <label class="mb-1 block text-xs text-muted">原生侧车监听端口 (127.0.0.1)</label>
+            <input v-model.number="form.native_sidecar_port" type="number" class="input-field" />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs text-muted">空闲自动关闭时间（分钟，0 表示常驻）</label>
+            <input v-model.number="form.native_sidecar_idle_timeout_minutes" type="number" min="0" class="input-field" />
+          </div>
         </div>
       </div>
 

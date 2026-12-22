@@ -25,6 +25,7 @@ on:
       - "main.py"
       - "scripts/**"
       - "cloudgame_manager/**"
+      - "native_webrtc/**"
       - "web/**"
       - ".github/workflows/docker.yml"
     tags:

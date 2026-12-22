@@ -6,6 +6,7 @@ import type {
   GameView,
   JobRecord,
   ManagerSettings,
+  NativeHubStatus,
   QueueSnapshot,
   SelfUpdateStatus,
   SystemInfo,
@@ -32,6 +33,7 @@ export const store = reactive({
   systemInfo: null as SystemInfo | null,
   catalog: [] as GameView[],
   browserStatus: null as BrowserStatus | null,
+  nativeStatus: null as NativeHubStatus | null,
   browserProfiles: [] as BrowserProfile[],
   queue: {
     current: null,
@@ -92,15 +94,17 @@ export async function verifyAndSaveToken(token: string): Promise<boolean> {
 
 export async function refreshOverview(silent = true) {
   try {
-    const [sysRes, catRes, brRes, qRes] = await Promise.all([
+    const [sysRes, catRes, brRes, nativeRes, qRes] = await Promise.all([
       apiRequest<SystemInfo>('/api/manager/system-info'),
       apiRequest<GameView[]>('/api/manager/catalog'),
       apiRequest<BrowserStatus>('/api/browser/status'),
+      apiRequest<NativeHubStatus>('/api/native/status'),
       apiRequest<QueueSnapshot>('/api/queue?history_limit=30'),
     ])
     store.systemInfo = sysRes.data
     store.catalog = catRes.data
     store.browserStatus = brRes.data
+    store.nativeStatus = nativeRes.data
     store.queue = qRes.data
     store.authenticated = true
   } catch (err) {

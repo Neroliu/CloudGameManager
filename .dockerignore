@@ -8,4 +8,5 @@ data
 cloudgame_manager/static
 web/node_modules
 web/dist
+native_webrtc/bin
 tests

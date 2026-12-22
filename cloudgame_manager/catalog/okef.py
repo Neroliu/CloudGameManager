@@ -16,6 +16,7 @@ from cloudgame_manager.catalog.base import (
     GameAdapter,
     GameSpec,
     apply_proxy_and_extra_env,
+    apply_transport_env,
     resolve_effective_browser_path,
 )
 from cloudgame_manager.models import GameInstanceRecord, ManagerSettings, QueuedTask
@@ -189,6 +190,9 @@ class OkefAdapter(GameAdapter):
         browser_cdp_url: str,
         browser_profiles_dir: Path,
         browser_login_cdp_url: str = "",
+        transport_mode: str | None = None,
+        native_sidecar_url: str = "",
+        native_sidecar_token: str = "",
     ) -> dict[str, str]:
         env = dict(os.environ)
         env.update(
@@ -220,11 +224,20 @@ class OkefAdapter(GameAdapter):
             env["OKEF_LOGIN_CDP_URL"] = ""
             env["CGM_LOGIN_BROWSER_CDP_URL"] = ""
 
+        apply_transport_env(
+            env,
+            instance=instance,
+            prefix="OKEF",
+            transport_mode=transport_mode,
+            native_sidecar_url=native_sidecar_url,
+            native_sidecar_token=native_sidecar_token,
+        )
+
         return apply_proxy_and_extra_env(
             env,
             settings=settings,
             instance=instance,
-            protected_keys={"OKEF_ACCESS_TOKEN"},
+            protected_keys={"OKEF_ACCESS_TOKEN", "OKEF_TRANSPORT_MODE"},
         )
 
     async def execute_queued_task(

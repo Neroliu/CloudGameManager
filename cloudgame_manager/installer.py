@@ -15,7 +15,7 @@ from typing import Any, Awaitable, Callable
 from cloudgame_manager.catalog import GameCatalog
 from cloudgame_manager.config import ManagerConfig, sanitize_account_tag
 from cloudgame_manager.logging_setup import LogManager
-from cloudgame_manager.models import GameInstanceRecord, JobRecord, utc_now_iso
+from cloudgame_manager.models import GameInstanceRecord, JobRecord, utc_now_iso, validate_transport_mode
 from cloudgame_manager.storage import InstanceStore, SettingsStore
 
 logger = logging.getLogger("cloudgame_manager.installer")
@@ -385,6 +385,7 @@ class GameInstaller:
         auto_restart: bool = False,
         auto_wake: bool = True,
         browser_mode: str = "cdp",
+        transport_mode: str = "browser",
         skip_deps: bool = False,
         reinstall: bool = False,
     ) -> JobRecord:
@@ -395,12 +396,18 @@ class GameInstaller:
         if active is not None:
             raise InstallerError(f"游戏 {game_id} 正在执行 {active.action} 任务 ({active.job_id})，请稍候")
 
+        try:
+            normalized_transport_mode = validate_transport_mode(transport_mode)
+        except ValueError as err:
+            raise InstallerError(str(err)) from err
+
         if port is not None:
             cur_settings = self.settings_store.get()
             reserved_ports = {
                 self.config.port,
                 cur_settings.browser_cdp_port,
                 cur_settings.login_browser_cdp_port,
+                cur_settings.native_sidecar_port,
             }
             try:
                 self.instance_store.validate_port(port, exclude_game_id=game_id, reserved_ports=reserved_ports)
@@ -426,6 +433,7 @@ class GameInstaller:
                 auto_restart=auto_restart,
                 auto_wake=auto_wake,
                 browser_mode=browser_mode,
+                transport_mode=normalized_transport_mode,
                 skip_deps=skip_deps,
                 reinstall=reinstall,
             ),
@@ -503,6 +511,7 @@ class GameInstaller:
         auto_restart: bool,
         auto_wake: bool,
         browser_mode: str,
+        transport_mode: str = "browser",
         skip_deps: bool,
         reinstall: bool,
     ) -> None:
@@ -640,6 +649,7 @@ class GameInstaller:
                     self.config.port,
                     cur_settings.browser_cdp_port,
                     cur_settings.login_browser_cdp_port,
+                    cur_settings.native_sidecar_port,
                 }
                 assigned_port = (
                     port
@@ -668,6 +678,9 @@ class GameInstaller:
                     auto_restart=auto_restart if existing is None else existing.auto_restart,
                     auto_wake=auto_wake if existing is None else existing.auto_wake,
                     browser_mode=browser_mode or (existing.browser_mode if existing else "cdp"),
+                    transport_mode=validate_transport_mode(
+                        transport_mode or (existing.transport_mode if existing else "browser")
+                    ),
                     extra_env=dict(existing.extra_env) if existing else {},
                     installed_at=existing.installed_at if existing else now,
                     updated_at=now,

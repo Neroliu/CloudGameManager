@@ -7,6 +7,19 @@ from datetime import datetime, timezone
 from typing import Any
 
 
+VALID_TRANSPORT_MODES = ("browser", "native")
+
+
+def validate_transport_mode(value: str) -> str:
+    """Validate and normalize a game instance cloud transport mode ('browser' | 'native')."""
+    cleaned = (value or "").strip().lower()
+    if not cleaned:
+        return "browser"
+    if cleaned not in VALID_TRANSPORT_MODES:
+        raise ValueError(f"不支持的云游戏传输模式 '{value}'，应为 'browser' 或 'native'")
+    return cleaned
+
+
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -24,6 +37,8 @@ class ManagerSettings:
     browser_mute_audio: bool = True
     browser_cdp_port: int = 9222
     login_browser_cdp_port: int = 9223
+    native_sidecar_port: int = 9225
+    native_sidecar_idle_timeout_minutes: int = 10
     browser_idle_timeout_sec: int = 300
     browser_window_width: int = 1280
     browser_window_height: int = 720
@@ -66,9 +81,13 @@ class GameInstanceRecord:
     auto_restart: bool = False
     auto_wake: bool = True
     browser_mode: str = "cdp"  # "cdp" | "exclusive"
+    transport_mode: str = "browser"  # "browser" | "native"
     extra_env: dict[str, str] = field(default_factory=dict)
     installed_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
+
+    def __post_init__(self) -> None:
+        self.transport_mode = validate_transport_mode(self.transport_mode)
 
     def to_dict(self, *, mask_secret: bool = False) -> dict[str, Any]:
         data = asdict(self)
@@ -113,6 +132,22 @@ class BrowserLease:
     cdp_url: str
     mode: str  # "cdp" | "exclusive"
     pool: str = "task"  # "task" | "login"
+    acquired_at: str = field(default_factory=utc_now_iso)
+    expires_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class NativeLease:
+    """Active lease tracked by NativeStreamHub for a game task using the cgm-webrtc sidecar."""
+
+    lease_id: str
+    game_id: str
+    account_tag: str
+    purpose: str = "task"
+    sidecar_url: str = ""
     acquired_at: str = field(default_factory=utc_now_iso)
     expires_at: str = ""
 

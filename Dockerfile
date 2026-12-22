@@ -1,6 +1,7 @@
 # CloudGameManager Multi-Stage Docker Image
 # Stage 1: Build Vue 3 + TypeScript + Tailwind CSS Web Console (no Node.js in final image)
-# Stage 2: Python 3.12 runtime with Chromium, chromium-driver, Git, uv, CJK fonts, OpenCV/ONNX libs & tini
+# Stage 2: Build cgm-webrtc Go native WebRTC/FFmpeg/Opus sidecar
+# Stage 3: Python 3.12 runtime with Chromium, chromium-driver, cgm-webrtc, Git, uv, CJK fonts, OpenCV/ONNX libs & tini
 
 FROM node:24-bookworm-slim AS webui
 
@@ -9,6 +10,27 @@ COPY web/package.json web/package-lock.json* ./
 RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
 COPY web/ ./
 RUN npm run build
+
+
+FROM golang:1.23-bookworm AS native_sidecar
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        pkg-config \
+        libavcodec-dev \
+        libavutil-dev \
+        libswscale-dev \
+        libopus-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build/native_webrtc
+COPY native_webrtc/go.mod native_webrtc/go.sum* ./
+RUN go mod download
+COPY native_webrtc/ ./
+RUN if [ -d ./cmd/cgm-webrtc ]; then \
+        CGO_ENABLED=1 go build -o /build/cgm-webrtc ./cmd/cgm-webrtc; \
+    else \
+        CGO_ENABLED=1 go build -o /build/cgm-webrtc .; \
+    fi
 
 
 FROM python:3.12-slim-bookworm
@@ -60,6 +82,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libxrandr2 \
         libgbm1 \
         libasound2 \
+        libavcodec59 \
+        libavutil57 \
+        libswscale6 \
+        libopus0 \
         tini \
     && git lfs install --system \
     && rm -rf /var/lib/apt/lists/*
@@ -83,6 +109,10 @@ RUN pip install --no-cache-dir -r requirements.txt \
 
 # Copy compiled Vue 3 frontend bundle from Stage 1
 COPY --from=webui /build/cloudgame_manager/static /app/cloudgame_manager/static
+
+# Copy compiled cgm-webrtc native streaming sidecar from Stage 2
+COPY --from=native_sidecar /build/cgm-webrtc /usr/local/bin/cgm-webrtc
+RUN chmod +x /usr/local/bin/cgm-webrtc
 
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh

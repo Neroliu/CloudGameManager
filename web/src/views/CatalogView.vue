@@ -28,6 +28,7 @@ const installForm = reactive({
   local_source_path: '',
   port: 15074,
   browser_mode: 'cdp' as 'cdp' | 'exclusive',
+  transport_mode: 'browser' as 'browser' | 'native',
   auto_start: false,
   auto_wake: true,
   skip_deps: false,
@@ -39,6 +40,7 @@ const configForm = reactive({
   repo_url: '',
   branch: 'main',
   browser_mode: 'cdp' as 'cdp' | 'exclusive',
+  transport_mode: 'browser' as 'browser' | 'native',
   auto_start: false,
   auto_restart: false,
   auto_wake: true,
@@ -53,6 +55,7 @@ function openInstallModal(game: GameView, reinstall = false) {
   installForm.local_source_path = game.instance?.local_source_path || ''
   installForm.port = game.instance?.port || game.spec.default_port
   installForm.browser_mode = game.instance?.browser_mode || 'cdp'
+  installForm.transport_mode = game.instance?.transport_mode || 'browser'
   installForm.auto_start = game.instance?.auto_start || false
   installForm.auto_wake = game.instance?.auto_wake ?? true
   installForm.skip_deps = false
@@ -114,6 +117,7 @@ function openConfigModal(game: GameView) {
   configForm.repo_url = game.instance.repo_url || game.spec.default_repo_url
   configForm.branch = game.instance.branch
   configForm.browser_mode = game.instance.browser_mode
+  configForm.transport_mode = game.instance.transport_mode || 'browser'
   configForm.auto_start = game.instance.auto_start
   configForm.auto_restart = game.instance.auto_restart
   configForm.auto_wake = game.instance.auto_wake
@@ -142,6 +146,7 @@ async function saveConfig() {
         repo_url: configForm.repo_url.trim(),
         branch: configForm.branch.trim(),
         browser_mode: configForm.browser_mode,
+        transport_mode: configForm.transport_mode,
         auto_start: configForm.auto_start,
         auto_restart: configForm.auto_restart,
         auto_wake: configForm.auto_wake,
@@ -202,6 +207,11 @@ function openNativeConsole(url: string) {
                 :label="game.process.running ? '已安装 · 运行中' : '已安装 · 已停止'"
               />
               <StatusBadge v-else tone="muted" label="未安装" />
+              <StatusBadge
+                v-if="game.installed && game.instance?.transport_mode === 'native'"
+                tone="info"
+                label="原生协议"
+              />
             </div>
             <p class="mt-1 text-xs font-medium text-sky-400">{{ game.spec.game_name }}</p>
             <p class="mt-2 text-xs leading-relaxed text-muted">{{ game.spec.description }}</p>
@@ -379,6 +389,14 @@ function openNativeConsole(url: string) {
           </div>
         </div>
 
+        <div>
+          <label class="mb-1 block text-xs text-muted">云游戏传输模式</label>
+          <select v-model="installForm.transport_mode" class="input-field">
+            <option value="browser">浏览器模式（默认）</option>
+            <option value="native">原生协议模式（低内存实验性）</option>
+          </select>
+        </div>
+
         <div class="flex flex-wrap gap-4 text-xs">
           <label class="inline-flex items-center gap-2 cursor-pointer">
             <input v-model="installForm.auto_start" type="checkbox" class="accent-sky-500" /> 随 Manager 自动启动
@@ -432,6 +450,14 @@ function openNativeConsole(url: string) {
               <option value="exclusive">独占模式</option>
             </select>
           </div>
+        </div>
+
+        <div>
+          <label class="mb-1 block text-xs text-muted">云游戏传输模式</label>
+          <select v-model="configForm.transport_mode" class="input-field">
+            <option value="browser">浏览器模式（默认）</option>
+            <option value="native">原生协议模式（低内存实验性）</option>
+          </select>
         </div>
 
         <div class="grid grid-cols-3 gap-3">

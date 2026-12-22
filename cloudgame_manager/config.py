@@ -74,6 +74,22 @@ def detect_browser_path() -> str:
     return ""
 
 
+def detect_native_sidecar_bin() -> str:
+    """Best-effort auto-detection of the cgm-webrtc Go native streaming sidecar binary."""
+    env_path = os.environ.get("CGM_NATIVE_SIDECAR_BIN", "").strip()
+    if env_path:
+        return env_path
+    repo_root = Path(__file__).resolve().parent.parent
+    candidates = [
+        Path("/usr/local/bin/cgm-webrtc"),
+        repo_root / "native_webrtc" / "bin" / "cgm-webrtc",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return shutil.which("cgm-webrtc") or ""
+
+
 @dataclass
 class ManagerConfig:
     """Static boot configuration resolved from environment variables and CLI args."""
@@ -87,6 +103,9 @@ class ManagerConfig:
     log_backups: int = 10
     browser_cdp_port: int = 9222
     login_browser_cdp_port: int = 9223
+    native_sidecar_port: int = 9225
+    native_sidecar_idle_timeout_minutes: int = 10
+    native_sidecar_bin: str = ""
     browser_path: str = ""
     browser_headless: bool = True
     browser_idle_timeout_sec: int = 300
@@ -112,6 +131,9 @@ class ManagerConfig:
             ("CGM_BROWSER_HEADLESS", "browser_headless"),
             ("CGM_BROWSER_CDP_PORT", "browser_cdp_port"),
             ("CGM_LOGIN_BROWSER_CDP_PORT", "login_browser_cdp_port"),
+            ("CGM_NATIVE_SIDECAR_PORT", "native_sidecar_port"),
+            ("CGM_NATIVE_SIDECAR_IDLE_TIMEOUT_MINUTES", "native_sidecar_idle_timeout_minutes"),
+            ("CGM_NATIVE_SIDECAR_BIN", "native_sidecar_bin"),
             ("CGM_BROWSER_IDLE_TIMEOUT", "browser_idle_timeout_sec"),
             ("CGM_SELF_UPDATE_REPO_URL", "self_update_repo_url"),
             ("CGM_SELF_UPDATE_BRANCH", "self_update_branch"),
@@ -139,6 +161,9 @@ class ManagerConfig:
             log_backups=max(1, _env_int("CGM_LOG_BACKUPS", 10)),
             browser_cdp_port=_env_int("CGM_BROWSER_CDP_PORT", 9222),
             login_browser_cdp_port=_env_int("CGM_LOGIN_BROWSER_CDP_PORT", 9223),
+            native_sidecar_port=_env_int("CGM_NATIVE_SIDECAR_PORT", 9225),
+            native_sidecar_idle_timeout_minutes=max(0, _env_int("CGM_NATIVE_SIDECAR_IDLE_TIMEOUT_MINUTES", 10)),
+            native_sidecar_bin=detect_native_sidecar_bin(),
             browser_path=detect_browser_path(),
             browser_headless=_env_bool("CGM_BROWSER_HEADLESS", True),
             browser_idle_timeout_sec=max(0, _env_int("CGM_BROWSER_IDLE_TIMEOUT", 300)),
@@ -166,6 +191,9 @@ class ManagerConfig:
                     "browser_headless",
                     "browser_cdp_port",
                     "login_browser_cdp_port",
+                    "native_sidecar_port",
+                    "native_sidecar_idle_timeout_minutes",
+                    "native_sidecar_bin",
                     "browser_idle_timeout_sec",
                     "self_update_repo_url",
                     "self_update_branch",

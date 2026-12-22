@@ -29,7 +29,8 @@ from cloudgame_manager.catalog import GameCatalog
 from cloudgame_manager.config import ManagerConfig, detect_browser_path, validate_hhmm
 from cloudgame_manager.installer import GameInstaller, InstallerError
 from cloudgame_manager.logging_setup import LogManager
-from cloudgame_manager.models import utc_now_iso
+from cloudgame_manager.models import utc_now_iso, validate_transport_mode
+from cloudgame_manager.native_hub import NativeHubBusyError, NativeHubError, NativeStreamHub
 from cloudgame_manager.process_manager import ProcessManager, ProcessManagerError
 from cloudgame_manager.proxy import GameProxy
 from cloudgame_manager.queue_manager import QueueError, TaskQueueManager
@@ -57,6 +58,7 @@ class ManagerRuntime:
         *,
         catalog: GameCatalog | None = None,
         cdp_probe=None,
+        native_health_probe=None,
     ):
         self.config = config or ManagerConfig.from_env()
         self.config.ensure_dirs()
@@ -74,6 +76,12 @@ class ManagerRuntime:
             self.log_manager,
             cdp_probe=cdp_probe,
         )
+        self.native_hub = NativeStreamHub(
+            self.config,
+            self.settings_store,
+            self.log_manager,
+            health_probe=native_health_probe,
+        )
         self.process_manager = ProcessManager(
             self.config,
             self.catalog,
@@ -81,6 +89,7 @@ class ManagerRuntime:
             self.instance_store,
             self.browser_hub,
             self.log_manager,
+            native_hub=self.native_hub,
         )
         self.installer = GameInstaller(
             self.config,
@@ -99,6 +108,7 @@ class ManagerRuntime:
             self.history_store,
             self.process_manager,
             self.browser_hub,
+            native_hub=self.native_hub,
         )
         self.proxy = GameProxy(
             self.catalog,
@@ -117,6 +127,7 @@ class ManagerRuntime:
             request_restart_callback=self.request_restart,
         )
         self.browser_hub.set_lease_interrupted_callback(self._on_browser_lease_interrupted)
+        self.native_hub.set_lease_interrupted_callback(self._on_native_lease_interrupted)
 
     def attach_uvicorn_server(self, server: Any) -> None:
         self._uvicorn_server = server
@@ -155,6 +166,16 @@ class ManagerRuntime:
         )
         await self.queue_manager.stop_current(reason=reason, pool=lease.pool or "task")
 
+    async def _on_native_lease_interrupted(self, lease, reason: str) -> None:
+        logger.warning(
+            "Native sidecar lease %s (%s/%s) interrupted (%s); notifying TaskQueueManager",
+            lease.lease_id,
+            lease.game_id,
+            lease.account_tag,
+            reason,
+        )
+        await self.queue_manager.stop_current(reason=reason, pool="task")
+
     async def startup(self) -> None:
         logger.info(
             "CloudGameManager v%s starting (docker=%s, overlay=%s, data_dir=%s)",
@@ -164,6 +185,7 @@ class ManagerRuntime:
             self.config.data_dir,
         )
         self.browser_hub.start_background_monitor()
+        self.native_hub.start_background_monitor()
         self.process_manager.start_background_monitor()
         self.queue_manager.start()
         self.self_updater.start_scheduler()
@@ -174,6 +196,7 @@ class ManagerRuntime:
         await self.self_updater.stop_scheduler()
         await self.queue_manager.shutdown()
         await self.process_manager.shutdown_all()
+        await self.native_hub.shutdown()
         await self.browser_hub.shutdown()
         self.log_manager.shutdown()
 
@@ -212,6 +235,7 @@ class ManagerRuntime:
                 "browser": settings.browser_path or self.config.browser_path or detect_browser_path(),
                 "chromedriver": shutil.which("chromedriver") or "",
                 "dotnet": shutil.which("dotnet") or "",
+                "cgm_webrtc": self.native_hub.resolve_binary(),
             },
             "resources": {
                 "cpu_percent": psutil.cpu_percent(interval=None),
@@ -260,6 +284,10 @@ def build_openapi_spec() -> dict[str, Any]:
             "/api/browser/restart": {"post": {"summary": "Restart shared headless Chromium"}},
             "/api/browser/screenshot": {"get": {"summary": "Capture CDP screenshot of shared Chromium"}},
             "/api/browser/profiles": {"get": {"summary": "List persisted per-(game, account) browser profiles"}},
+            "/api/native/status": {"get": {"summary": "NativeStreamHub (cgm-webrtc sidecar) status, metrics, and active leases"}},
+            "/api/native/start": {"post": {"summary": "Start cgm-webrtc native streaming sidecar"}},
+            "/api/native/stop": {"post": {"summary": "Stop cgm-webrtc native streaming sidecar"}},
+            "/api/native/restart": {"post": {"summary": "Restart cgm-webrtc native streaming sidecar"}},
             "/api/queue": {"get": {"summary": "Get global serialized task queue snapshot"}},
             "/api/queue/tasks": {"post": {"summary": "Enqueue a task or exclusive login session"}},
             "/api/queue/tasks/{task_id}/cancel": {"post": {"summary": "Cancel waiting or abort active task"}},
@@ -395,6 +423,7 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
             return unauthorized()
         info = runtime.get_system_info()
         info["browser"] = await runtime.browser_hub.get_status()
+        info["native"] = await runtime.native_hub.status()
         q_snap = runtime.queue_manager.get_snapshot(history_limit=0)
         info["queue"] = {
             "running": q_snap["current"] is not None,
@@ -446,6 +475,7 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
                 auto_restart=bool(body.get("auto_restart", False)),
                 auto_wake=bool(body.get("auto_wake", True)),
                 browser_mode=str(body.get("browser_mode", "cdp")),
+                transport_mode=str(body.get("transport_mode", "browser")),
                 skip_deps=bool(body.get("skip_deps", False)),
                 reinstall=reinstall,
             )
@@ -513,6 +543,7 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
             return JSONResponse(envelope(True, "ok", inst.to_dict(mask_secret=True)))
         try:
             body = await _read_json_body(request)
+            prev_transport_mode = inst.transport_mode
             editable = {
                 "port",
                 "branch",
@@ -521,6 +552,7 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
                 "auto_restart",
                 "auto_wake",
                 "browser_mode",
+                "transport_mode",
                 "extra_env",
             }
             for key, val in body.items():
@@ -532,6 +564,7 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
                             runtime.config.port,
                             cur_settings.browser_cdp_port,
                             cur_settings.login_browser_cdp_port,
+                            cur_settings.native_sidecar_port,
                         }
                         runtime.instance_store.validate_port(
                             new_port,
@@ -539,13 +572,36 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
                             reserved_ports=reserved_ports,
                         )
                         inst.port = new_port
+                    elif key == "transport_mode":
+                        inst.transport_mode = validate_transport_mode(str(val))
                     elif key == "extra_env" and isinstance(val, dict):
                         inst.extra_env = {str(k): str(v) for k, v in val.items() if str(k).strip()}
                     else:
                         setattr(inst, key, val)
             inst.updated_at = utc_now_iso()
             saved = runtime.instance_store.upsert(inst)
-            return JSONResponse(envelope(True, "已保存实例配置（重启该游戏后生效）", saved.to_dict(mask_secret=True)))
+            transport_changed = saved.transport_mode != prev_transport_mode
+            msg = "已保存实例配置（重启该游戏后生效）"
+            if transport_changed and runtime.process_manager.is_running(game_id):
+                snap = runtime.queue_manager.get_snapshot(history_limit=0)
+                active_on_game = (
+                    (snap.get("current") or {}).get("game_id") == game_id
+                    or (snap.get("login_current") or {}).get("game_id") == game_id
+                )
+                if active_on_game:
+                    msg = "已保存实例配置（当前有任务执行中，任务结束后重启该游戏生效）"
+                else:
+                    try:
+                        await runtime.process_manager.restart(game_id)
+                        msg = "已保存实例配置并自动重启游戏后端使新传输模式生效"
+                    except Exception as restart_err:
+                        logger.warning(
+                            "Failed to auto-restart %s after transport_mode change: %s",
+                            game_id,
+                            restart_err,
+                        )
+                        msg = "已保存实例配置（自动重启失败，请手动重启该游戏使新传输模式生效）"
+            return JSONResponse(envelope(True, msg, saved.to_dict(mask_secret=True)))
         except ValueError as err:
             return JSONResponse(envelope(False, str(err)), status_code=400)
 
@@ -611,20 +667,38 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
                 if body.get("login_browser_cdp_port") is not None
                 else cur_settings.login_browser_cdp_port
             )
+            next_native_port = (
+                int(body["native_sidecar_port"])
+                if body.get("native_sidecar_port") is not None
+                else cur_settings.native_sidecar_port
+            )
             if next_task_cdp == next_login_cdp:
                 raise ValueError(f"任务浏览器 CDP 端口 ({next_task_cdp}) 不能与登录浏览器 CDP 端口相同")
+            if next_native_port in (next_task_cdp, next_login_cdp):
+                raise ValueError(f"原生协议侧车端口 ({next_native_port}) 不能与共享浏览器 CDP 端口相同")
             if body.get("browser_cdp_port") is not None:
                 runtime.instance_store.validate_port(
                     next_task_cdp,
-                    reserved_ports={runtime.config.port, next_login_cdp},
+                    reserved_ports={runtime.config.port, next_login_cdp, next_native_port},
                 )
                 body["browser_cdp_port"] = next_task_cdp
             if body.get("login_browser_cdp_port") is not None:
                 runtime.instance_store.validate_port(
                     next_login_cdp,
-                    reserved_ports={runtime.config.port, next_task_cdp},
+                    reserved_ports={runtime.config.port, next_task_cdp, next_native_port},
                 )
                 body["login_browser_cdp_port"] = next_login_cdp
+            if body.get("native_sidecar_port") is not None:
+                runtime.instance_store.validate_port(
+                    next_native_port,
+                    reserved_ports={runtime.config.port, next_task_cdp, next_login_cdp},
+                )
+                body["native_sidecar_port"] = next_native_port
+            if body.get("native_sidecar_idle_timeout_minutes") is not None:
+                idle_min = int(body["native_sidecar_idle_timeout_minutes"])
+                if idle_min < 0:
+                    raise ValueError("原生侧车空闲超时分钟数不能小于 0")
+                body["native_sidecar_idle_timeout_minutes"] = idle_min
             if "self_update_check_time" in body and body["self_update_check_time"] is not None:
                 body["self_update_check_time"] = validate_hhmm(str(body["self_update_check_time"]))
             updated = runtime.settings_store.update(body)
@@ -782,6 +856,48 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
             return JSONResponse(envelope(True, f"已删除 Profile: {game_id}/{account_tag}"))
         except BrowserBusyError as err:
             return JSONResponse(envelope(False, str(err)), status_code=409)
+
+    # ── NativeStreamHub (cgm-webrtc sidecar) endpoints ──
+
+    async def native_status(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        return JSONResponse(envelope(True, "ok", await runtime.native_hub.status()))
+
+    async def native_start(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        try:
+            st = await runtime.native_hub.ensure_running()
+            return JSONResponse(envelope(True, "原生协议侧车 (cgm-webrtc) 已启动", st))
+        except NativeHubBusyError as err:
+            return JSONResponse(envelope(False, str(err), code="NATIVE_BUSY"), status_code=409)
+        except (NativeHubError, ValueError) as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
+
+    async def native_stop(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        try:
+            body = await _read_json_body(request)
+            st = await runtime.native_hub.stop(force=bool(body.get("force", False)))
+            return JSONResponse(envelope(True, "原生协议侧车 (cgm-webrtc) 已停止", st))
+        except NativeHubBusyError as err:
+            return JSONResponse(envelope(False, str(err), code="NATIVE_BUSY"), status_code=409)
+        except (NativeHubError, ValueError) as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
+
+    async def native_restart(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        try:
+            body = await _read_json_body(request)
+            st = await runtime.native_hub.restart(force=bool(body.get("force", False)))
+            return JSONResponse(envelope(True, "原生协议侧车 (cgm-webrtc) 已重启", st))
+        except NativeHubBusyError as err:
+            return JSONResponse(envelope(False, str(err), code="NATIVE_BUSY"), status_code=409)
+        except (NativeHubError, ValueError) as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
 
     # ── Queue endpoints ──
 
@@ -1079,6 +1195,10 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
         Route("/api/browser/screenshot", browser_screenshot, methods=["GET"]),
         Route("/api/browser/profiles", browser_profiles, methods=["GET"]),
         Route("/api/browser/profiles/{game_id}/{account_tag}", delete_browser_profile, methods=["DELETE"]),
+        Route("/api/native/status", native_status, methods=["GET"]),
+        Route("/api/native/start", native_start, methods=["POST"]),
+        Route("/api/native/stop", native_stop, methods=["POST"]),
+        Route("/api/native/restart", native_restart, methods=["POST"]),
         Route("/api/queue", queue_snapshot, methods=["GET"]),
         Route("/api/queue/tasks", queue_submit, methods=["POST"]),
         Route("/api/queue/tasks/{task_id}", queue_get_task, methods=["GET"]),

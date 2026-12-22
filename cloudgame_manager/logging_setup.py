@@ -234,6 +234,8 @@ class LogManager:
 
         # Dedicated browser channel (also propagates to manager.log)
         self._attach_subchannel("cloudgame_manager.browser", "browser", self.config.logs_dir / "browser.log", level)
+        # Dedicated native sidecar channel (also propagates to manager.log)
+        self._attach_subchannel("cloudgame_manager.native", "native", self.config.logs_dir / "native_sidecar.log", level)
         # Dedicated queue channel (also propagates to manager.log)
         self._attach_subchannel("cloudgame_manager.queue", "queue", self.config.logs_dir / "queue.log", level)
 
@@ -330,7 +332,7 @@ class LogManager:
 
     def list_channels(self) -> list[str]:
         with self._lock:
-            base = {"manager", "browser", "queue"}
+            base = {"manager", "browser", "native", "queue"}
             return sorted(base | set(self._buffers.keys()))
 
     def list_log_files(self) -> list[dict[str, Any]]:

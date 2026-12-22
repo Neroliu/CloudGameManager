@@ -1,0 +1,253 @@
+package media
+
+import (
+	"bytes"
+	"context"
+	"image/jpeg"
+	"math"
+	"testing"
+	"time"
+
+	"github.com/pion/rtp"
+	"github.com/pion/rtp/codecs"
+)
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+func TestVideoDecoder_H264_BT709_RedFidelity(t *testing.T) {
+	fb := NewFrameBuffer()
+	defer fb.Close()
+
+	dec, err := NewVideoDecoder(fb)
+	if err != nil {
+		t.Fatalf("NewVideoDecoder: %v", err)
+	}
+	defer func() {
+		if err := dec.Close(); err != nil {
+			t.Errorf("dec.Close: %v", err)
+		}
+		// Idempotent Close
+		if err := dec.Close(); err != nil {
+			t.Errorf("dec.Close (second): %v", err)
+		}
+	}()
+
+	const (
+		w, h            = 64, 64
+		wantR, wantG, wantB = 220, 40, 40
+	)
+
+	// Encode real Annex-B H.264 BT.709 (matrix_coefficients=1, limited range) frame and packetize over RTP (STAP-A + FU-A).
+	annexB := BuildTestH264IPCMFrame(w, h, wantR, wantG, wantB, 1, false, 0)
+
+	var payloader codecs.H264Payloader
+	// Use small MTU (400 bytes) to exercise both STAP-A (SPS+PPS) and FU-A fragmentation!
+	payloads := payloader.Payload(400, annexB)
+	if len(payloads) < 3 {
+		t.Fatalf("expected fragmented RTP payloads (STAP-A + FU-A), got %d", len(payloads))
+	}
+
+	var decoded int
+	for i, pl := range payloads {
+		pkt := &rtp.Packet{
+			Header: rtp.Header{
+				Version:        2,
+				PayloadType:    96,
+				SequenceNumber: uint16(100 + i),
+				Timestamp:      90000,
+				SSRC:           0x12345678,
+				Marker:         i == len(payloads)-1,
+			},
+			Payload: pl,
+		}
+		n, err := dec.ProcessRTP(pkt)
+		if err != nil {
+			t.Fatalf("ProcessRTP[%d]: %v", i, err)
+		}
+		decoded += n
+	}
+	if decoded != 1 {
+		t.Fatalf("decoded=%d frames, want 1", decoded)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	snap, err := fb.WaitFrame(ctx, 0, true)
+	if err != nil {
+		t.Fatalf("WaitFrame: %v", err)
+	}
+	if snap.Width != w || snap.Height != h || snap.Seq != 1 {
+		t.Fatalf("unexpected frame meta: %dx%d seq=%d", snap.Width, snap.Height, snap.Seq)
+	}
+	if snap.ColorSpace != "bt709" {
+		t.Fatalf("ColorSpace = %q, want %q", snap.ColorSpace, "bt709")
+	}
+
+	// Verify center pixel BGR24 fidelity: RGB(220, 40, 40) stays within ±3 (zero BT.601 shift!).
+	idx := ((h/2)*w + (w / 2)) * 3
+	gotB := int(snap.Data[idx+0])
+	gotG := int(snap.Data[idx+1])
+	gotR := int(snap.Data[idx+2])
+	t.Logf("BT.709 decoded RGB=(%d, %d, %d) want=(%d, %d, %d)", gotR, gotG, gotB, wantR, wantG, wantB)
+
+	if absInt(gotR-wantR) > 3 || absInt(gotG-wantG) > 3 || absInt(gotB-wantB) > 3 {
+		t.Fatalf("BT.709 color shift detected! got RGB(%d,%d,%d), want RGB(%d,%d,%d) ±3",
+			gotR, gotG, gotB, wantR, wantG, wantB)
+	}
+
+	// Verify on-demand JPEG encoding & downscaling works cleanly.
+	jpgBytes, jpgSnap, err := fb.EncodeJPEG(ctx, 85, 32)
+	if err != nil {
+		t.Fatalf("EncodeJPEG: %v", err)
+	}
+	if jpgSnap.Seq != 1 {
+		t.Fatalf("jpgSnap.Seq = %d, want 1", jpgSnap.Seq)
+	}
+	img, err := jpeg.Decode(bytes.NewReader(jpgBytes))
+	if err != nil {
+		t.Fatalf("jpeg.Decode: %v", err)
+	}
+	if img.Bounds().Dx() != 32 || img.Bounds().Dy() != 32 {
+		t.Fatalf("scaled JPEG bounds = %v, want 32x32", img.Bounds())
+	}
+
+	// Also verify BT.709 FULL range (AVCOL_RANGE_JPEG) decodes accurately without clipping/crushing.
+	annexBFull := BuildTestH264IPCMFrame(w, h, wantR, wantG, wantB, 1, true, 1)
+	if n, err := dec.DecodeAnnexB(annexBFull); err != nil || n != 1 {
+		t.Fatalf("DecodeAnnexB full-range: n=%d err=%v", n, err)
+	}
+	snap2, err := fb.WaitFrame(ctx, 1, true)
+	if err != nil {
+		t.Fatalf("WaitFrame seq>1: %v", err)
+	}
+	if snap2.ColorSpace != "bt709_full" {
+		t.Fatalf("ColorSpace = %q, want bt709_full", snap2.ColorSpace)
+	}
+	gotB2 := int(snap2.Data[idx+0])
+	gotG2 := int(snap2.Data[idx+1])
+	gotR2 := int(snap2.Data[idx+2])
+	t.Logf("BT.709 full-range decoded RGB=(%d, %d, %d)", gotR2, gotG2, gotB2)
+	if absInt(gotR2-wantR) > 3 || absInt(gotG2-wantG) > 3 || absInt(gotB2-wantB) > 3 {
+		t.Fatalf("BT.709 full-range color shift! got RGB(%d,%d,%d), want RGB(%d,%d,%d) ±3",
+			gotR2, gotG2, gotB2, wantR, wantG, wantB)
+	}
+}
+
+func TestAudioDecoder_Opus_StereoToMono_AndLazyGating(t *testing.T) {
+	dec, err := NewAudioDecoder()
+	if err != nil {
+		t.Fatalf("NewAudioDecoder: %v", err)
+	}
+	defer func() {
+		if err := dec.Close(); err != nil {
+			t.Errorf("dec.Close: %v", err)
+		}
+		// Idempotent Close
+		if err := dec.Close(); err != nil {
+			t.Errorf("dec.Close (second): %v", err)
+		}
+	}()
+
+	// Synthesize 4 sequential 20ms (960 samples/ch) 48kHz stereo 1kHz sine frames (continuous phase).
+	const samplesPerCh = 960
+	rawFrames := make([][]float32, 4)
+	for f := 0; f < len(rawFrames); f++ {
+		stereo := make([]float32, samplesPerCh*2)
+		for i := 0; i < samplesPerCh; i++ {
+			sampleIdx := f*samplesPerCh + i
+			v := float32(0.5 * math.Sin(2*math.Pi*1000.0*float64(sampleIdx)/48000.0))
+			stereo[2*i] = v
+			stereo[2*i+1] = v
+		}
+		rawFrames[f] = stereo
+	}
+
+	opusPayloads, err := EncodeTestOpusStereoFrames(rawFrames)
+	if err != nil {
+		t.Fatalf("EncodeTestOpusStereoFrames: %v", err)
+	}
+
+	rtpPkt := &rtp.Packet{
+		Header: rtp.Header{
+			Version:        2,
+			PayloadType:    111,
+			SequenceNumber: 1,
+			Timestamp:      960,
+		},
+		Payload: opusPayloads[0],
+	}
+
+	// 1. Lazy gating: with 0 subscribers, ProcessRTP must NOT decode anything.
+	if dec.HasSubscribers() {
+		t.Fatal("expected HasSubscribers() == false")
+	}
+	if err := dec.ProcessRTP(rtpPkt); err != nil {
+		t.Fatalf("ProcessRTP (gated): %v", err)
+	}
+	if dec.DecodedCount() != 0 {
+		t.Fatalf("DecodedCount = %d, want 0 when no subscribers", dec.DecodedCount())
+	}
+
+	// 2. Subscribe -> ProcessRTP decodes sequential stereo frames -> mono float32 @ 48kHz.
+	ch, unsub := dec.Subscribe()
+	if !dec.HasSubscribers() {
+		t.Fatal("expected HasSubscribers() == true")
+	}
+
+	var lastChunk []float32
+	for i, pl := range opusPayloads {
+		pkt := &rtp.Packet{
+			Header: rtp.Header{
+				Version:        2,
+				PayloadType:    111,
+				SequenceNumber: uint16(i + 2),
+				Timestamp:      uint32((i + 1) * samplesPerCh),
+			},
+			Payload: pl,
+		}
+		if err := dec.ProcessRTP(pkt); err != nil {
+			t.Fatalf("ProcessRTP[%d]: %v", i, err)
+		}
+		select {
+		case chunk := <-ch:
+			if chunk.SampleRate != 48000 {
+				t.Fatalf("SampleRate = %d, want 48000", chunk.SampleRate)
+			}
+			if len(chunk.Samples) != samplesPerCh {
+				t.Fatalf("len(Samples) = %d, want %d", len(chunk.Samples), samplesPerCh)
+			}
+			lastChunk = chunk.Samples
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for decoded audio chunk")
+		}
+	}
+
+	// Verify non-zero RMS energy matching our 1kHz 0.5-amplitude sine wave.
+	var sumSq float64
+	for _, s := range lastChunk {
+		sumSq += float64(s) * float64(s)
+	}
+	rms := math.Sqrt(sumSq / float64(len(lastChunk)))
+	t.Logf("Decoded mono float32 RMS=%.4f (expected ~0.35)", rms)
+	if rms < 0.15 || rms > 0.50 {
+		t.Fatalf("unexpected decoded audio RMS=%.4f", rms)
+	}
+
+	// 3. Unsubscribe -> back to 0% decode CPU!
+	unsub()
+	if dec.HasSubscribers() {
+		t.Fatal("expected HasSubscribers() == false after unsubscribe")
+	}
+	before := dec.DecodedCount()
+	if err := dec.ProcessRTP(rtpPkt); err != nil {
+		t.Fatalf("ProcessRTP after unsub: %v", err)
+	}
+	if dec.DecodedCount() != before {
+		t.Fatalf("DecodedCount changed after unsubscribe (%d -> %d)", before, dec.DecodedCount())
+	}
+}

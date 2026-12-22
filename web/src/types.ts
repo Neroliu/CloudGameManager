@@ -40,6 +40,7 @@ export interface GameInstance {
   auto_restart: boolean
   auto_wake: boolean
   browser_mode: 'cdp' | 'exclusive'
+  transport_mode: 'browser' | 'native'
   extra_env: Record<string, string>
   installed_at: string
   updated_at: string
@@ -168,6 +169,38 @@ export interface BrowserProfile {
   active_pool?: string
 }
 
+export interface NativeLease {
+  lease_id: string
+  game_id: string
+  account_tag: string
+  purpose: string
+  sidecar_url: string
+  acquired_at: string
+  expires_at: string
+}
+
+export interface NativeHubStatus {
+  available: boolean
+  binary_path: string
+  running: boolean
+  healthy: boolean
+  url: string
+  port: number
+  version: string
+  protocols: string[]
+  codecs: Record<string, unknown>
+  sidecar_active_sessions: number
+  idle_timeout_minutes: number
+  idle_seconds: number
+  uptime_seconds: number
+  active_leases: NativeLease[]
+  active_lease_count: number
+  pid: number | null
+  process_count: number
+  memory_mb: number
+  cpu_percent: number
+}
+
 export interface QueuedTask {
   task_id: string
   game_id: string
@@ -233,6 +266,8 @@ export interface ManagerSettings {
   browser_mute_audio: boolean
   browser_cdp_port: number
   login_browser_cdp_port: number
+  native_sidecar_port: number
+  native_sidecar_idle_timeout_minutes: number
   browser_idle_timeout_sec: number
   browser_window_width: number
   browser_window_height: number
@@ -262,6 +297,7 @@ export interface SystemInfo {
     browser: string
     chromedriver?: string
     dotnet?: string
+    cgm_webrtc?: string
   }
   resources: {
     cpu_percent: number
@@ -276,6 +312,7 @@ export interface SystemInfo {
   installed_count: number
   running_count: number
   browser: BrowserStatus
+  native?: NativeHubStatus
   queue: {
     running: boolean
     waiting_count: number

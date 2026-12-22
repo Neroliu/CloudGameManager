@@ -37,6 +37,37 @@ jobs:
         working-directory: web
         run: npm run build
 
+  native-sidecar-test:
+    name: Native Sidecar Tests & Build (Go)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: "native_webrtc/go.sum"
+      - name: Install native codec libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libavcodec-dev \
+            libavutil-dev \
+            libswscale-dev \
+            libopus-dev
+      - name: Run go test
+        working-directory: native_webrtc
+        run: CGO_ENABLED=1 go test -v ./...
+      - name: Build cgm-webrtc binary
+        working-directory: native_webrtc
+        run: |
+          mkdir -p bin
+          if [ -d ./cmd/cgm-webrtc ]; then
+            CGO_ENABLED=1 go build -o bin/cgm-webrtc ./cmd/cgm-webrtc
+          else
+            CGO_ENABLED=1 go build -o bin/cgm-webrtc .
+          fi
+
   publish-webui:
     name: Publish Prebuilt WebUI Bundle (webui-latest)
     needs: [backend-test, frontend-build]

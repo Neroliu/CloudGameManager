@@ -44,6 +44,8 @@ class SettingsStore:
             browser_headless=self._config.browser_headless,
             browser_cdp_port=self._config.browser_cdp_port,
             login_browser_cdp_port=self._config.login_browser_cdp_port,
+            native_sidecar_port=self._config.native_sidecar_port,
+            native_sidecar_idle_timeout_minutes=self._config.native_sidecar_idle_timeout_minutes,
             browser_idle_timeout_sec=self._config.browser_idle_timeout_sec,
             self_update_repo_url=self._config.self_update_repo_url,
             self_update_branch=self._config.self_update_branch,
@@ -148,7 +150,7 @@ class InstanceStore:
         if not isinstance(port, int) or port < 1 or port > 65535:
             raise ValueError(f"端口 {port} 超出有效 TCP 范围 (1-65535)")
         if reserved_ports and port in reserved_ports:
-            raise ValueError(f"端口 {port} 与 Manager 或共享浏览器 CDP 端口冲突")
+            raise ValueError(f"端口 {port} 与 Manager、共享浏览器 CDP 或原生侧车端口冲突")
         with self._lock:
             for rec in self._instances.values():
                 if rec.game_id != exclude_game_id and rec.port == port:

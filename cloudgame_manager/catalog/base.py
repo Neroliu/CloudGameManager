@@ -16,7 +16,7 @@ from urllib.parse import quote
 import httpx
 
 from cloudgame_manager.config import detect_browser_path
-from cloudgame_manager.models import GameInstanceRecord, ManagerSettings, QueuedTask
+from cloudgame_manager.models import GameInstanceRecord, ManagerSettings, QueuedTask, validate_transport_mode
 
 logger = logging.getLogger("cloudgame_manager.catalog")
 
@@ -86,7 +86,12 @@ def apply_proxy_and_extra_env(
         env["HTTPS_PROXY"] = settings.https_proxy
         env["https_proxy"] = settings.https_proxy
 
-    protected_upper = {k.upper() for k in protected_keys} | {"CGM_ACCESS_TOKEN"}
+    protected_upper = {k.upper() for k in protected_keys} | {
+        "CGM_ACCESS_TOKEN",
+        "CGM_TRANSPORT_MODE",
+        "CGM_NATIVE_SIDECAR_URL",
+        "CGM_NATIVE_SIDECAR_TOKEN",
+    }
     for k, v in (instance.extra_env or {}).items():
         key = str(k).strip()
         if not key:
@@ -103,6 +108,25 @@ def apply_proxy_and_extra_env(
         merged_no_proxy = merge_no_proxy(env.get("NO_PROXY") or env.get("no_proxy") or "")
         env["NO_PROXY"] = merged_no_proxy
         env["no_proxy"] = merged_no_proxy
+    return env
+
+
+def apply_transport_env(
+    env: dict[str, str],
+    *,
+    instance: GameInstanceRecord,
+    prefix: str,
+    transport_mode: str | None = None,
+    native_sidecar_url: str = "",
+    native_sidecar_token: str = "",
+) -> dict[str, str]:
+    """Inject generic CGM_* native transport env vars and game-prefixed <PREFIX>_TRANSPORT_MODE."""
+    raw_mode = transport_mode if (transport_mode is not None and str(transport_mode).strip()) else instance.transport_mode
+    effective_mode = validate_transport_mode(str(raw_mode))
+    env["CGM_TRANSPORT_MODE"] = effective_mode
+    env[f"{prefix}_TRANSPORT_MODE"] = effective_mode
+    env["CGM_NATIVE_SIDECAR_URL"] = native_sidecar_url or ""
+    env["CGM_NATIVE_SIDECAR_TOKEN"] = native_sidecar_token or ""
     return env
 
 
@@ -266,6 +290,9 @@ class GameAdapter(ABC):
         browser_cdp_url: str,
         browser_profiles_dir: Path,
         browser_login_cdp_url: str = "",
+        transport_mode: str | None = None,
+        native_sidecar_url: str = "",
+        native_sidecar_token: str = "",
     ) -> dict[str, str]:
         """Return environment variables injected into the game subprocess."""
 

@@ -9,6 +9,7 @@ import StatusBadge from '../components/StatusBadge.vue'
 type PoolName = 'task' | 'login'
 
 const busyPool = ref<string | null>(null)
+const busyNative = ref(false)
 const selectedShotPool = ref<PoolName>('task')
 const screenshotUrl = ref('')
 const autoRefreshShot = ref(false)
@@ -52,6 +53,22 @@ async function browserAction(pool: PoolName | 'all', action: 'start' | 'stop' | 
     notify(err instanceof Error ? err.message : String(err), 'error')
   } finally {
     busyPool.value = null
+  }
+}
+
+async function nativeAction(action: 'start' | 'stop' | 'restart', force = false) {
+  busyNative.value = true
+  try {
+    const res = await apiRequest(`/api/native/${action}`, {
+      method: 'POST',
+      body: action === 'start' ? {} : { force },
+    })
+    notify(res.message, 'success')
+    await refreshOverview(true)
+  } catch (err) {
+    notify(err instanceof Error ? err.message : String(err), 'error')
+  } finally {
+    busyNative.value = false
   }
 }
 
@@ -207,6 +224,119 @@ onBeforeUnmount(() => {
             </dd>
           </div>
         </dl>
+      </div>
+    </div>
+
+    <!-- NativeStreamHub (cgm-webrtc) Panel -->
+    <div class="surface-card rounded-2xl p-5 space-y-4">
+      <div class="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <div class="flex flex-wrap items-center gap-2">
+            <h3 class="text-sm font-semibold">原生协议流媒体中心（NativeStreamHub / cgm-webrtc）</h3>
+            <StatusBadge
+              :tone="store.nativeStatus?.available ? 'ok' : 'warn'"
+              :label="store.nativeStatus?.available ? '二进制可用' : '二进制未安装'"
+            />
+            <StatusBadge
+              :tone="store.nativeStatus?.running ? 'info' : 'muted'"
+              :pulse="Boolean(store.nativeStatus?.running)"
+              :label="store.nativeStatus?.running ? '运行中' : '已休眠'"
+            />
+          </div>
+          <p class="mt-0.5 text-[11px] text-muted">
+            用于低内存「原生协议模式」的 Go WebRTC/H.264/Opus 侧车，任务启用原生模式时自动按需拉起，空闲超时后自动回收。
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            v-if="!store.nativeStatus?.running"
+            type="button"
+            :disabled="busyNative || !store.nativeStatus?.available"
+            class="inline-flex items-center gap-1 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+            @click="nativeAction('start')"
+          >
+            <Play class="h-3.5 w-3.5" /> 启动
+          </button>
+          <template v-else>
+            <button
+              type="button"
+              :disabled="busyNative"
+              class="elevated-card inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs hover:border-sky-400/60 disabled:opacity-50"
+              @click="nativeAction('restart', false)"
+            >
+              <RotateCw class="h-3.5 w-3.5" /> 重启
+            </button>
+            <button
+              type="button"
+              :disabled="busyNative"
+              class="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1.5 text-xs text-rose-300 hover:bg-rose-500/25 disabled:opacity-50"
+              @click="nativeAction('stop', false)"
+            >
+              <Square class="h-3.5 w-3.5" /> 停止
+            </button>
+            <button
+              v-if="(store.nativeStatus?.active_lease_count ?? 0) > 0"
+              type="button"
+              :disabled="busyNative"
+              class="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+              @click="nativeAction('stop', true)"
+            >
+              <ShieldAlert class="h-3.5 w-3.5" /> 强停
+            </button>
+          </template>
+        </div>
+      </div>
+
+      <dl class="grid grid-cols-1 gap-x-6 gap-y-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
+        <div class="flex justify-between gap-2">
+          <dt class="text-muted">侧车端点</dt>
+          <dd class="font-mono text-sky-400">{{ store.nativeStatus?.url || '-' }}</dd>
+        </div>
+        <div class="flex justify-between gap-2">
+          <dt class="text-muted">PID / 内存</dt>
+          <dd class="font-mono">
+            {{ store.nativeStatus?.pid ?? '-' }} / {{ store.nativeStatus?.memory_mb ?? 0 }} MB
+          </dd>
+        </div>
+        <div class="flex justify-between gap-2">
+          <dt class="text-muted">活跃租约 / 会话</dt>
+          <dd class="font-mono text-amber-300">
+            {{ store.nativeStatus?.active_lease_count ?? 0 }} 租约 · {{ store.nativeStatus?.sidecar_active_sessions ?? 0 }} 会话
+          </dd>
+        </div>
+        <div class="flex justify-between gap-2">
+          <dt class="text-muted">支持协议</dt>
+          <dd class="font-mono">
+            {{ store.nativeStatus?.protocols?.length ? store.nativeStatus.protocols.join(', ') : '-' }}
+          </dd>
+        </div>
+        <div class="flex justify-between gap-2">
+          <dt class="text-muted">空闲超时</dt>
+          <dd class="font-mono">
+            {{ store.nativeStatus?.idle_timeout_minutes ? `${store.nativeStatus.idle_timeout_minutes} 分钟` : '常驻' }}
+          </dd>
+        </div>
+        <div class="flex justify-between gap-2">
+          <dt class="text-muted">二进制路径</dt>
+          <dd class="truncate font-mono text-muted" :title="store.nativeStatus?.binary_path || '未检测到 cgm-webrtc'">
+            {{ store.nativeStatus?.binary_path || '未检测到 cgm-webrtc' }}
+          </dd>
+        </div>
+      </dl>
+
+      <div
+        v-if="store.nativeStatus?.active_leases && store.nativeStatus.active_leases.length > 0"
+        class="rounded-xl bg-black/20 p-3 text-xs space-y-1"
+      >
+        <div class="text-muted font-medium">当前活跃原生租约</div>
+        <div
+          v-for="lease in store.nativeStatus.active_leases"
+          :key="lease.lease_id"
+          class="flex items-center justify-between font-mono text-[11px]"
+        >
+          <span class="text-amber-300">{{ lease.game_id }}/{{ lease.account_tag }} ({{ lease.purpose }})</span>
+          <span class="text-muted">{{ lease.lease_id }}</span>
+        </div>
       </div>
     </div>
 
