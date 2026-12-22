@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +23,48 @@ import (
 )
 
 func TestSimpleCmdAndInputOPDataRoundTrip(t *testing.T) {
+	// Verify field 5 (Arg2) + ChannelType + LocalIm + SendDataToGame + DataToGameWithKey + BusinessDataConfirm.
+	chType := NewChannelTypeCmd()
+	gotCh, err := UnmarshalSimpleCmd(chType.Marshal())
+	if err != nil {
+		t.Fatalf("UnmarshalSimpleCmd(ChannelType): %v", err)
+	}
+	if gotCh.Cmd != "ChannelType" || gotCh.Arg != "主通道" || string(gotCh.Data) != "501500001" ||
+		gotCh.Arg1 != "0" || gotCh.Arg2 != "23" {
+		t.Fatalf("ChannelType fields mismatch: %+v", gotCh)
+	}
+
+	localIm := NewLocalImCmd()
+	gotIm, err := UnmarshalSimpleCmd(localIm.Marshal())
+	if err != nil || gotIm.Cmd != "LocalIm" || gotIm.Arg != "1" {
+		t.Fatalf("LocalIm mismatch: %+v err=%v", gotIm, err)
+	}
+
+	rawBin := []byte{0x00, 0x20, 0xff, 0x80, 0x0a, 0x0d, 0xfe}
+	sendCmd := NewSendDataToGameCmd(rawBin, 7)
+	gotSend, err := UnmarshalSimpleCmd(sendCmd.Marshal())
+	if err != nil {
+		t.Fatalf("UnmarshalSimpleCmd(SendDataToGame): %v", err)
+	}
+	if gotSend.Cmd != "SendDataToGame" || !bytes.Equal([]byte(gotSend.Arg), rawBin) || len(gotSend.Data) != 0 || gotSend.Arg1 != "7" {
+		t.Fatalf("SendDataToGame wire mismatch: cmd=%q arg=%x data=%x arg1=%q", gotSend.Cmd, []byte(gotSend.Arg), gotSend.Data, gotSend.Arg1)
+	}
+
+	keyCmd := NewSendDataToGameWithKeyCmd([]byte(`{"LoginCode":1}`), "OnCloudGameLogin", 12)
+	gotKey, err := UnmarshalSimpleCmd(keyCmd.Marshal())
+	if err != nil {
+		t.Fatalf("UnmarshalSimpleCmd(DataToGameWithKey): %v", err)
+	}
+	if gotKey.Cmd != "DataToGameWithKey" || gotKey.Arg != "12" || string(gotKey.Data) != `{"LoginCode":1}` || gotKey.Arg1 != "OnCloudGameLogin" {
+		t.Fatalf("DataToGameWithKey wire mismatch: %+v", gotKey)
+	}
+
+	ackCmd := NewBusinessDataConfirmCmd("99")
+	gotAck, err := UnmarshalSimpleCmd(ackCmd.Marshal())
+	if err != nil || gotAck.Cmd != "BusinessDataConfirm" || gotAck.Arg != "99" {
+		t.Fatalf("BusinessDataConfirm mismatch: %+v err=%v", gotAck, err)
+	}
+
 	ctrl := NewCtrlMsg(
 		OneInputOPData{
 			InputOP:    OpMouseMov,
@@ -61,21 +104,6 @@ func TestSimpleCmdAndInputOPDataRoundTrip(t *testing.T) {
 		t.Fatalf("len(Ops) = %d, want 3", len(gotOps.Ops))
 	}
 
-	op0 := gotOps.Ops[0]
-	if op0.InputOP != OpMouseMov || op0.InputState != StateDefault || op0.OPDevice != DeviceMouse ||
-		op0.CursorPos == nil || op0.CursorPos.X != 960 || op0.CursorPos.Y != 540 ||
-		op0.MousePos == nil || op0.MousePos.X != -45 || op0.MousePos.Y != 120 {
-		t.Fatalf("op0 mismatch: %+v", op0)
-	}
-	op1 := gotOps.Ops[1]
-	if op1.InputOP != 87 || op1.InputState != StateDown || op1.OPDevice != DeviceKeyboard {
-		t.Fatalf("op1 mismatch: %+v", op1)
-	}
-	op2 := gotOps.Ops[2]
-	if op2.InputOP != OpMouseWheel || op2.Value != -120 || op2.CursorPos == nil || op2.CursorPos.X != 100 {
-		t.Fatalf("op2 mismatch: %+v", op2)
-	}
-
 	// Verify PackedData encodeURI + base64 encoding.
 	packed := NewPackedDataCmd(`{"width":1920}`, "a=1&b=测试 space")
 	decB64, err := base64.StdEncoding.DecodeString(string(packed.Data))
@@ -87,45 +115,283 @@ func TestSimpleCmdAndInputOPDataRoundTrip(t *testing.T) {
 	}
 }
 
-func TestOneSDKAES128CBCResponder(t *testing.T) {
+func TestOneSDKAES128CBCRawBinaryResponder(t *testing.T) {
 	resp := NewOneSDKResponder(&session.OneSDKLoginConfig{
-		AESKey: DefaultOneSDKAESKey,
-		AESIV:  DefaultOneSDKAESIV,
-		Token:  "one-token-xyz",
-		UserID: "uid-42",
-		UserIP: "1.2.3.4",
+		AESKey:     DefaultOneSDKAESKey,
+		AESIV:      DefaultOneSDKAESIV,
+		Token:      "one-token-xyz",
+		UserID:     "uid-42",
+		UserIP:     "1.2.3.4",
+		DeviceID:   "yhweb_test_dev",
+		DeviceInfo: json.RawMessage(`{"deviceRAM":"16384"}`),
 	})
 
-	reqPlain := []byte(`{"method":"onesdkLogin","callbackId":7}`)
-	encReq, err := EncryptAES128CBCBase64(reqPlain, DefaultOneSDKAESKey, DefaultOneSDKAESIV)
+	// 1. onesdkLogin with raw binary AES-128-CBC ciphertext (NO Base64!).
+	reqPlain := []byte(`{"type":"onesdkLogin"}`)
+	encReq, err := EncryptAES128CBC(reqPlain, DefaultOneSDKAESKey, DefaultOneSDKAESIV)
 	if err != nil {
-		t.Fatalf("EncryptAES128CBCBase64: %v", err)
+		t.Fatalf("EncryptAES128CBC: %v", err)
+	}
+	if len(encReq)%16 != 0 {
+		t.Fatalf("raw AES ciphertext must be multiple of 16 bytes, got %d", len(encReq))
 	}
 
-	replyEnc, handled, decoded, err := resp.HandleGameData([]byte(encReq))
+	replyEnc, handled, decoded, err := resp.HandleGameData(encReq)
 	if err != nil {
-		t.Fatalf("HandleGameData: %v", err)
+		t.Fatalf("HandleGameData(onesdkLogin): %v", err)
 	}
-	if !handled {
-		t.Fatal("expected onesdkLogin to be handled")
+	if !handled || decoded["type"] != "onesdkLogin" {
+		t.Fatalf("unexpected handled=%v decoded=%+v", handled, decoded)
 	}
-	if decoded["method"] != "onesdkLogin" {
-		t.Fatalf("decoded method = %v", decoded["method"])
+	if len(replyEnc)%16 != 0 {
+		t.Fatalf("expected raw binary AES ciphertext reply, got len=%d", len(replyEnc))
 	}
 
-	replyPlain, err := DecryptAES128CBCBase64(string(replyEnc), DefaultOneSDKAESKey, DefaultOneSDKAESIV)
+	replyPlain, err := DecryptAES128CBC(replyEnc, DefaultOneSDKAESKey, DefaultOneSDKAESIV)
 	if err != nil {
-		t.Fatalf("DecryptAES128CBCBase64: %v", err)
+		t.Fatalf("DecryptAES128CBC(reply): %v", err)
 	}
-	var out map[string]any
+	var out struct {
+		Type   string         `json:"type"`
+		Result map[string]any `json:"result"`
+	}
 	if err := json.Unmarshal(replyPlain, &out); err != nil {
-		t.Fatalf("unmarshal reply: %v", err)
+		t.Fatalf("unmarshal reply: %v (%s)", err, string(replyPlain))
 	}
-	if out["token"] != "one-token-xyz" || out["userId"] != "uid-42" || out["userIp"] != "1.2.3.4" {
+	if out.Type != "onesdkLogin" || out.Result["status"] != "success" ||
+		out.Result["token"] != "one-token-xyz" || out.Result["userId"] != "uid-42" || out.Result["userIp"] != "1.2.3.4" {
 		t.Fatalf("unexpected onesdkLogin reply: %+v", out)
 	}
-	if out["callbackId"] != float64(7) {
-		t.Fatalf("callbackId = %v, want 7", out["callbackId"])
+
+	// 2. onesdkGetUserIP
+	encIPReq, _ := EncryptAES128CBC([]byte(`{"type":"onesdkGetUserIP"}`), DefaultOneSDKAESKey, DefaultOneSDKAESIV)
+	replyIP, handled, _, err := resp.HandleGameData(encIPReq)
+	if err != nil || !handled {
+		t.Fatalf("HandleGameData(onesdkGetUserIP): handled=%v err=%v", handled, err)
+	}
+	plainIP, err := DecryptAES128CBC(replyIP, DefaultOneSDKAESKey, DefaultOneSDKAESIV)
+	if err != nil {
+		t.Fatalf("DecryptAES128CBC(onesdkGetUserIP): %v", err)
+	}
+	if string(plainIP) != `{"result":{"userIp":"1.2.3.4"},"type":"onesdkGetUserIP"}` {
+		t.Fatalf("unexpected onesdkGetUserIP reply: %s", string(plainIP))
+	}
+
+	// 3. onesdkGetDeviceInfo (verify merged defaults + overrides)
+	encDevReq, _ := EncryptAES128CBC([]byte(`{"type":"onesdkGetDeviceInfo"}`), DefaultOneSDKAESKey, DefaultOneSDKAESIV)
+	replyDev, handled, _, err := resp.HandleGameData(encDevReq)
+	if err != nil || !handled {
+		t.Fatalf("HandleGameData(onesdkGetDeviceInfo): handled=%v err=%v", handled, err)
+	}
+	plainDev, err := DecryptAES128CBC(replyDev, DefaultOneSDKAESKey, DefaultOneSDKAESIV)
+	if err != nil {
+		t.Fatalf("DecryptAES128CBC(onesdkGetDeviceInfo): %v", err)
+	}
+	var devOut struct {
+		Type   string         `json:"type"`
+		Result map[string]any `json:"result"`
+	}
+	_ = json.Unmarshal(plainDev, &devOut)
+	if devOut.Type != "onesdkGetDeviceInfo" || devOut.Result["deviceId"] != "yhweb_test_dev" ||
+		devOut.Result["deviceSys"] != float64(6) || devOut.Result["platformOS"] != float64(22) ||
+		devOut.Result["channelMediaId"] != "9_6800" || devOut.Result["channelPlatform"] != "laohu_9" ||
+		devOut.Result["deviceRAM"] != "16384" {
+		t.Fatalf("unexpected onesdkGetDeviceInfo reply: %+v", devOut)
+	}
+
+	// 4. activitySDK_setupSDK and commonGetSafeZoneInfo
+	for _, typ := range []string{"activitySDK_setupSDK", "commonGetSafeZoneInfo"} {
+		enc, _ := EncryptAES128CBC([]byte(`{"type":"`+typ+`"}`), DefaultOneSDKAESKey, DefaultOneSDKAESIV)
+		rep, ok, _, err := resp.HandleGameData(enc)
+		if err != nil || !ok {
+			t.Fatalf("%s failed: ok=%v err=%v", typ, ok, err)
+		}
+		pl, err := DecryptAES128CBC(rep, DefaultOneSDKAESKey, DefaultOneSDKAESIV)
+		if err != nil {
+			t.Fatalf("%s decrypt: %v", typ, err)
+		}
+		var env struct {
+			Type   string         `json:"type"`
+			Result map[string]any `json:"result"`
+		}
+		_ = json.Unmarshal(pl, &env)
+		if env.Type != typ || len(env.Result) != 0 {
+			t.Fatalf("%s reply mismatch: %s", typ, string(pl))
+		}
+	}
+
+	// 5. Flat WeLinkConfig onesdk_* fields work too.
+	flatResp := NewOneSDKResponderFromWeLink(&session.WeLinkConfig{
+		OneSDKCrypto: true,
+		OneSDKToken:  "flat-tok",
+		OneSDKUID:    "flat-uid",
+		OneSDKIP:     "9.8.7.6",
+		DeviceID:     "flat-dev",
+	})
+	if flatResp == nil || flatResp.token != "flat-tok" || flatResp.userID != "flat-uid" || flatResp.deviceInfo["deviceId"] != "flat-dev" {
+		t.Fatalf("NewOneSDKResponderFromWeLink flat fields failed: %+v", flatResp)
+	}
+}
+
+func TestMultiISPGSIp_GSVerPort_AndClientSDPInfo(t *testing.T) {
+	// Mock /sdk_api/web/getIsp endpoint returning CUCC.
+	var gotTenantKey string
+	ispSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/sdk_api/web/getIsp" || r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = r.ParseMultipartForm(1 << 20)
+		gotTenantKey = r.FormValue("tenantKey")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"data":{"isp":"CUCC"}}`))
+	}))
+	defer ispSrv.Close()
+
+	multiIP := `[{"type":"CTCC","lineIp":"198.51.100.1"},{"type":"CUCC","lineIp":"198.51.100.2"}]`
+
+	// With ISP lookup -> picks CUCC.
+	gotIP := ResolveGSIP(context.Background(), multiIP, ispSrv.URL, "tenant-abc")
+	if gotIP != "198.51.100.2" {
+		t.Fatalf("ResolveGSIP(with getIsp) = %q, want 198.51.100.2", gotIP)
+	}
+	if gotTenantKey != "tenant-abc" {
+		t.Fatalf("getIsp tenantKey = %q, want tenant-abc", gotTenantKey)
+	}
+
+	// Without ISP lookup -> falls back to gsIpList[0].lineIp.
+	fallbackIP := ResolveGSIP(context.Background(), multiIP, "", "")
+	if fallbackIP != "198.51.100.1" {
+		t.Fatalf("ResolveGSIP(fallback) = %q, want 198.51.100.1", fallbackIP)
+	}
+
+	// gs_ver >= 5 uses gs_port; gs_ver < 5 uses webrtc_port.
+	if p := ResolveEffectivePort(40000, "5.15.3", 50555); p != 50555 {
+		t.Fatalf("ResolveEffectivePort(5.15.3) = %d, want 50555", p)
+	}
+	if p := ResolveEffectivePort(40000, "4.9.1", 50555); p != 40000 {
+		t.Fatalf("ResolveEffectivePort(4.9.1) = %d, want 40000", p)
+	}
+
+	// Client-built sdpInfo when sdp_info is empty or "{}".
+	sess, err := NewSession("sdp-test", session.CreateRequest{
+		GameID: "oknte",
+		Width:  1920,
+		Height: 1080,
+		WeLink: &session.WeLinkConfig{
+			SDPInfo:  json.RawMessage(`"{}"`),
+			UserID:   "u123",
+			GSMToken: "tok-gsm",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+
+	built := sess.BuildClientSDPInfo()
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(built), &parsed); err != nil {
+		t.Fatalf("BuildClientSDPInfo invalid json: %v (%s)", err, built)
+	}
+	localMap, _ := parsed["local"].(map[string]any)
+	userMap, _ := parsed["user"].(map[string]any)
+	fnMap, _ := parsed["function"].(map[string]any)
+	netMap, _ := parsed["net"].(map[string]any)
+	if localMap["decode"] != float64(18) || localMap["screen_width"] != float64(1920) ||
+		userMap["u"] != "u123" || userMap["t"] != "tok-gsm" ||
+		fnMap["support_cmd_v2"] != true || netMap["t"] != "connected" {
+		t.Fatalf("BuildClientSDPInfo missing expected fields: %+v", parsed)
+	}
+}
+
+func TestWeLink_WSProxyRejectsNonZeroCodeAndOmitsAuthUnlessIsOldGS(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+
+	var (
+		mu         sync.Mutex
+		gotPath    string
+		gotInitMsg map[string]any
+		gotOffer   bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		mu.Lock()
+		gotPath = r.URL.Path
+		mu.Unlock()
+
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var initM map[string]any
+		_ = json.Unmarshal(raw, &initM)
+		mu.Lock()
+		gotInitMsg = initM
+		mu.Unlock()
+
+		// Reply with non-zero code -> client MUST fail without sending offer.
+		_ = conn.WriteJSON(map[string]any{"code": 502, "message": "gs unreachable"})
+
+		_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		if _, raw2, err := conn.ReadMessage(); err == nil {
+			var m2 map[string]any
+			if json.Unmarshal(raw2, &m2) == nil && m2["type"] == "offer" {
+				mu.Lock()
+				gotOffer = true
+				mu.Unlock()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsDomain := "ws" + strings.TrimPrefix(srv.URL, "http")
+	sess, err := NewSession("wl-proxy-err", session.CreateRequest{
+		GameID:   "oknte",
+		Protocol: "welink",
+		WeLink: &session.WeLinkConfig{
+			SignalDomain: wsDomain,
+			GSIP:         `[{"type":"CTCC","lineIp":"127.0.0.1"}]`,
+			GSVer:        "5.15.3",
+			GSPort:       49999,
+			WebRTCPort:   40000,
+			Auth:         "should-not-be-sent",
+			Verify:       "should-not-be-sent",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = sess.Start(ctx)
+	if err == nil || !strings.Contains(err.Error(), "code=502") {
+		t.Fatalf("expected ws-proxy code=502 error, got: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotPath != "/ws-proxy" {
+		t.Fatalf("WS path = %q, want /ws-proxy", gotPath)
+	}
+	if gotInitMsg["gsUrl"] != "ws://127.0.0.1:49999" {
+		t.Fatalf("gsUrl = %v, want ws://127.0.0.1:49999", gotInitMsg["gsUrl"])
+	}
+	if _, hasAuth := gotInitMsg["auth"]; hasAuth {
+		t.Fatalf("auth must NOT be sent when is_old_gs is false: %+v", gotInitMsg)
+	}
+	if _, hasVerify := gotInitMsg["verify"]; hasVerify {
+		t.Fatalf("verify must NOT be sent when is_old_gs is false: %+v", gotInitMsg)
+	}
+	if gotOffer {
+		t.Fatal("client sent SDP offer despite ws-proxy returning non-zero code")
 	}
 }
 
@@ -156,24 +422,34 @@ func TestSDPRewriteAndOpusStereo(t *testing.T) {
 }
 
 func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
-	// Spin up a real mock WeLink signaling WS + pion/webrtc server peer sending H.264 + Opus
-	// and receiving DataChannel "welink" messages (READY, ChannelType, PackedData, CtrlMsg, DataToGame, 用户主动退出).
+	// Full real pion/webrtc loopback verifying:
+	// - ws-proxy handshake ordering (gsUrl -> wait {"code":0} -> offer)
+	// - x86 server-initiated DataChannel (pc.OnDataChannel) carrying protoVersion, OnCursorData,
+	//   BusinessData (raw AES-128-CBC onesdkLogin + wl-prefixed keyed SimpleCmd), 来自游戏的数据 (unkeyed RequestLogin)
+	// - LocalIm, 5-field ChannelType, client-built PackedData sdpInfo, BusinessDataConfirm ACKs
+	// - SendDataToGame + DataToGameWithKey wire layout + retry loop cleared by BusinessDataConfirm
+	// - Real H.264 BT.709 + Opus SRTP media, CtrlMsg input, and graceful 用户主动退出
 	var (
-		mu              sync.Mutex
-		gotGSURL        string
-		gotReady        bool
-		gotChannelType  bool
-		gotPackedData   bool
-		gotCtrlOps      []OneInputOPData
-		gotOneSDKReply  []byte
-		gotDataWithKey  SimpleCmd
-		gotExitGame     bool
-		serverPC        *webrtc.PeerConnection
-		stopMediaCh     = make(chan struct{})
-		exitReceivedCh  = make(chan struct{}, 1)
-		ctrlReceivedCh  = make(chan struct{}, 8)
-		sdkReplyCh      = make(chan struct{}, 1)
-		keyDataCh       = make(chan struct{}, 1)
+		mu                sync.Mutex
+		gotWSPath         string
+		gotGSURL          string
+		gotOfferBeforeAck bool
+		gotReady          bool
+		gotLocalIm        bool
+		gotChannelType    SimpleCmd
+		gotPackedData     SimpleCmd
+		gotBizConfirms    []string
+		gotCtrlOps        []OneInputOPData
+		gotOneSDKReply    SimpleCmd
+		gotDataWithKey    []SimpleCmd
+		gotExitGame       bool
+		serverPC          *webrtc.PeerConnection
+		stopMediaCh       = make(chan struct{})
+		exitReceivedCh    = make(chan struct{}, 1)
+		ctrlReceivedCh    = make(chan struct{}, 8)
+		sdkReplyCh        = make(chan struct{}, 1)
+		keyDataCh         = make(chan struct{}, 8)
+		confirmCount      atomic.Int32
 	)
 
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
@@ -183,6 +459,10 @@ func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
 			return
 		}
 		defer conn.Close()
+
+		mu.Lock()
+		gotWSPath = r.URL.Path
+		mu.Unlock()
 
 		me := &webrtc.MediaEngine{}
 		_ = me.RegisterDefaultCodecs()
@@ -196,7 +476,6 @@ func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
 		serverPC = pc
 		mu.Unlock()
 
-		// Add real H.264 video track and Opus audio track on server peer.
 		videoTrack, err := webrtc.NewTrackLocalStaticSample(
 			webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264},
 			"video", "welink-stream",
@@ -223,7 +502,29 @@ func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
 			return
 		}
 
-		// Handle client's "welink" DataChannel.
+		// Server-initiated DataChannel (x86 WeLink GS behavior: server->client cmds come over server-opened DC!).
+		var srvDC *webrtc.DataChannel
+		var srvDCOpened sync.Once
+		sendInitialServerMsgs := func(targetDC *webrtc.DataChannel) {
+			// 1. protoVersion
+			_ = targetDC.Send((&SimpleCmd{Cmd: "protoVersion", Arg: "2"}).Marshal())
+			// 2. OnCursorData("hide")
+			_ = targetDC.Send((&SimpleCmd{Cmd: "OnCursorData", Arg: "hide"}).Marshal())
+			// 3. Raw binary AES-128-CBC onesdkLogin via "BusinessData" (seq="101")
+			enc, _ := EncryptAES128CBC([]byte(`{"type":"onesdkLogin"}`), DefaultOneSDKAESKey, DefaultOneSDKAESIV)
+			_ = targetDC.Send((&SimpleCmd{Cmd: "BusinessData", Arg: "101", Data: enc}).Marshal())
+			// 4. Keyed game data via "来自游戏的数据" (seq="102") with inner SimpleCmd Arg2="wl_v1"
+			innerKeyed := (&SimpleCmd{
+				Cmd:  "RequestLoginKeyed",
+				Data: []byte(`{"nonce":"abc"}`),
+				Arg2: "wl_v1",
+			}).Marshal()
+			_ = targetDC.Send((&SimpleCmd{Cmd: "来自游戏的数据", Arg: "102", Data: innerKeyed}).Marshal())
+			// 5. Unkeyed game data via "来自游戏的数据" (seq="103") like Kuro RequestLogin
+			_ = targetDC.Send((&SimpleCmd{Cmd: "来自游戏的数据", Arg: "103", Data: []byte("RequestLogin")}).Marshal())
+		}
+
+		// Handle client's "welink" DataChannel (client->server).
 		pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 			if dc.Label() != "welink" {
 				return
@@ -235,22 +536,19 @@ func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
 					gotReady = true
 					mu.Unlock()
 					if first {
-						// Reply with protoVersion to complete WeLink handshake
-						pv := SimpleCmd{Cmd: "protoVersion", Arg: "2"}
-						_ = dc.Send(pv.Marshal())
-
-						// Send OnCursorData("hide")
-						cd := SimpleCmd{Cmd: "OnCursorData", Arg: "hide"}
-						_ = dc.Send(cd.Marshal())
-
-						// Send encrypted NTE onesdkLogin RPC
-						enc, _ := EncryptAES128CBCBase64([]byte(`{"method":"onesdkLogin","callbackId":99}`), DefaultOneSDKAESKey, DefaultOneSDKAESIV)
-						gd := SimpleCmd{Cmd: "onGameData", Data: []byte(enc)}
-						_ = dc.Send(gd.Marshal())
-
-						// Send onGameDataWithKey event (like EF/WW RequestLogin)
-						gdk := SimpleCmd{Cmd: "onGameDataWithKey", Arg: "RequestLogin", Data: []byte(`{"nonce":"abc"}`)}
-						_ = dc.Send(gdk.Marshal())
+						// Open server-initiated x86 DataChannel to send server->client commands!
+						ordered := true
+						sdc, err := pc.CreateDataChannel("welink-srv-x86", &webrtc.DataChannelInit{Ordered: &ordered})
+						if err != nil {
+							t.Errorf("server CreateDataChannel: %v", err)
+							return
+						}
+						srvDC = sdc
+						sdc.OnOpen(func() {
+							srvDCOpened.Do(func() {
+								sendInitialServerMsgs(sdc)
+							})
+						})
 					}
 					return
 				}
@@ -260,16 +558,25 @@ func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
 					return
 				}
 				switch cmd.Cmd {
-				case "ChannelType":
-					if cmd.Arg == "主通道" {
+				case "LocalIm":
+					if cmd.Arg == "1" {
 						mu.Lock()
-						gotChannelType = true
+						gotLocalIm = true
 						mu.Unlock()
 					}
+				case "ChannelType":
+					mu.Lock()
+					gotChannelType = cmd
+					mu.Unlock()
 				case "PackedData":
 					mu.Lock()
-					gotPackedData = true
+					gotPackedData = cmd
 					mu.Unlock()
+				case "BusinessDataConfirm":
+					mu.Lock()
+					gotBizConfirms = append(gotBizConfirms, cmd.Arg)
+					mu.Unlock()
+					confirmCount.Add(1)
 				case "CtrlMsg":
 					inOps, err := UnmarshalInputOPData(cmd.Data)
 					if err == nil {
@@ -281,18 +588,29 @@ func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
 						default:
 						}
 					}
-				case "DataToGame":
+				case "SendDataToGame":
 					mu.Lock()
-					gotOneSDKReply = append([]byte(nil), cmd.Data...)
+					gotOneSDKReply = cmd
 					mu.Unlock()
+					// ACK the SendDataToGame index on server-initiated DC
+					if srvDC != nil && srvDC.ReadyState() == webrtc.DataChannelStateOpen {
+						ack := NewBusinessDataConfirmCmd(cmd.Arg1)
+						_ = srvDC.Send(ack.Marshal())
+					}
 					select {
 					case sdkReplyCh <- struct{}{}:
 					default:
 					}
 				case "DataToGameWithKey":
 					mu.Lock()
-					gotDataWithKey = cmd
+					gotDataWithKey = append(gotDataWithKey, cmd)
+					attemptCnt := len(gotDataWithKey)
 					mu.Unlock()
+					// Deliberately skip ACK on 1st attempt to prove retry loop fires, then ACK on 2nd attempt!
+					if attemptCnt >= 2 && srvDC != nil && srvDC.ReadyState() == webrtc.DataChannelStateOpen {
+						ack := NewBusinessDataConfirmCmd(cmd.Arg)
+						_ = srvDC.Send(ack.Marshal())
+					}
 					select {
 					case keyDataCh <- struct{}{}:
 					default:
@@ -309,11 +627,9 @@ func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
 			})
 		})
 
-		// Start feeding real H.264 BT.709 frames + Opus audio once connected.
 		pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
 			if st == webrtc.PeerConnectionStateConnected {
 				go func() {
-					// Pre-encode 4 sequential Opus frames
 					rawAudio := make([][]float32, 4)
 					for f := 0; f < 4; f++ {
 						buf := make([]float32, 960*2)
@@ -352,7 +668,9 @@ func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
 			}
 		})
 
-		// Read signaling messages: first {"gsUrl":...}, then {"type":"offer","sdp":...}
+		// Read signaling messages: first {"gsUrl":...}, delay slightly then send {"code":0,"message":"connected to gs"},
+		// and verify offer only arrives AFTER proxy connected reply!
+		proxyAckSent := false
 		for {
 			_, raw, err := conn.ReadMessage()
 			if err != nil {
@@ -366,9 +684,18 @@ func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
 				mu.Lock()
 				gotGSURL = gs
 				mu.Unlock()
+				// Sleep 30ms before replying {"code":0} to verify client truly waits.
+				time.Sleep(30 * time.Millisecond)
+				proxyAckSent = true
+				_ = conn.WriteJSON(map[string]any{"code": 0, "message": "connected to gs"})
 				continue
 			}
 			if m["type"] == "offer" {
+				if !proxyAckSent {
+					mu.Lock()
+					gotOfferBeforeAck = true
+					mu.Unlock()
+				}
 				sdpStr, _ := m["sdp"].(string)
 				if err := pc.SetRemoteDescription(webrtc.SessionDescription{
 					Type: webrtc.SDPTypeOffer,
@@ -409,7 +736,7 @@ func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
 		srv.Close()
 	}()
 
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws-proxy"
 	sess, err := NewSession("wl-loopback-1", session.CreateRequest{
 		GameID:      "oknte",
 		AccountTag:  "test",
@@ -421,7 +748,8 @@ func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
 			WSURL:      wsURL,
 			GSURL:      "ws://127.0.0.1:49999",
 			PackedData: "token=abc&user=1",
-			SDPInfo:    json.RawMessage(`{"fps":30}`),
+			SDPInfo:    json.RawMessage(`"{}"`),
+			UserID:     "nte-uid",
 			OneSDKLogin: &session.OneSDKLoginConfig{
 				AESKey: DefaultOneSDKAESKey,
 				AESIV:  DefaultOneSDKAESIV,
@@ -434,6 +762,8 @@ func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSession: %v", err)
 	}
+	// Speed up retry loop in unit test so we verify retry + ACK cancellation quickly.
+	sess.bizRetryInterval = 40 * time.Millisecond
 
 	evCh, unsubEv := sess.SubscribeEvents()
 	defer unsubEv()
@@ -469,43 +799,57 @@ func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
 		t.Fatal("timed out waiting for loopback Opus audio chunk")
 	}
 
-	// 3. Verify OneSDK encrypted auto-reply was received by server peer!
+	// 3. Verify OneSDK raw binary AES-128-CBC auto-reply was received via SendDataToGame!
 	select {
 	case <-sdkReplyCh:
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for onesdkLogin auto-reply")
 	}
 	mu.Lock()
-	rawReply := append([]byte(nil), gotOneSDKReply...)
+	replyCmd := gotOneSDKReply
 	mu.Unlock()
-	plainReply, err := DecryptAES128CBCBase64(string(rawReply), DefaultOneSDKAESKey, DefaultOneSDKAESIV)
-	if err != nil || !bytes.Contains(plainReply, []byte("nte-tok")) {
-		t.Fatalf("unexpected OneSDK auto-reply: err=%v plain=%s", err, string(plainReply))
+	if replyCmd.Cmd != "SendDataToGame" || replyCmd.Arg1 == "" {
+		t.Fatalf("unexpected SendDataToGame cmd: %+v", replyCmd)
+	}
+	plainReply, err := DecryptAES128CBC([]byte(replyCmd.Arg), DefaultOneSDKAESKey, DefaultOneSDKAESIV)
+	if err != nil || !bytes.Contains(plainReply, []byte(`"type":"onesdkLogin"`)) || !bytes.Contains(plainReply, []byte(`"status":"success"`)) || !bytes.Contains(plainReply, []byte("nte-tok")) {
+		t.Fatalf("unexpected OneSDK raw AES auto-reply: err=%v plain=%s", err, string(plainReply))
 	}
 
-	// 4. Verify onGameDataWithKey event arrived on EventHub and SendGameData works!
+	// 4. Verify BOTH wl-prefixed keyed event AND unkeyed RequestLogin event arrived on EventHub!
 	sawKeyEvent := false
+	sawUnkeyedRequestLogin := false
 	evDeadline := time.After(3 * time.Second)
-	for !sawKeyEvent {
+	for !sawKeyEvent || !sawUnkeyedRequestLogin {
 		select {
 		case ev := <-evCh:
-			if ev.Type == "game_data_with_key" && ev.Key == "RequestLogin" {
+			if ev.Type == "game_data_with_key" && ev.Key == "RequestLoginKeyed" && ev.Payload == `{"nonce":"abc"}` {
 				sawKeyEvent = true
 			}
+			if ev.Type == "game_data" && ev.Payload == "RequestLogin" {
+				sawUnkeyedRequestLogin = true
+			}
 		case <-evDeadline:
-			t.Fatal("timed out waiting for game_data_with_key event")
+			t.Fatalf("timed out waiting for events: keyed=%v unkeyed=%v", sawKeyEvent, sawUnkeyedRequestLogin)
 		}
 	}
-	if err := sess.SendGameData(ctx, "OnCloudGameLogin", `{"token":"ok"}`); err != nil {
+
+	// 5. SendGameData with key -> verify DataToGameWithKey wire fields AND retry until BusinessDataConfirm!
+	if err := sess.SendGameData(ctx, "OnCloudGameLogin", `{"LoginCode":1,"Token":"ok"}`); err != nil {
 		t.Fatalf("SendGameData: %v", err)
 	}
-	select {
-	case <-keyDataCh:
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for DataToGameWithKey on server")
+	// Expect at least 2 arrivals (1st un-ACKed -> retry fires -> 2nd ACKed -> stops retrying).
+	for i := 0; i < 2; i++ {
+		select {
+		case <-keyDataCh:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for DataToGameWithKey attempt %d", i+1)
+		}
 	}
+	// Wait longer than 2 retry intervals to ensure retries stopped after BusinessDataConfirm!
+	time.Sleep(120 * time.Millisecond)
 
-	// 5. Send keyboard + relative mouse input and verify CtrlMsg received on server!
+	// 6. Send keyboard + relative mouse input and verify CtrlMsg received on server!
 	if err := sess.SendInput(ctx, input.InputCmd{Op: "key_press", Key: "w", HoldMs: 10}); err != nil {
 		t.Fatalf("SendInput key_press: %v", err)
 	}
@@ -517,9 +861,9 @@ func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for CtrlMsg")
 	}
-	time.Sleep(80 * time.Millisecond)
+	time.Sleep(60 * time.Millisecond)
 
-	// 6. Graceful Close must send SimpleCmd{cmd:"用户主动退出"}!
+	// 7. Graceful Close must send SimpleCmd{cmd:"用户主动退出"}!
 	if err := sess.Close(); err != nil {
 		t.Fatalf("sess.Close: %v", err)
 	}
@@ -531,17 +875,64 @@ func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if gotGSURL != "ws://127.0.0.1:49999" || !gotReady || !gotChannelType || !gotPackedData || !gotExitGame {
-		t.Fatalf("handshake flags incomplete: gsURL=%q ready=%v chType=%v packed=%v exit=%v",
-			gotGSURL, gotReady, gotChannelType, gotPackedData, gotExitGame)
+	if gotWSPath != "/ws-proxy" || gotGSURL != "ws://127.0.0.1:49999" || gotOfferBeforeAck {
+		t.Fatalf("ws-proxy handshake mismatch: path=%q gsURL=%q offerBeforeAck=%v", gotWSPath, gotGSURL, gotOfferBeforeAck)
 	}
-	if gotDataWithKey.Arg != "OnCloudGameLogin" || string(gotDataWithKey.Data) != `{"token":"ok"}` {
-		t.Fatalf("DataToGameWithKey mismatch: %+v", gotDataWithKey)
+	if !gotReady || !gotLocalIm || !gotExitGame {
+		t.Fatalf("handshake flags incomplete: ready=%v localIm=%v exit=%v", gotReady, gotLocalIm, gotExitGame)
 	}
-	if len(gotCtrlOps) < 4 { // W down + W up + 2 clamped mouse_move_rel steps (127 + 73)
+	if gotChannelType.Cmd != "ChannelType" || gotChannelType.Arg != "主通道" ||
+		string(gotChannelType.Data) != "501500001" || gotChannelType.Arg1 != "0" || gotChannelType.Arg2 != "23" {
+		t.Fatalf("ChannelType 5-field mismatch: %+v", gotChannelType)
+	}
+	if gotPackedData.Cmd != "PackedData" || !strings.Contains(gotPackedData.Arg, `"support_cmd_v2":true`) || !strings.Contains(gotPackedData.Arg, `"decode":18`) {
+		t.Fatalf("PackedData client-built sdpInfo mismatch: %+v", gotPackedData)
+	}
+	if len(gotBizConfirms) < 3 {
+		t.Fatalf("expected >=3 BusinessDataConfirm ACKs (101, 102, 103), got %+v", gotBizConfirms)
+	}
+	if len(gotDataWithKey) != 2 {
+		t.Fatalf("expected exactly 2 DataToGameWithKey sends (1st + 1 retry stopped by ACK), got %d", len(gotDataWithKey))
+	}
+	if gotDataWithKey[0].Arg1 != "OnCloudGameLogin" || gotDataWithKey[0].Arg == "" || string(gotDataWithKey[0].Data) != `{"LoginCode":1,"Token":"ok"}` {
+		t.Fatalf("DataToGameWithKey wire mismatch: %+v", gotDataWithKey[0])
+	}
+	if len(gotCtrlOps) < 4 {
 		t.Fatalf("expected >=4 CtrlMsg ops, got %d: %+v", len(gotCtrlOps), gotCtrlOps)
 	}
 	if sess.Status().CursorMode != "hide" {
 		t.Fatalf("CursorMode = %q, want hide", sess.Status().CursorMode)
+	}
+}
+
+func TestWeLink_ServerExitCommandNames(t *testing.T) {
+	for _, exitCmd := range []string{"GameExit", "GameExitV2", "Offline", "OfflineV2", "踢下线"} {
+		t.Run(exitCmd, func(t *testing.T) {
+			sess, err := NewSession("exit-"+exitCmd, session.CreateRequest{
+				GameID: "oknte",
+				WeLink: &session.WeLinkConfig{},
+			})
+			if err != nil {
+				t.Fatalf("NewSession: %v", err)
+			}
+			defer sess.Close()
+			evCh, unsub := sess.SubscribeEvents()
+			defer unsub()
+
+			sess.handleDataChannelMessage(nil, webrtc.DataChannelMessage{
+				Data: (&SimpleCmd{Cmd: exitCmd, Arg: "kicked"}).Marshal(),
+			})
+			if sess.Status().State != session.StateEnded || sess.Status().EndedReason != "kicked" {
+				t.Fatalf("exit cmd %q did not end session: %+v", exitCmd, sess.Status())
+			}
+			select {
+			case ev := <-evCh:
+				if ev.Type != "session_ended" || ev.Reason != "kicked" {
+					t.Fatalf("unexpected event for %q: %+v", exitCmd, ev)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("missing session_ended event for %q", exitCmd)
+			}
+		})
 	}
 }

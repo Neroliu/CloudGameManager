@@ -58,33 +58,61 @@ type OneSDKLoginConfig struct {
 	Token      string          `json:"token"`
 	UserID     string          `json:"user_id"`
 	UserIP     string          `json:"user_ip"`
+	DeviceID   string          `json:"device_id,omitempty"`
 	DeviceInfo json.RawMessage `json:"device_info,omitempty"`
 }
 
 // WeLinkConfig configures a WeLink native WebRTC session (oknte, okef, okww).
 type WeLinkConfig struct {
-	WSURL       string             `json:"ws_url"`
-	GSURL       string             `json:"gs_url"`
-	GSIP        string             `json:"gs_ip"`
-	WebRTCPort  int                `json:"webrtc_port"`
-	ISPURL      string             `json:"isp_url,omitempty"`
-	PackedData  string             `json:"packed_data,omitempty"`
-	SDPInfo     json.RawMessage    `json:"sdp_info,omitempty"`
-	Auth        string             `json:"auth,omitempty"`
-	Verify      string             `json:"verify,omitempty"`
-	OneSDKLogin *OneSDKLoginConfig `json:"onesdk_login,omitempty"`
+	WSURL            string             `json:"ws_url"`
+	SignalDomain     string             `json:"signal_domain,omitempty"`
+	GSURL            string             `json:"gs_url"`
+	GSIP             string             `json:"gs_ip"`
+	WebRTCPort       int                `json:"webrtc_port"`
+	GSVer            string             `json:"gs_ver,omitempty"`
+	GSPort           int                `json:"gs_port,omitempty"`
+	ISPURL           string             `json:"isp_url,omitempty"`
+	TenantKey        string             `json:"tenant_key,omitempty"`
+	IsOldGS          bool               `json:"is_old_gs,omitempty"`
+	PackedData       string             `json:"packed_data,omitempty"`
+	SDPInfo          json.RawMessage    `json:"sdp_info,omitempty"`
+	UserID           string             `json:"user_id,omitempty"`
+	GSMToken         string             `json:"gsm_token,omitempty"`
+	PlayerID         string             `json:"player_id,omitempty"`
+	PlayerRole       string             `json:"player_role,omitempty"`
+	CodecType        int                `json:"codec_type,omitempty"`
+	SDKVersion       string             `json:"sdk_version,omitempty"`
+	Auth             string             `json:"auth,omitempty"`
+	Verify           string             `json:"verify,omitempty"`
+	OneSDKLogin      *OneSDKLoginConfig `json:"onesdk_login,omitempty"`
+	OneSDKCrypto     bool               `json:"onesdk_crypto,omitempty"`
+	OneSDKToken      string             `json:"onesdk_token,omitempty"`
+	OneSDKUID        string             `json:"onesdk_uid,omitempty"`
+	OneSDKIP         string             `json:"onesdk_ip,omitempty"`
+	OneSDKDeviceInfo json.RawMessage    `json:"onesdk_device_info,omitempty"`
+	DeviceID         string             `json:"device_id,omitempty"`
 }
 
 // MiHoYoConfig configures a miHoYo Cloud native WebRTC session (bgi, m7a).
 type MiHoYoConfig struct {
 	WSURL               string          `json:"ws_url"`
 	GameToken           string          `json:"game_token"`
+	AID                 string          `json:"aid,omitempty"`
+	SDKVersion          string          `json:"sdk_version,omitempty"`
+	TerminalType        int32           `json:"terminal_type,omitempty"`
+	OfflineMockInfo     string          `json:"offline_mock_info,omitempty"`
 	SID                 string          `json:"sid,omitempty"`
 	PodID               string          `json:"pod_id,omitempty"`
+	GameConfig          []byte          `json:"game_config,omitempty"`
 	GameSvrAddr         string          `json:"game_svr_addr,omitempty"`
 	RTCUDPPort          int             `json:"rtc_udp_port,omitempty"`
 	ControlChannelURL   string          `json:"control_channel_url,omitempty"`
 	ComboLoginResult    json.RawMessage `json:"combo_login_result,omitempty"`
+	DeviceID            string          `json:"device_id,omitempty"`
+	AppID               string          `json:"app_id,omitempty"`
+	ChannelID           string          `json:"channel_id,omitempty"`
+	OpenID              string          `json:"open_id,omitempty"`
+	ComboToken          string          `json:"combo_token,omitempty"`
 	AutoAcceptAgreement bool            `json:"auto_accept_agreement"`
 }
 

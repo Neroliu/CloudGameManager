@@ -27,6 +27,11 @@ const (
 
 // miHoYo Cloud PaaS CmdIds.
 const (
+	CmdKcpConnectSync           uint16 = 1250
+	CmdKcpConnectSyncAck        uint16 = 1251
+	CmdKcpConnectAck            uint16 = 1252
+	CmdKcpPing                  uint16 = 1253
+	CmdKcpPong                  uint16 = 1254
 	CmdReliableMessageQueueData uint16 = 1900
 	CmdStartGameReq             uint16 = 20001
 	CmdStartGameRsp             uint16 = 20002
@@ -35,6 +40,20 @@ const (
 	CmdRtcNotPlayingTips        uint16 = 20014
 	CmdRtcKeepPlaying           uint16 = 20015
 	CmdHeartbeat                uint16 = 20029
+)
+
+// Default StartGameReq parameters matching live cg-sdk 6.2.0.25.
+const (
+	DefaultSDKVersion          = "6.2.0.25"
+	DefaultTerminalType  int32 = 16
+)
+
+// RMQ message types (proto.common.ReliableMessageQueueData.msg_type).
+const (
+	RMQMsgTypeNormal     uint32 = 1
+	RMQMsgTypeReTransmit uint32 = 2
+	RMQMsgTypeRebuilt    uint32 = 3
+	RMQMsgTypeAck        uint32 = 4
 )
 
 // RtcDataChannel DataType enum (CmdId=20010 field 1).
@@ -52,6 +71,13 @@ const (
 	DataTypeIMEClipboard     uint32 = 14
 	DataTypeGamepadKey       uint32 = 17
 	DataTypeTouchEventList   uint32 = 21
+)
+
+// RtcMouseButton enum (proto.msg.RtcMouse.button_type).
+const (
+	RtcMouseButtonLeft   uint32 = 1
+	RtcMouseButtonRight  uint32 = 2
+	RtcMouseButtonMiddle uint32 = 3
 )
 
 var (
@@ -136,18 +162,68 @@ func UnmarshalWSFrame(raw []byte) (uint32, []byte, error) {
 	return msgType, payload, nil
 }
 
-// StartGameReq (CmdId=20001).
+// KcpSessionMsg encodes/decodes KcpConnectSync(1250), KcpConnectSyncAck(1251), KcpConnectAck(1252),
+// KcpPing(1253), and KcpPong(1254), all of which have field 1 = session_id (uint32).
+type KcpSessionMsg struct {
+	SessionID uint32 // field 1
+}
+
+func (m *KcpSessionMsg) Marshal() []byte {
+	var b []byte
+	return proto.AppendUint32Field(b, 1, m.SessionID)
+}
+
+func UnmarshalKcpSessionMsg(b []byte) (KcpSessionMsg, error) {
+	var m KcpSessionMsg
+	rem := b
+	for len(rem) > 0 {
+		num, wt, n, err := proto.ConsumeTag(rem)
+		if err != nil {
+			return m, err
+		}
+		rem = rem[n:]
+		if num == 1 && wt == proto.WireVarint {
+			v, k, err := proto.ConsumeVarint(rem)
+			if err != nil {
+				return m, err
+			}
+			m.SessionID = uint32(v)
+			rem = rem[k:]
+		} else {
+			k, err := proto.SkipField(rem, wt)
+			if err != nil {
+				return m, err
+			}
+			rem = rem[k:]
+		}
+	}
+	return m, nil
+}
+
+// StartGameReq maps to live proto.msg.StartGameReq (CmdId=20001).
 type StartGameReq struct {
-	GameToken string // field 1
-	SID       string // field 2
-	PodID     string // field 3
+	GameToken       string // field 1
+	AID             string // field 2
+	SDKVersion      string // field 3 (default "6.2.0.25")
+	TerminalType    int32  // field 4 (default 16)
+	OfflineMockInfo string // field 5
+	SID             string // field 6
+	PodID           string // field 7
+	HasRTCConnected bool   // field 8
+	GameConfig      []byte // field 12 (optional SdkGameConfig bytes)
 }
 
 func (m *StartGameReq) Marshal() []byte {
 	var b []byte
 	b = proto.AppendStringField(b, 1, m.GameToken)
-	b = proto.AppendStringField(b, 2, m.SID)
-	b = proto.AppendStringField(b, 3, m.PodID)
+	b = proto.AppendStringField(b, 2, m.AID)
+	b = proto.AppendStringField(b, 3, m.SDKVersion)
+	b = proto.AppendInt32Field(b, 4, m.TerminalType)
+	b = proto.AppendStringField(b, 5, m.OfflineMockInfo)
+	b = proto.AppendStringField(b, 6, m.SID)
+	b = proto.AppendStringField(b, 7, m.PodID)
+	b = proto.AppendBoolField(b, 8, m.HasRTCConnected)
+	b = proto.AppendBytesField(b, 12, m.GameConfig)
 	return b
 }
 
@@ -173,14 +249,56 @@ func UnmarshalStartGameReq(b []byte) (StartGameReq, error) {
 			if err != nil {
 				return m, err
 			}
-			m.SID = string(v)
+			m.AID = string(v)
 			rem = rem[k:]
 		case 3:
 			v, k, err := proto.ConsumeBytes(rem)
 			if err != nil {
 				return m, err
 			}
+			m.SDKVersion = string(v)
+			rem = rem[k:]
+		case 4:
+			v, k, err := proto.ConsumeVarint(rem)
+			if err != nil {
+				return m, err
+			}
+			m.TerminalType = int32(v)
+			rem = rem[k:]
+		case 5:
+			v, k, err := proto.ConsumeBytes(rem)
+			if err != nil {
+				return m, err
+			}
+			m.OfflineMockInfo = string(v)
+			rem = rem[k:]
+		case 6:
+			v, k, err := proto.ConsumeBytes(rem)
+			if err != nil {
+				return m, err
+			}
+			m.SID = string(v)
+			rem = rem[k:]
+		case 7:
+			v, k, err := proto.ConsumeBytes(rem)
+			if err != nil {
+				return m, err
+			}
 			m.PodID = string(v)
+			rem = rem[k:]
+		case 8:
+			v, k, err := proto.ConsumeVarint(rem)
+			if err != nil {
+				return m, err
+			}
+			m.HasRTCConnected = v != 0
+			rem = rem[k:]
+		case 12:
+			v, k, err := proto.ConsumeBytes(rem)
+			if err != nil {
+				return m, err
+			}
+			m.GameConfig = append([]byte(nil), v...)
 			rem = rem[k:]
 		default:
 			k, err := proto.SkipField(rem, wt)
@@ -193,18 +311,65 @@ func UnmarshalStartGameReq(b []byte) (StartGameReq, error) {
 	return m, nil
 }
 
-// StartGameRsp (CmdId=20002).
+// CaGameConfig maps to live proto.msg.CaGameConfig inside StartGameRsp field 3.
+type CaGameConfig struct {
+	WebControlChannelType int32 // field 8
+}
+
+func (c *CaGameConfig) Marshal() []byte {
+	var b []byte
+	return proto.AppendInt32Field(b, 8, c.WebControlChannelType)
+}
+
+func UnmarshalCaGameConfig(b []byte) (CaGameConfig, error) {
+	var c CaGameConfig
+	rem := b
+	for len(rem) > 0 {
+		num, wt, n, err := proto.ConsumeTag(rem)
+		if err != nil {
+			return c, err
+		}
+		rem = rem[n:]
+		if num == 8 && wt == proto.WireVarint {
+			v, k, err := proto.ConsumeVarint(rem)
+			if err != nil {
+				return c, err
+			}
+			c.WebControlChannelType = int32(v)
+			rem = rem[k:]
+		} else {
+			k, err := proto.SkipField(rem, wt)
+			if err != nil {
+				return c, err
+			}
+			rem = rem[k:]
+		}
+	}
+	return c, nil
+}
+
+// StartGameRsp maps to live proto.msg.StartGameRsp (CmdId=20002).
 type StartGameRsp struct {
-	Retcode               int32  // field 1
-	Msg                   string // field 2
-	WebControlChannelType uint32 // field 3
+	Retcode    int32         // field 1
+	GameAppID  uint32        // field 2
+	GameConfig *CaGameConfig // field 3
+}
+
+// WebControlChannelType returns GameConfig.WebControlChannelType (or 0 if absent).
+func (m *StartGameRsp) WebControlChannelType() int32 {
+	if m == nil || m.GameConfig == nil {
+		return 0
+	}
+	return m.GameConfig.WebControlChannelType
 }
 
 func (m *StartGameRsp) Marshal() []byte {
 	var b []byte
 	b = proto.AppendInt32Field(b, 1, m.Retcode)
-	b = proto.AppendStringField(b, 2, m.Msg)
-	b = proto.AppendUint32Field(b, 3, m.WebControlChannelType)
+	b = proto.AppendUint32Field(b, 2, m.GameAppID)
+	if m.GameConfig != nil {
+		b = proto.AppendBytesFieldAlways(b, 3, m.GameConfig.Marshal())
+	}
 	return b
 }
 
@@ -219,6 +384,9 @@ func UnmarshalStartGameRsp(b []byte) (StartGameRsp, error) {
 		rem = rem[n:]
 		switch num {
 		case 1:
+			if wt != proto.WireVarint {
+				return m, proto.ErrInvalidWire
+			}
 			v, k, err := proto.ConsumeVarint(rem)
 			if err != nil {
 				return m, err
@@ -226,19 +394,31 @@ func UnmarshalStartGameRsp(b []byte) (StartGameRsp, error) {
 			m.Retcode = int32(v)
 			rem = rem[k:]
 		case 2:
-			v, k, err := proto.ConsumeBytes(rem)
-			if err != nil {
-				return m, err
-			}
-			m.Msg = string(v)
-			rem = rem[k:]
-		case 3:
 			if wt == proto.WireVarint {
 				v, k, err := proto.ConsumeVarint(rem)
 				if err != nil {
 					return m, err
 				}
-				m.WebControlChannelType = uint32(v)
+				m.GameAppID = uint32(v)
+				rem = rem[k:]
+			} else {
+				k, err := proto.SkipField(rem, wt)
+				if err != nil {
+					return m, err
+				}
+				rem = rem[k:]
+			}
+		case 3:
+			if wt == proto.WireBytes {
+				raw, k, err := proto.ConsumeBytes(rem)
+				if err != nil {
+					return m, err
+				}
+				cfg, err := UnmarshalCaGameConfig(raw)
+				if err != nil {
+					return m, err
+				}
+				m.GameConfig = &cfg
 				rem = rem[k:]
 			} else {
 				k, err := proto.SkipField(rem, wt)
@@ -258,17 +438,14 @@ func UnmarshalStartGameRsp(b []byte) (StartGameRsp, error) {
 	return m, nil
 }
 
-// StopGameReq (CmdId=20004).
+// StopGameReq maps to live proto.msg.StopGameReq (CmdId=20004): field 1 = game_token only.
 type StopGameReq struct {
 	GameToken string // field 1
-	Reason    uint32 // field 2
 }
 
 func (m *StopGameReq) Marshal() []byte {
 	var b []byte
-	b = proto.AppendStringField(b, 1, m.GameToken)
-	b = proto.AppendUint32Field(b, 2, m.Reason)
-	return b
+	return proto.AppendStringField(b, 1, m.GameToken)
 }
 
 func UnmarshalStopGameReq(b []byte) (StopGameReq, error) {
@@ -280,22 +457,14 @@ func UnmarshalStopGameReq(b []byte) (StopGameReq, error) {
 			return m, err
 		}
 		rem = rem[n:]
-		switch num {
-		case 1:
+		if num == 1 && wt == proto.WireBytes {
 			v, k, err := proto.ConsumeBytes(rem)
 			if err != nil {
 				return m, err
 			}
 			m.GameToken = string(v)
 			rem = rem[k:]
-		case 2:
-			v, k, err := proto.ConsumeVarint(rem)
-			if err != nil {
-				return m, err
-			}
-			m.Reason = uint32(v)
-			rem = rem[k:]
-		default:
+		} else {
 			k, err := proto.SkipField(rem, wt)
 			if err != nil {
 				return m, err
@@ -343,17 +512,52 @@ func UnmarshalRtcKeepPlaying(b []byte) (RtcKeepPlaying, error) {
 	return m, nil
 }
 
-// Heartbeat (CmdId=20029).
+// Heartbeat maps to live proto.msg.Heartbeat (CmdId=20029): 1=heartbeat_id, 2=send_timestamp.
 type Heartbeat struct {
-	SendTime int64  // field 1
-	Seq      uint32 // field 2
+	HeartbeatID   int64 // field 1
+	SendTimestamp int64 // field 2
 }
 
 func (m *Heartbeat) Marshal() []byte {
 	var b []byte
-	b = proto.AppendInt64Field(b, 1, m.SendTime)
-	b = proto.AppendUint32Field(b, 2, m.Seq)
+	b = proto.AppendInt64Field(b, 1, m.HeartbeatID)
+	b = proto.AppendInt64Field(b, 2, m.SendTimestamp)
 	return b
+}
+
+func UnmarshalHeartbeat(b []byte) (Heartbeat, error) {
+	var m Heartbeat
+	rem := b
+	for len(rem) > 0 {
+		num, wt, n, err := proto.ConsumeTag(rem)
+		if err != nil {
+			return m, err
+		}
+		rem = rem[n:]
+		switch num {
+		case 1:
+			v, k, err := proto.ConsumeVarint(rem)
+			if err != nil {
+				return m, err
+			}
+			m.HeartbeatID = int64(v)
+			rem = rem[k:]
+		case 2:
+			v, k, err := proto.ConsumeVarint(rem)
+			if err != nil {
+				return m, err
+			}
+			m.SendTimestamp = int64(v)
+			rem = rem[k:]
+		default:
+			k, err := proto.SkipField(rem, wt)
+			if err != nil {
+				return m, err
+			}
+			rem = rem[k:]
+		}
+	}
+	return m, nil
 }
 
 // RtcKeyboard maps to proto.msg.RtcKeyboard.
@@ -439,7 +643,7 @@ type RtcMouse struct {
 	CursorRelativeX float64 // field 4 (px)
 	CursorRelativeY float64 // field 5 (px)
 	RttTraceSendMs  int64   // field 6
-	ButtonType      uint32  // field 7
+	ButtonType      uint32  // field 7 (LEFT=1, RIGHT=2, MIDDLE=3)
 }
 
 func (m *RtcMouse) Marshal() []byte {
@@ -593,10 +797,10 @@ func UnmarshalRtcDataChannel(b []byte) (RtcDataChannel, error) {
 	return r, nil
 }
 
-// SdkGameData is carried inside ReliableMessageQueueData (CmdId=1900).
+// SdkGameData is carried inside ReliableMessageQueueData (CmdId=1900) field 7 when msg_type is Normal/ReTransmit/Rebuilt.
 type SdkGameData struct {
 	Name string // field 1 (e.g., "SDK")
-	Data []byte // field 2 (UTF-8 JSON)
+	Data []byte // field 2 (UTF-8 Base64 AES-256-ECB ciphertext for "SDK")
 }
 
 func (s *SdkGameData) Marshal() []byte {
@@ -647,29 +851,83 @@ func UnmarshalSdkGameData(b []byte) (SdkGameData, error) {
 	return s, nil
 }
 
-// ReliableMessageQueueData (CmdId=1900) wraps SdkGameData with RMQ seq/ack metadata.
+// ReliableMessageQueueAck is carried in ReliableMessageQueueData.data when msg_type == RMQMsgTypeAck (4).
+type ReliableMessageQueueAck struct {
+	MsgID uint32 // field 1
+	SeqID uint32 // field 2
+}
+
+func (a *ReliableMessageQueueAck) Marshal() []byte {
+	var b []byte
+	b = proto.AppendUint32Field(b, 1, a.MsgID)
+	b = proto.AppendUint32Field(b, 2, a.SeqID)
+	return b
+}
+
+func UnmarshalRMQAck(b []byte) (ReliableMessageQueueAck, error) {
+	var a ReliableMessageQueueAck
+	rem := b
+	for len(rem) > 0 {
+		num, wt, n, err := proto.ConsumeTag(rem)
+		if err != nil {
+			return a, err
+		}
+		rem = rem[n:]
+		switch num {
+		case 1:
+			v, c, err := proto.ConsumeVarint(rem)
+			if err != nil {
+				return a, err
+			}
+			a.MsgID = uint32(v)
+			rem = rem[c:]
+		case 2:
+			v, c, err := proto.ConsumeVarint(rem)
+			if err != nil {
+				return a, err
+			}
+			a.SeqID = uint32(v)
+			rem = rem[c:]
+		default:
+			c, err := proto.SkipField(rem, wt)
+			if err != nil {
+				return a, err
+			}
+			rem = rem[c:]
+		}
+	}
+	return a, nil
+}
+
+// ReliableMessageQueueData maps to live proto.common.ReliableMessageQueueData (CmdId=1900).
 type ReliableMessageQueueData struct {
-	Seq     uint64       // field 1
-	Ack     uint64       // field 2
-	SdkData *SdkGameData // field 3 (bytes containing SdkGameData)
+	MsgID    uint32 // field 1
+	MsgType  uint32 // field 2 (1=Normal, 2=ReTransmit, 3=Rebuilt, 4=Ack)
+	SeqID    uint32 // field 3
+	SeqCnt   uint32 // field 4
+	TotalLen uint32 // field 5
+	DataLen  uint32 // field 6
+	Data     []byte // field 7 (SdkGameData bytes when msg_type=1/2/3, ReliableMessageQueueAck when msg_type=4)
+	Tag      string // field 8
 }
 
 func (r *ReliableMessageQueueData) Marshal() []byte {
 	var b []byte
-	b = proto.AppendUint64Field(b, 1, r.Seq)
-	b = proto.AppendUint64Field(b, 2, r.Ack)
-	if r.SdkData != nil {
-		b = proto.AppendBytesFieldAlways(b, 3, r.SdkData.Marshal())
-	}
+	b = proto.AppendUint32Field(b, 1, r.MsgID)
+	b = proto.AppendUint32Field(b, 2, r.MsgType)
+	b = proto.AppendUint32Field(b, 3, r.SeqID)
+	b = proto.AppendUint32Field(b, 4, r.SeqCnt)
+	b = proto.AppendUint32Field(b, 5, r.TotalLen)
+	b = proto.AppendUint32Field(b, 6, r.DataLen)
+	b = proto.AppendBytesField(b, 7, r.Data)
+	b = proto.AppendStringField(b, 8, r.Tag)
 	return b
 }
 
-// UnmarshalRMQData decodes CmdId=1900 supporting both wrapped ReliableMessageQueueData (1:seq, 2:ack, 3:SdkGameData)
-// and direct SdkGameData (1:name, 2:data).
+// UnmarshalRMQData parses live proto.common.ReliableMessageQueueData (CmdId=1900).
 func UnmarshalRMQData(b []byte) (ReliableMessageQueueData, error) {
 	var r ReliableMessageQueueData
 	rem := b
-	isDirectSdk := false
 	for len(rem) > 0 {
 		num, wt, n, err := proto.ConsumeTag(rem)
 		if err != nil {
@@ -678,46 +936,61 @@ func UnmarshalRMQData(b []byte) (ReliableMessageQueueData, error) {
 		rem = rem[n:]
 		switch num {
 		case 1:
-			if wt == proto.WireBytes {
-				isDirectSdk = true
-				break
-			}
 			v, c, err := proto.ConsumeVarint(rem)
 			if err != nil {
 				return r, err
 			}
-			r.Seq = v
+			r.MsgID = uint32(v)
 			rem = rem[c:]
 		case 2:
-			if wt == proto.WireBytes {
-				isDirectSdk = true
-				break
-			}
 			v, c, err := proto.ConsumeVarint(rem)
 			if err != nil {
 				return r, err
 			}
-			r.Ack = v
+			r.MsgType = uint32(v)
 			rem = rem[c:]
 		case 3:
-			if wt == proto.WireBytes {
-				raw, c, err := proto.ConsumeBytes(rem)
-				if err != nil {
-					return r, err
-				}
-				sdk, err := UnmarshalSdkGameData(raw)
-				if err != nil {
-					return r, err
-				}
-				r.SdkData = &sdk
-				rem = rem[c:]
-			} else {
-				c, err := proto.SkipField(rem, wt)
-				if err != nil {
-					return r, err
-				}
-				rem = rem[c:]
+			v, c, err := proto.ConsumeVarint(rem)
+			if err != nil {
+				return r, err
 			}
+			r.SeqID = uint32(v)
+			rem = rem[c:]
+		case 4:
+			v, c, err := proto.ConsumeVarint(rem)
+			if err != nil {
+				return r, err
+			}
+			r.SeqCnt = uint32(v)
+			rem = rem[c:]
+		case 5:
+			v, c, err := proto.ConsumeVarint(rem)
+			if err != nil {
+				return r, err
+			}
+			r.TotalLen = uint32(v)
+			rem = rem[c:]
+		case 6:
+			v, c, err := proto.ConsumeVarint(rem)
+			if err != nil {
+				return r, err
+			}
+			r.DataLen = uint32(v)
+			rem = rem[c:]
+		case 7:
+			v, c, err := proto.ConsumeBytes(rem)
+			if err != nil {
+				return r, err
+			}
+			r.Data = append([]byte(nil), v...)
+			rem = rem[c:]
+		case 8:
+			v, c, err := proto.ConsumeBytes(rem)
+			if err != nil {
+				return r, err
+			}
+			r.Tag = string(v)
+			rem = rem[c:]
 		default:
 			c, err := proto.SkipField(rem, wt)
 			if err != nil {
@@ -725,16 +998,6 @@ func UnmarshalRMQData(b []byte) (ReliableMessageQueueData, error) {
 			}
 			rem = rem[c:]
 		}
-		if isDirectSdk {
-			break
-		}
-	}
-	if isDirectSdk {
-		sdk, err := UnmarshalSdkGameData(b)
-		if err != nil {
-			return r, err
-		}
-		r.SdkData = &sdk
 	}
 	return r, nil
 }

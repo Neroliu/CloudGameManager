@@ -1,11 +1,17 @@
 package welink
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime/multipart"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +23,12 @@ import (
 	"github.com/neroliu/cloudgame-manager/native-webrtc/internal/session"
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
+)
+
+const (
+	defaultBizRetryInterval = 800 * time.Millisecond
+	defaultBizMaxAttempts   = 5
+	defaultProxyWaitTimeout = 10 * time.Second
 )
 
 // Session implements a full native WeLink WebRTC cloud-gaming session (oknte, okef, okww).
@@ -35,20 +47,29 @@ type Session struct {
 	events   *session.EventHub
 	oneSDK   *OneSDKResponder
 
-	mu          sync.Mutex
-	pc          *webrtc.PeerConnection
-	dc          *webrtc.DataChannel
-	ws          *websocket.Conn
-	state       string
-	cursorMode  string
-	lastError   string
-	endedReason string
-	protoReady  bool
-	mouseX      int32
-	mouseY      int32
-	lastCurX    int32
-	lastCurY    int32
-	closed      bool
+	mu           sync.Mutex
+	pc           *webrtc.PeerConnection
+	dc           *webrtc.DataChannel
+	inboundDCs   []*webrtc.DataChannel
+	ws           *websocket.Conn
+	resolvedGSIP string
+	resolvedPort int
+	state        string
+	cursorMode   string
+	lastError    string
+	endedReason  string
+	protoReady   bool
+	mouseX       int32
+	mouseY       int32
+	lastCurX     int32
+	lastCurY     int32
+	closed       bool
+
+	pendingBizMu     sync.Mutex
+	pendingBiz       map[string]chan struct{}
+	bizSeq           atomic.Uint64
+	bizRetryInterval time.Duration
+	bizMaxAttempts   int
 
 	readyCh chan struct{}
 	stopCh  chan struct{}
@@ -87,41 +108,274 @@ func NewSession(id string, req session.CreateRequest) (*Session, error) {
 	}
 
 	return &Session{
-		id:          id,
-		gameID:      req.GameID,
-		accountTag:  req.AccountTag,
-		width:       w,
-		height:      h,
-		enableAudio: req.EnableAudio,
-		cfg:         *req.WeLink,
-		frames:      fb,
-		videoDec:    vdec,
-		audioDec:    adec,
-		events:      session.NewEventHub(64),
-		oneSDK:      NewOneSDKResponder(req.WeLink.OneSDKLogin),
-		state:       session.StateConnecting,
-		cursorMode:  "show",
-		readyCh:     make(chan struct{}),
-		stopCh:      make(chan struct{}),
+		id:               id,
+		gameID:           req.GameID,
+		accountTag:       req.AccountTag,
+		width:            w,
+		height:           h,
+		enableAudio:      req.EnableAudio,
+		cfg:              *req.WeLink,
+		frames:           fb,
+		videoDec:         vdec,
+		audioDec:         adec,
+		events:           session.NewEventHub(64),
+		oneSDK:           NewOneSDKResponderFromWeLink(req.WeLink),
+		state:            session.StateConnecting,
+		cursorMode:       "show",
+		pendingBiz:       make(map[string]chan struct{}),
+		bizRetryInterval: defaultBizRetryInterval,
+		bizMaxAttempts:   defaultBizMaxAttempts,
+		readyCh:          make(chan struct{}),
+		stopCh:           make(chan struct{}),
 	}, nil
 }
 
 func (s *Session) ID() string       { return s.id }
 func (s *Session) Protocol() string { return "welink" }
 
-// Start connects to WeLink signaling WS, negotiates WebRTC offer/answer, and opens the "welink" DataChannel.
-func (s *Session) Start(ctx context.Context) error {
-	wsURL := strings.TrimSpace(s.cfg.WSURL)
-	gsURL := strings.TrimSpace(s.cfg.GSURL)
-	if gsURL == "" && s.cfg.GSIP != "" && s.cfg.WebRTCPort > 0 {
-		gsURL = fmt.Sprintf("ws://%s:%d", s.cfg.GSIP, s.cfg.WebRTCPort)
+type gsIPEntry struct {
+	Type   string `json:"type"`
+	LineIP string `json:"lineIp"`
+	IP     string `json:"ip"`
+}
+
+func parseMajorVersion(ver string) int {
+	ver = strings.TrimSpace(ver)
+	if ver == "" {
+		return 0
+	}
+	parts := strings.SplitN(ver, ".", 2)
+	major, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil {
+		return 0
+	}
+	return major
+}
+
+// ResolveGSIP resolves either a plain IP string or a multi-ISP JSON array string
+// ([{"type":"CTCC","lineIp":"1.2.3.4"}, ...]) via optional POST {ispURL}/sdk_api/web/getIsp
+// with fallback to the first valid lineIp.
+func ResolveGSIP(ctx context.Context, rawGSIP string, ispURL string, tenantKey string) string {
+	trimmed := strings.TrimSpace(rawGSIP)
+	if trimmed == "" {
+		return ""
+	}
+	if !strings.HasPrefix(trimmed, "[") && !strings.Contains(trimmed, `"lineIp"`) && !strings.Contains(trimmed, `"type"`) {
+		return trimmed
+	}
+
+	var entries []gsIPEntry
+	if err := json.Unmarshal([]byte(trimmed), &entries); err != nil || len(entries) == 0 {
+		return trimmed
+	}
+
+	if strings.TrimSpace(ispURL) != "" {
+		if ispType := queryISPType(ctx, strings.TrimSpace(ispURL), strings.TrimSpace(tenantKey)); ispType != "" {
+			for _, e := range entries {
+				if strings.EqualFold(strings.TrimSpace(e.Type), ispType) {
+					if ip := strings.TrimSpace(e.LineIP); ip != "" {
+						return ip
+					}
+					if ip := strings.TrimSpace(e.IP); ip != "" {
+						return ip
+					}
+				}
+			}
+		}
+	}
+
+	for _, e := range entries {
+		if ip := strings.TrimSpace(e.LineIP); ip != "" {
+			return ip
+		}
+		if ip := strings.TrimSpace(e.IP); ip != "" {
+			return ip
+		}
+	}
+	return ""
+}
+
+func queryISPType(ctx context.Context, ispURL string, tenantKey string) string {
+	endpoint := strings.TrimRight(ispURL, "/") + "/sdk_api/web/getIsp"
+	if strings.HasSuffix(strings.TrimRight(ispURL, "/"), "/sdk_api/web/getIsp") {
+		endpoint = strings.TrimRight(ispURL, "/")
+	}
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	var ridBytes [8]byte
+	_, _ = rand.Read(ridBytes[:])
+	_ = mw.WriteField("requestId", hex.EncodeToString(ridBytes[:]))
+	if tenantKey != "" {
+		_ = mw.WriteField("tenantKey", tenantKey)
+	}
+	_ = mw.Close()
+
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, &body)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ""
+	}
+
+	var parsed map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return ""
+	}
+	return extractISPFromResponse(parsed)
+}
+
+func extractISPFromResponse(m map[string]any) string {
+	if m == nil {
+		return ""
+	}
+	for _, k := range []string{"isp", "ispType", "type", "lineType"} {
+		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	for _, nestKey := range []string{"data", "result"} {
+		if v, ok := m[nestKey]; ok {
+			switch tv := v.(type) {
+			case string:
+				if strings.TrimSpace(tv) != "" {
+					return strings.TrimSpace(tv)
+				}
+			case map[string]any:
+				if found := extractISPFromResponse(tv); found != "" {
+					return found
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// ResolveEffectivePort applies the WeLink gsVer >= 5 -> gsPort rule.
+func ResolveEffectivePort(webrtcPort int, gsVer string, gsPort int) int {
+	if parseMajorVersion(gsVer) >= 5 && gsPort > 0 {
+		return gsPort
+	}
+	if webrtcPort > 0 {
+		return webrtcPort
+	}
+	return gsPort
+}
+
+func (s *Session) resolveEndpoints(ctx context.Context) (wsURL string, gsURL string, gsIP string, port int) {
+	port = ResolveEffectivePort(s.cfg.WebRTCPort, s.cfg.GSVer, s.cfg.GSPort)
+	gsIP = ResolveGSIP(ctx, s.cfg.GSIP, s.cfg.ISPURL, s.cfg.TenantKey)
+
+	gsURL = strings.TrimSpace(s.cfg.GSURL)
+	gsURLBroken := strings.Contains(gsURL, "[") || strings.Contains(gsURL, `"`)
+	if (gsURL == "" || gsURLBroken) && gsIP != "" && port > 0 {
+		gsURL = fmt.Sprintf("ws://%s:%d", gsIP, port)
+	} else if parseMajorVersion(s.cfg.GSVer) >= 5 && s.cfg.GSPort > 0 && gsIP != "" {
+		gsURL = fmt.Sprintf("ws://%s:%d", gsIP, port)
+	}
+
+	wsURL = strings.TrimSpace(s.cfg.WSURL)
+	if wsURL == "" && strings.TrimSpace(s.cfg.SignalDomain) != "" {
+		wsURL = strings.TrimRight(strings.TrimSpace(s.cfg.SignalDomain), "/") + "/ws-proxy"
 	}
 	if wsURL == "" {
 		wsURL = gsURL
 	}
+	if wsURL != "" && gsURL != "" && wsURL != gsURL && !s.cfg.IsOldGS {
+		if u, err := url.Parse(wsURL); err == nil && (u.Path == "" || u.Path == "/") {
+			u.Path = "/ws-proxy"
+			wsURL = u.String()
+		}
+	}
+	return wsURL, gsURL, gsIP, port
+}
+
+// BuildClientSDPInfo builds the live WelinkCloudGame 5.15.x client sdpInfo JSON when sdp_info is empty or "{}".
+func (s *Session) BuildClientSDPInfo() string {
+	if len(s.cfg.SDPInfo) > 0 {
+		raw := strings.TrimSpace(string(s.cfg.SDPInfo))
+		if len(raw) >= 2 && raw[0] == '"' {
+			var unq string
+			if json.Unmarshal(s.cfg.SDPInfo, &unq) == nil {
+				raw = strings.TrimSpace(unq)
+			}
+		}
+		if raw != "" && raw != "null" && raw != "{}" {
+			return raw
+		}
+	}
+
+	decode := s.cfg.CodecType
+	if decode <= 0 {
+		decode = 18
+	}
+	ver := strings.TrimSpace(s.cfg.SDKVersion)
+	if ver == "" {
+		ver = "5.15.3.260622023945-wlweb-release"
+	}
+	userID := strings.TrimSpace(s.cfg.UserID)
+	if userID == "" && s.cfg.OneSDKLogin != nil {
+		userID = strings.TrimSpace(s.cfg.OneSDKLogin.UserID)
+	}
+	if userID == "" {
+		userID = strings.TrimSpace(s.cfg.OneSDKUID)
+	}
+
+	sdpObj := map[string]any{
+		"local": map[string]any{
+			"v":             ver,
+			"os":            "Windows",
+			"t":             "h5",
+			"dpi":           0,
+			"decode":        decode,
+			"sample_rate":   48000,
+			"channel":       2,
+			"audio_format":  "opus",
+			"screen_width":  s.width,
+			"screen_height": s.height,
+		},
+		"user": map[string]any{
+			"u": userID,
+			"t": s.cfg.GSMToken,
+			"p": s.cfg.PlayerID,
+			"r": s.cfg.PlayerRole,
+		},
+		"function": map[string]any{
+			"tr_file_pb":     0,
+			"tr_json_pb":     0,
+			"input_ver":      []int{1, 2, 3},
+			"support_cmd_v2": true,
+		},
+		"net": map[string]any{
+			"t": "connected",
+		},
+	}
+	raw, _ := json.Marshal(sdpObj)
+	return string(raw)
+}
+
+// Start connects to WeLink signaling WS, negotiates ws-proxy handshake + WebRTC offer/answer, and opens the "welink" DataChannel.
+func (s *Session) Start(ctx context.Context) error {
+	wsURL, gsURL, gsIP, port := s.resolveEndpoints(ctx)
 	if wsURL == "" {
 		return errors.New("welink: ws_url or gs_url is required")
 	}
+
+	s.mu.Lock()
+	s.resolvedGSIP = gsIP
+	s.resolvedPort = port
+	s.mu.Unlock()
 
 	// Configure pion MediaEngine with H.264 + Opus.
 	me := &webrtc.MediaEngine{}
@@ -176,9 +430,30 @@ func (s *Session) Start(ctx context.Context) error {
 	s.ws = wsConn
 	s.mu.Unlock()
 
-	// Step 1: Send proxy gsUrl + optional auth/verify.
-	if gsURL != "" {
+	// Step 1: ws-proxy handshake — send ONLY {"gsUrl": ...} (include auth/verify only when legacy isOldGS is true),
+	// and WAIT for the proxy's {"code": 0, ...} connected reply before sending the SDP offer.
+	if gsURL != "" && wsURL != gsURL {
 		initMsg := map[string]any{"gsUrl": gsURL}
+		if s.cfg.IsOldGS {
+			if s.cfg.Auth != "" {
+				initMsg["auth"] = s.cfg.Auth
+			}
+			if s.cfg.Verify != "" {
+				initMsg["verify"] = s.cfg.Verify
+			}
+		}
+		if err := wsConn.WriteJSON(initMsg); err != nil {
+			s.setError(fmt.Sprintf("write gsUrl failed: %v", err))
+			_ = s.Close()
+			return err
+		}
+		if err := waitWSProxyConnected(ctx, wsConn); err != nil {
+			s.setError(err.Error())
+			_ = s.Close()
+			return err
+		}
+	} else if s.cfg.IsOldGS && (s.cfg.Auth != "" || s.cfg.Verify != "") {
+		initMsg := map[string]any{}
 		if s.cfg.Auth != "" {
 			initMsg["auth"] = s.cfg.Auth
 		}
@@ -186,7 +461,7 @@ func (s *Session) Start(ctx context.Context) error {
 			initMsg["verify"] = s.cfg.Verify
 		}
 		if err := wsConn.WriteJSON(initMsg); err != nil {
-			s.setError(fmt.Sprintf("write gsUrl failed: %v", err))
+			s.setError(fmt.Sprintf("write legacy auth failed: %v", err))
 			_ = s.Close()
 			return err
 		}
@@ -229,10 +504,60 @@ func (s *Session) Start(ctx context.Context) error {
 		return err
 	}
 
-	// Spawn signaling reader loop in background so Start returns promptly once signaling handshake begins.
+	// Spawn signaling reader loop in background so Start returns promptly once offer is sent.
 	s.wg.Add(1)
 	go s.signalingLoop(wsConn, pc)
 	return nil
+}
+
+func waitWSProxyConnected(ctx context.Context, wsConn *websocket.Conn) error {
+	deadline := time.Now().Add(defaultProxyWaitTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = wsConn.SetReadDeadline(deadline)
+	defer func() {
+		_ = wsConn.SetReadDeadline(time.Time{})
+	}()
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = wsConn.SetReadDeadline(time.Now())
+		case <-done:
+		}
+	}()
+
+	for {
+		_, raw, err := wsConn.ReadMessage()
+		if err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("welink ws-proxy connect cancelled: %w", ctx.Err())
+			}
+			return fmt.Errorf("welink ws-proxy connect wait failed: %w", err)
+		}
+		var reply struct {
+			Code    *int   `json:"code"`
+			Message string `json:"message"`
+			Msg     string `json:"msg"`
+		}
+		if err := json.Unmarshal(raw, &reply); err != nil {
+			continue
+		}
+		if reply.Code == nil {
+			continue
+		}
+		if *reply.Code == 0 {
+			return nil
+		}
+		msg := strings.TrimSpace(reply.Message)
+		if msg == "" {
+			msg = strings.TrimSpace(reply.Msg)
+		}
+		return fmt.Errorf("welink ws-proxy error (code=%d): %s", *reply.Code, msg)
+	}
 }
 
 func (s *Session) wirePeerCallbacks(pc *webrtc.PeerConnection, dc *webrtc.DataChannel) {
@@ -276,6 +601,31 @@ func (s *Session) wirePeerCallbacks(pc *webrtc.PeerConnection, dc *webrtc.DataCh
 		}
 	})
 
+	// x86 WeLink GS sends server->client SimpleCmd over a server-initiated DataChannel.
+	pc.OnDataChannel(func(inDC *webrtc.DataChannel) {
+		if inDC == nil {
+			return
+		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = inDC.Close()
+			return
+		}
+		for _, existing := range s.inboundDCs {
+			if existing == inDC {
+				s.mu.Unlock()
+				return
+			}
+		}
+		s.inboundDCs = append(s.inboundDCs, inDC)
+		s.mu.Unlock()
+
+		inDC.OnMessage(func(msg webrtc.DataChannelMessage) {
+			s.handleDataChannelMessage(inDC, msg)
+		})
+	})
+
 	dc.OnOpen(func() {
 		s.dcOpen.Store(true)
 		s.wg.Add(1)
@@ -289,6 +639,23 @@ func (s *Session) wirePeerCallbacks(pc *webrtc.PeerConnection, dc *webrtc.DataCh
 	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 		s.handleDataChannelMessage(dc, msg)
 	})
+}
+
+func (s *Session) activeSendDC(fallback *webrtc.DataChannel) *webrtc.DataChannel {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dc != nil && s.dc.ReadyState() == webrtc.DataChannelStateOpen {
+		return s.dc
+	}
+	if fallback != nil && fallback.ReadyState() == webrtc.DataChannelStateOpen {
+		return fallback
+	}
+	for _, inDC := range s.inboundDCs {
+		if inDC != nil && inDC.ReadyState() == webrtc.DataChannelStateOpen {
+			return inDC
+		}
+	}
+	return s.dc
 }
 
 func (s *Session) signalingLoop(wsConn *websocket.Conn, pc *webrtc.PeerConnection) {
@@ -326,8 +693,12 @@ func (s *Session) signalingLoop(wsConn *websocket.Conn, pc *webrtc.PeerConnectio
 			}
 		}
 		if answerSDP != "" {
-			if s.cfg.GSIP != "" && s.cfg.WebRTCPort > 0 {
-				answerSDP = RewriteAnswerCandidates(answerSDP, s.cfg.GSIP, s.cfg.WebRTCPort)
+			s.mu.Lock()
+			gsIP := s.resolvedGSIP
+			port := s.resolvedPort
+			s.mu.Unlock()
+			if gsIP != "" && port > 0 {
+				answerSDP = RewriteAnswerCandidates(answerSDP, gsIP, port)
 			}
 			if err := pc.SetRemoteDescription(webrtc.SessionDescription{
 				Type: webrtc.SDPTypeAnswer,
@@ -426,7 +797,7 @@ func (s *Session) readyLoop(dc *webrtc.DataChannel) {
 	}
 }
 
-func (s *Session) startHeartbeatLoops(dc *webrtc.DataChannel) {
+func (s *Session) startHeartbeatLoops() {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -439,12 +810,12 @@ func (s *Session) startHeartbeatLoops(dc *webrtc.DataChannel) {
 			case <-s.stopCh:
 				return
 			case <-hbTicker.C:
-				if dc.ReadyState() == webrtc.DataChannelStateOpen {
+				if dc := s.activeSendDC(nil); dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen {
 					hb := NewHeartbeatCmd(time.Now().UnixMilli())
 					_ = dc.Send(hb.Marshal())
 				}
 			case <-kaTicker.C:
-				if dc.ReadyState() == webrtc.DataChannelStateOpen {
+				if dc := s.activeSendDC(nil); dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen {
 					ka := NewKeepAliveCtrlMsg()
 					_ = dc.Send(ka.Marshal())
 				}
@@ -453,7 +824,7 @@ func (s *Session) startHeartbeatLoops(dc *webrtc.DataChannel) {
 	}()
 }
 
-func (s *Session) handleDataChannelMessage(dc *webrtc.DataChannel, msg webrtc.DataChannelMessage) {
+func (s *Session) handleDataChannelMessage(inDC *webrtc.DataChannel, msg webrtc.DataChannelMessage) {
 	if len(msg.Data) == 0 {
 		return
 	}
@@ -470,24 +841,18 @@ func (s *Session) handleDataChannelMessage(dc *webrtc.DataChannel, msg webrtc.Da
 		s.mu.Unlock()
 		if !already {
 			close(s.readyCh)
-			chType := NewChannelTypeCmd()
-			_ = dc.Send(chType.Marshal())
+			sendDC := s.activeSendDC(inDC)
+			if sendDC != nil && sendDC.ReadyState() == webrtc.DataChannelStateOpen {
+				localIm := NewLocalImCmd()
+				_ = sendDC.Send(localIm.Marshal())
 
-			sdpInfo := "{}"
-			if len(s.cfg.SDPInfo) > 0 {
-				raw := strings.TrimSpace(string(s.cfg.SDPInfo))
-				if len(raw) >= 2 && raw[0] == '"' {
-					var unq string
-					if json.Unmarshal(s.cfg.SDPInfo, &unq) == nil {
-						sdpInfo = unq
-					}
-				} else if raw != "null" {
-					sdpInfo = raw
-				}
+				chType := NewChannelTypeCmd()
+				_ = sendDC.Send(chType.Marshal())
+
+				packed := NewPackedDataCmd(s.BuildClientSDPInfo(), s.cfg.PackedData)
+				_ = sendDC.Send(packed.Marshal())
 			}
-			packed := NewPackedDataCmd(sdpInfo, s.cfg.PackedData)
-			_ = dc.Send(packed.Marshal())
-			s.startHeartbeatLoops(dc)
+			s.startHeartbeatLoops()
 			s.events.Publish(session.Event{Type: "proto_ready", Payload: cmd.Arg})
 		}
 
@@ -503,25 +868,36 @@ func (s *Session) handleDataChannelMessage(dc *webrtc.DataChannel, msg webrtc.Da
 			s.events.Publish(session.Event{Type: "cursor_mode", Payload: mode})
 		}
 
+	case "BusinessDataConfirm":
+		s.ackPendingBiz(cmd.Arg)
+
+	case "BusinessData", "来自游戏的数据":
+		// Immediately send BusinessDataConfirm ACK with matching sequence Arg.
+		if sendDC := s.activeSendDC(inDC); sendDC != nil && sendDC.ReadyState() == webrtc.DataChannelStateOpen {
+			ack := NewBusinessDataConfirmCmd(cmd.Arg)
+			_ = sendDC.Send(ack.Marshal())
+		}
+
+		// Live WelinkCloudGame 5.15.x: try decoding cmd.Data as inner SimpleCmd f;
+		// if strings.HasPrefix(f.Arg2, "wl"), dispatch as keyed game data (key=f.Cmd, data=f.Data),
+		// otherwise dispatch as unkeyed game data (data=cmd.Data).
+		if inner, ierr := UnmarshalSimpleCmd(cmd.Data); ierr == nil && strings.HasPrefix(inner.Arg2, "wl") {
+			s.events.Publish(session.Event{
+				Type:    "game_data_with_key",
+				Key:     inner.Cmd,
+				Payload: string(inner.Data),
+			})
+			return
+		}
+
+		s.handleUnkeyedGameData(cmd.Data)
+
 	case "onGameData":
-		payloadStr := string(cmd.Data)
-		if payloadStr == "" {
-			payloadStr = cmd.Arg
+		raw := cmd.Data
+		if len(raw) == 0 && cmd.Arg != "" {
+			raw = []byte(cmd.Arg)
 		}
-		var decoded map[string]any
-		if s.oneSDK != nil {
-			reply, handled, dec, err := s.oneSDK.HandleGameData([]byte(payloadStr))
-			decoded = dec
-			if err == nil && handled && len(reply) > 0 {
-				respCmd := SimpleCmd{Cmd: "DataToGame", Data: reply}
-				_ = dc.Send(respCmd.Marshal())
-			}
-		}
-		s.events.Publish(session.Event{
-			Type:    "game_data",
-			Payload: payloadStr,
-			Data:    decoded,
-		})
+		s.handleUnkeyedGameData(raw)
 
 	case "onGameDataWithKey":
 		payloadStr := string(cmd.Data)
@@ -534,7 +910,7 @@ func (s *Session) handleDataChannelMessage(dc *webrtc.DataChannel, msg webrtc.Da
 			Payload: payloadStr,
 		})
 
-	case "onExitGame", "ExitGame", "KickOut":
+	case "GameExit", "GameExitV2", "Offline", "OfflineV2", "踢下线", "onExitGame", "ExitGame", "KickOut":
 		reason := cmd.Arg
 		if reason == "" {
 			reason = cmd.Cmd
@@ -544,33 +920,116 @@ func (s *Session) handleDataChannelMessage(dc *webrtc.DataChannel, msg webrtc.Da
 	}
 }
 
+func (s *Session) handleUnkeyedGameData(raw []byte) {
+	var decoded map[string]any
+	if s.oneSDK != nil {
+		reply, handled, dec, err := s.oneSDK.HandleGameData(raw)
+		decoded = dec
+		if err == nil && handled && len(reply) > 0 {
+			_ = s.sendDataToGameReliable(reply)
+		}
+	}
+	s.events.Publish(session.Event{
+		Type:    "game_data",
+		Payload: string(raw),
+		Data:    decoded,
+	})
+}
+
+func (s *Session) ackPendingBiz(seqArg string) {
+	s.pendingBizMu.Lock()
+	ch, ok := s.pendingBiz[seqArg]
+	if ok {
+		delete(s.pendingBiz, seqArg)
+		close(ch)
+	}
+	s.pendingBizMu.Unlock()
+}
+
+func (s *Session) sendReliableGameData(idxStr string, cmd SimpleCmd) error {
+	if err := s.sendSimpleCmd(cmd); err != nil {
+		return err
+	}
+
+	ackCh := make(chan struct{})
+	s.pendingBizMu.Lock()
+	if old, exists := s.pendingBiz[idxStr]; exists {
+		close(old)
+	}
+	s.pendingBiz[idxStr] = ackCh
+	s.pendingBizMu.Unlock()
+
+	interval := s.bizRetryInterval
+	if interval <= 0 {
+		interval = defaultBizRetryInterval
+	}
+	maxAttempts := s.bizMaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = defaultBizMaxAttempts
+	}
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer func() {
+			s.pendingBizMu.Lock()
+			if cur, ok := s.pendingBiz[idxStr]; ok && cur == ackCh {
+				delete(s.pendingBiz, idxStr)
+			}
+			s.pendingBizMu.Unlock()
+		}()
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for attempt := 1; attempt < maxAttempts; attempt++ {
+			select {
+			case <-ackCh:
+				return
+			case <-s.stopCh:
+				return
+			case <-ticker.C:
+				if err := s.sendSimpleCmd(cmd); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	return nil
+}
+
+func (s *Session) sendDataToGameReliable(data []byte) error {
+	idx := int(s.bizSeq.Add(1) - 1)
+	cmd := NewSendDataToGameCmd(data, idx)
+	return s.sendReliableGameData(strconv.Itoa(idx), cmd)
+}
+
+func (s *Session) sendDataToGameWithKeyReliable(data []byte, key string) error {
+	idx := int(s.bizSeq.Add(1) - 1)
+	cmd := NewSendDataToGameWithKeyCmd(data, key, idx)
+	return s.sendReliableGameData(strconv.Itoa(idx), cmd)
+}
+
 func (s *Session) sendSimpleCmd(cmd SimpleCmd) error {
 	s.mu.Lock()
-	dc := s.dc
 	closed := s.closed
 	s.mu.Unlock()
 	if closed {
 		return errors.New("welink session closed")
 	}
+	dc := s.activeSendDC(nil)
 	if dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
 		return errors.New("welink data channel not open")
 	}
 	return dc.Send(cmd.Marshal())
 }
 
-// SendGameData sends in-band game RPC payload over DataToGameWithKey (if key != "") or DataToGame.
+// SendGameData sends in-band game RPC payload over DataToGameWithKey (if key != "") or SendDataToGame
+// with 800ms reliable retry until BusinessDataConfirm arrives.
 func (s *Session) SendGameData(_ context.Context, key string, payload string) error {
 	if key != "" {
-		return s.sendSimpleCmd(SimpleCmd{
-			Cmd:  "DataToGameWithKey",
-			Arg:  key,
-			Data: []byte(payload),
-		})
+		return s.sendDataToGameWithKeyReliable([]byte(payload), key)
 	}
-	return s.sendSimpleCmd(SimpleCmd{
-		Cmd:  "DataToGame",
-		Data: []byte(payload),
-	})
+	return s.sendDataToGameReliable([]byte(payload))
 }
 
 // SendInput translates unified InputCmd into WeLink InputOPData CtrlMsg packets.
@@ -919,6 +1378,7 @@ func (s *Session) Close() error {
 		}
 	}
 	dc := s.dc
+	inDCs := append([]*webrtc.DataChannel(nil), s.inboundDCs...)
 	pc := s.pc
 	ws := s.ws
 	s.mu.Unlock()
@@ -937,6 +1397,11 @@ func (s *Session) Close() error {
 	}
 	if dc != nil {
 		_ = dc.Close()
+	}
+	for _, inDC := range inDCs {
+		if inDC != nil {
+			_ = inDC.Close()
+		}
 	}
 	if pc != nil {
 		_ = pc.Close()

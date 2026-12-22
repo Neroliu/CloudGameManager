@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +21,12 @@ import (
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 )
+
+type rmqChunkBuffer struct {
+	seqCnt   uint32
+	totalLen uint32
+	parts    map[uint32][]byte
+}
 
 // Session implements a full native miHoYo Cloud WebRTC session (bgi & m7a).
 type Session struct {
@@ -39,25 +47,32 @@ type Session struct {
 	wsWriteMu  sync.Mutex
 	ctlWriteMu sync.Mutex
 
-	mu          sync.Mutex
-	pc          *webrtc.PeerConnection
-	dc          *webrtc.DataChannel
-	ws          *websocket.Conn
-	ctlWS       *websocket.Conn
-	sessionID   string
-	state       string
-	cursorMode  string
-	lastError   string
-	endedReason string
-	lastNormX   float64
-	lastNormY   float64
-	rmqSeq      uint64
-	hbSeq       uint32
-	closed      bool
+	mu                    sync.Mutex
+	pc                    *webrtc.PeerConnection
+	dc                    *webrtc.DataChannel
+	ws                    *websocket.Conn
+	ctlWS                 *websocket.Conn
+	ctlReady              bool
+	ctlLastPong           time.Time
+	sessionIDStr          string
+	sessionIDNum          uint32
+	webControlChannelType int32
+	state                 string
+	cursorMode            string
+	lastError             string
+	endedReason           string
+	lastNormX             float64
+	lastNormY             float64
+	rmqMsgID              uint32
+	rmqChunks             map[uint32]*rmqChunkBuffer
+	hbSeq                 int64
+	startRspReceived      bool
+	closed                bool
 
-	stopCh chan struct{}
-	wg     sync.WaitGroup
-	dcOpen atomic.Bool
+	startRspCh chan error
+	stopCh     chan struct{}
+	wg         sync.WaitGroup
+	dcOpen     atomic.Bool
 }
 
 // NewSession constructs a miHoYo Cloud session (call Start to connect).
@@ -102,11 +117,13 @@ func NewSession(id string, req session.CreateRequest) (*Session, error) {
 		videoDec:    vdec,
 		audioDec:    adec,
 		events:      session.NewEventHub(64),
-		sdkRPC:      NewSDKRPCResponder(req.MiHoYo.ComboLoginResult, req.MiHoYo.AutoAcceptAgreement),
+		sdkRPC:      NewSDKRPCResponderFromConfig(req.MiHoYo),
 		state:       session.StateConnecting,
 		cursorMode:  "show",
 		lastNormX:   0.5,
 		lastNormY:   0.5,
+		rmqChunks:   make(map[uint32]*rmqChunkBuffer),
+		startRspCh:  make(chan error, 1),
 		stopCh:      make(chan struct{}),
 	}, nil
 }
@@ -114,7 +131,8 @@ func NewSession(id string, req session.CreateRequest) (*Session, error) {
 func (s *Session) ID() string       { return s.id }
 func (s *Session) Protocol() string { return "mihoyo" }
 
-// Start connects to miHoYo's signaling WS, sends client hello + StartGameReq, and negotiates server-initiated WebRTC Offer -> Answer.
+// Start connects to miHoYo's signaling WS, sends StartGameReq (20001) FIRST, waits for StartGameRsp (20002)
+// with retcode == 0, and ONLY THEN sends "client hello" (WSTypeHandshake=3) to trigger server-initiated WebRTC Offer.
 func (s *Session) Start(ctx context.Context) error {
 	wsURL := strings.TrimSpace(s.cfg.WSURL)
 	if wsURL == "" {
@@ -150,19 +168,25 @@ func (s *Session) Start(ctx context.Context) error {
 	s.ws = wsConn
 	s.mu.Unlock()
 
-	// Step 1: Send type=3 client hello.
-	hello := []byte(`{"client_type":"web","type":"client hello"}`)
-	if err := s.writeWSFrame(WSTypeHandshake, hello); err != nil {
-		s.setError(fmt.Sprintf("write client hello failed: %v", err))
-		_ = s.Close()
-		return err
+	// Step 1: Send type=2 StartGameReq (CmdId=20001) FIRST (matching live cg-sdk onRtcSignalingConnected).
+	sdkVersion := strings.TrimSpace(s.cfg.SDKVersion)
+	if sdkVersion == "" {
+		sdkVersion = DefaultSDKVersion
 	}
-
-	// Step 2: Send type=2 StartGameReq (CmdId=20001).
+	terminalType := s.cfg.TerminalType
+	if terminalType == 0 {
+		terminalType = DefaultTerminalType
+	}
 	startReq := &StartGameReq{
-		GameToken: s.cfg.GameToken,
-		SID:       s.cfg.SID,
-		PodID:     s.cfg.PodID,
+		GameToken:       s.cfg.GameToken,
+		AID:             s.cfg.AID,
+		SDKVersion:      sdkVersion,
+		TerminalType:    terminalType,
+		OfflineMockInfo: s.cfg.OfflineMockInfo,
+		SID:             s.cfg.SID,
+		PodID:           s.cfg.PodID,
+		HasRTCConnected: false,
+		GameConfig:      s.cfg.GameConfig,
 	}
 	pkt := &Packet{CmdID: CmdStartGameReq, Msg: startReq.Marshal()}
 	if err := s.writeWSFrame(WSTypeProxy, pkt.Marshal()); err != nil {
@@ -171,9 +195,29 @@ func (s *Session) Start(ctx context.Context) error {
 		return err
 	}
 
-	// Start signaling read loop, 10s WS keepalive loop, and 1s Heartbeat=20029 loop.
-	s.wg.Add(3)
+	// Start signaling read loop so we can receive StartGameRsp (20002).
+	s.wg.Add(1)
 	go s.signalingLoop(wsConn, pc)
+
+	// Step 2: Wait for StartGameRsp (retcode == 0) before sending "client hello".
+	select {
+	case err := <-s.startRspCh:
+		if err != nil {
+			s.setError(err.Error())
+			_ = s.Close()
+			return err
+		}
+	case <-ctx.Done():
+		err := fmt.Errorf("mihoyo: timed out waiting for StartGameRsp: %w", ctx.Err())
+		s.setError(err.Error())
+		_ = s.Close()
+		return err
+	case <-s.stopCh:
+		return errors.New("mihoyo: session stopped before StartGameRsp")
+	}
+
+	// Start 10s WS KeepAlive loop (empty text frame "") and 1s Heartbeat=20029 loop.
+	s.wg.Add(2)
 	go s.wsKeepaliveLoop()
 	go s.heartbeatLoop()
 	return nil
@@ -191,6 +235,19 @@ func (s *Session) writeWSFrame(msgType uint32, payload []byte) error {
 	s.wsWriteMu.Lock()
 	defer s.wsWriteMu.Unlock()
 	return ws.WriteMessage(websocket.BinaryMessage, frame)
+}
+
+func (s *Session) writeWSText(text string) error {
+	s.mu.Lock()
+	ws := s.ws
+	closed := s.closed
+	s.mu.Unlock()
+	if closed || ws == nil {
+		return errors.New("mihoyo signaling ws closed")
+	}
+	s.wsWriteMu.Lock()
+	defer s.wsWriteMu.Unlock()
+	return ws.WriteMessage(websocket.TextMessage, []byte(text))
 }
 
 func (s *Session) wirePeerCallbacks(pc *webrtc.PeerConnection) {
@@ -256,10 +313,17 @@ func (s *Session) wirePeerCallbacks(pc *webrtc.PeerConnection) {
 	})
 }
 
+func (s *Session) signalStartRsp(err error) {
+	select {
+	case s.startRspCh <- err:
+	default:
+	}
+}
+
 func (s *Session) signalingLoop(wsConn *websocket.Conn, pc *webrtc.PeerConnection) {
 	defer s.wg.Done()
 	for {
-		_, raw, err := wsConn.ReadMessage()
+		msgKind, raw, err := wsConn.ReadMessage()
 		if err != nil {
 			select {
 			case <-s.stopCh:
@@ -268,9 +332,18 @@ func (s *Session) signalingLoop(wsConn *websocket.Conn, pc *webrtc.PeerConnectio
 				if s.state == session.StateConnecting {
 					s.lastError = fmt.Sprintf("signaling closed: %v", err)
 				}
+				gotStart := s.startRspReceived
 				s.mu.Unlock()
+				if !gotStart {
+					s.signalStartRsp(fmt.Errorf("mihoyo: signaling closed before StartGameRsp: %w", err))
+				}
 			}
 			return
+		}
+
+		// Empty text frames are keepalive replies/pings; ignore.
+		if msgKind == websocket.TextMessage && len(raw) == 0 {
+			continue
 		}
 
 		msgType, payload, err := UnmarshalWSFrame(raw)
@@ -282,12 +355,15 @@ func (s *Session) signalingLoop(wsConn *websocket.Conn, pc *webrtc.PeerConnectio
 		case WSTypeHandshake:
 			var hs map[string]any
 			if err := json.Unmarshal(payload, &hs); err == nil {
-				if sid, ok := hs["session_id"].(string); ok && sid != "" {
+				sidStr, sidNum, ok := parseSessionID(hs["session_id"])
+				if ok {
 					s.mu.Lock()
-					s.sessionID = sid
+					s.sessionIDStr = sidStr
+					s.sessionIDNum = sidNum
+					gccType := s.webControlChannelType
 					s.mu.Unlock()
-					if s.cfg.ControlChannelURL != "" {
-						s.dialControlChannel(sid)
+					if s.cfg.ControlChannelURL != "" && (gccType == 1 || gccType == 2) {
+						s.dialControlChannel(sidStr, sidNum)
 					}
 				}
 			}
@@ -305,6 +381,72 @@ func (s *Session) signalingLoop(wsConn *websocket.Conn, pc *webrtc.PeerConnectio
 			// Server keepalive ack; no action needed.
 		}
 	}
+}
+
+func parseSessionID(v any) (string, uint32, bool) {
+	switch tv := v.(type) {
+	case float64:
+		if tv > 0 {
+			n := uint32(tv)
+			return strconv.FormatUint(uint64(n), 10), n, true
+		}
+	case string:
+		s := strings.TrimSpace(tv)
+		if s == "" {
+			return "", 0, false
+		}
+		if u, err := strconv.ParseUint(s, 10, 32); err == nil {
+			return s, uint32(u), true
+		}
+		return s, 0, true
+	}
+	return "", 0, false
+}
+
+func parseCandidateInit(m map[string]any, fallbackMid string, fallbackMLine *uint16) (webrtc.ICECandidateInit, bool) {
+	candStr, _ := m["candidate"].(string)
+	if candStr == "" {
+		return webrtc.ICECandidateInit{}, false
+	}
+	init := webrtc.ICECandidateInit{Candidate: candStr}
+
+	mid := fallbackMid
+	for _, k := range []string{"sdp-mid", "sdpMid", "sdp_mid"} {
+		if s, ok := m[k].(string); ok && s != "" {
+			mid = s
+			break
+		}
+	}
+	if mid != "" {
+		midCopy := mid
+		init.SDPMid = &midCopy
+	}
+
+	mLine := fallbackMLine
+	for _, k := range []string{"sdp-mline-index", "sdpMLineIndex", "sdp_mline_index"} {
+		if v, ok := m[k]; ok && v != nil {
+			switch tv := v.(type) {
+			case float64:
+				if tv >= 0 {
+					idx := uint16(tv)
+					mLine = &idx
+				}
+			case int:
+				if tv >= 0 {
+					idx := uint16(tv)
+					mLine = &idx
+				}
+			}
+			if mLine != nil {
+				break
+			}
+		}
+	}
+	if mLine != nil {
+		idxCopy := *mLine
+		init.SDPMLineIndex = &idxCopy
+	}
+	return init, true
 }
 
 func (s *Session) handleWebRTCSignaling(pc *webrtc.PeerConnection, payload []byte) {
@@ -363,31 +505,63 @@ func (s *Session) handleWebRTCSignaling(pc *webrtc.PeerConnection, payload []byt
 		return
 	}
 
-	// Handle trickle ICE candidates (single "candidate" or array "candidates")
-	addCand := func(c string) {
-		if c == "" {
+	// Extract optional top-level sdp-mid / sdp-mline-index for trickle ICE candidates.
+	var (
+		topMid   string
+		topMLine *uint16
+	)
+	for _, k := range []string{"sdp-mid", "sdpMid", "sdp_mid"} {
+		if v, ok := msg[k].(string); ok && v != "" {
+			topMid = v
+			break
+		}
+	}
+	for _, k := range []string{"sdp-mline-index", "sdpMLineIndex", "sdp_mline_index"} {
+		if v, ok := msg[k]; ok && v != nil {
+			if f, ok := v.(float64); ok && f >= 0 {
+				idx := uint16(f)
+				topMLine = &idx
+				break
+			}
+		}
+	}
+
+	addCandInit := func(init webrtc.ICECandidateInit) {
+		if init.Candidate == "" {
 			return
 		}
 		if s.cfg.GameSvrAddr != "" && s.cfg.RTCUDPPort > 0 {
-			c = RewriteCandidate(c, s.cfg.GameSvrAddr, s.cfg.RTCUDPPort)
+			init.Candidate = RewriteCandidate(init.Candidate, s.cfg.GameSvrAddr, s.cfg.RTCUDPPort)
 		}
-		_ = pc.AddICECandidate(webrtc.ICECandidateInit{Candidate: c})
+		_ = pc.AddICECandidate(init)
 	}
-	if cStr, ok := msg["candidate"].(string); ok {
-		addCand(cStr)
+
+	if init, ok := parseCandidateInit(msg, topMid, topMLine); ok {
+		addCandInit(init)
 	} else if cObj, ok := msg["candidate"].(map[string]any); ok {
-		if cStr, ok := cObj["candidate"].(string); ok {
-			addCand(cStr)
+		if init, ok := parseCandidateInit(cObj, topMid, topMLine); ok {
+			addCandInit(init)
 		}
 	}
 	if cands, ok := msg["candidates"].([]any); ok {
 		for _, item := range cands {
 			switch v := item.(type) {
 			case string:
-				addCand(v)
+				if v != "" {
+					init := webrtc.ICECandidateInit{Candidate: v}
+					if topMid != "" {
+						midCopy := topMid
+						init.SDPMid = &midCopy
+					}
+					if topMLine != nil {
+						idxCopy := *topMLine
+						init.SDPMLineIndex = &idxCopy
+					}
+					addCandInit(init)
+				}
 			case map[string]any:
-				if cStr, ok := v["candidate"].(string); ok {
-					addCand(cStr)
+				if init, ok := parseCandidateInit(v, topMid, topMLine); ok {
+					addCandInit(init)
 				}
 			}
 		}
@@ -398,18 +572,41 @@ func (s *Session) handleProxyPacket(pkt Packet) {
 	switch pkt.CmdID {
 	case CmdStartGameRsp:
 		rsp, err := UnmarshalStartGameRsp(pkt.Msg)
-		if err == nil {
-			if rsp.Retcode != 0 {
-				s.setError(fmt.Sprintf("StartGameRsp retcode=%d msg=%s", rsp.Retcode, rsp.Msg))
-			} else {
-				s.events.Publish(session.Event{Type: "start_game_rsp", Payload: rsp.Msg})
-				if (rsp.WebControlChannelType == 1 || rsp.WebControlChannelType == 2) && s.cfg.ControlChannelURL != "" {
-					s.mu.Lock()
-					sid := s.sessionID
-					s.mu.Unlock()
-					s.dialControlChannel(sid)
-				}
+		if err != nil {
+			s.signalStartRsp(fmt.Errorf("mihoyo: decode StartGameRsp failed: %w", err))
+			return
+		}
+		s.mu.Lock()
+		already := s.startRspReceived
+		s.startRspReceived = true
+		s.webControlChannelType = rsp.WebControlChannelType()
+		s.mu.Unlock()
+
+		if rsp.Retcode != 0 {
+			errMsg := fmt.Errorf("StartGameRsp retcode=%d game_app_id=%d", rsp.Retcode, rsp.GameAppID)
+			s.setError(errMsg.Error())
+			s.signalStartRsp(errMsg)
+			return
+		}
+
+		s.events.Publish(session.Event{
+			Type:    "start_game_rsp",
+			Payload: strconv.FormatUint(uint64(rsp.GameAppID), 10),
+			Data: map[string]any{
+				"retcode":                  rsp.Retcode,
+				"game_app_id":              rsp.GameAppID,
+				"web_control_channel_type": rsp.WebControlChannelType(),
+			},
+		})
+
+		if !already {
+			// ONLY AFTER StartGameRsp(retcode==0) send "client hello" (WSTypeHandshake=3) to start RTC stream!
+			hello := []byte(`{"client_type":"web","type":"client hello"}`)
+			if err := s.writeWSFrame(WSTypeHandshake, hello); err != nil {
+				s.signalStartRsp(fmt.Errorf("write client hello failed: %w", err))
+				return
 			}
+			s.signalStartRsp(nil)
 		}
 
 	case CmdRtcNotPlayingTips:
@@ -421,29 +618,123 @@ func (s *Session) handleProxyPacket(pkt Packet) {
 
 	case CmdReliableMessageQueueData:
 		rmq, err := UnmarshalRMQData(pkt.Msg)
-		if err != nil || rmq.SdkData == nil {
+		if err != nil {
 			return
 		}
-		name := rmq.SdkData.Name
-		dataStr := string(rmq.SdkData.Data)
-		var method string
-		if name == "SDK" && s.sdkRPC != nil {
-			replyJSON, handled, m, err := s.sdkRPC.HandleSDKMessage(rmq.SdkData.Data)
-			method = m
-			if err == nil && handled && len(replyJSON) > 0 {
-				_ = s.sendRMQData("SDK", replyJSON, rmq.Seq)
-			}
+		if rmq.MsgType == RMQMsgTypeAck {
+			return
 		}
-		s.events.Publish(session.Event{
-			Type:    "game_data",
-			Key:     name,
-			Payload: dataStr,
-			Data:    map[string]any{"method": method, "seq": rmq.Seq},
-		})
+		if rmq.MsgType == RMQMsgTypeNormal || rmq.MsgType == RMQMsgTypeReTransmit || rmq.MsgType == RMQMsgTypeRebuilt {
+			// Send ReliableMessageQueueAck immediately (msg_type = 4).
+			s.sendRMQAck(rmq.MsgID, rmq.SeqID, rmq.Tag)
+
+			fullData, ready := s.reassembleRMQ(rmq)
+			if !ready || len(fullData) == 0 {
+				return
+			}
+			sdk, err := UnmarshalSdkGameData(fullData)
+			if err != nil || sdk.Name == "" {
+				return
+			}
+			dataStr := string(sdk.Data)
+			var method string
+			if sdk.Name == "SDK" && s.sdkRPC != nil {
+				replyEnc, handled, m, plain, err := s.sdkRPC.HandleSDKMessage(sdk.Data)
+				method = m
+				if len(plain) > 0 {
+					dataStr = string(plain)
+				}
+				if err == nil && handled && len(replyEnc) > 0 {
+					_ = s.sendRMQData("SDK", replyEnc)
+				}
+			}
+			s.events.Publish(session.Event{
+				Type:    "game_data",
+				Key:     sdk.Name,
+				Payload: dataStr,
+				Data:    map[string]any{"method": method, "msg_id": rmq.MsgID, "seq_id": rmq.SeqID},
+			})
+		}
 	}
 }
 
-func (s *Session) dialControlChannel(sessionID string) {
+func (s *Session) sendRMQAck(msgID uint32, seqID uint32, tag string) {
+	ackPayload := (&ReliableMessageQueueAck{
+		MsgID: msgID,
+		SeqID: seqID,
+	}).Marshal()
+	ackRMQ := &ReliableMessageQueueData{
+		MsgID:    msgID,
+		MsgType:  RMQMsgTypeAck,
+		SeqID:    seqID,
+		SeqCnt:   1,
+		TotalLen: uint32(len(ackPayload)),
+		DataLen:  uint32(len(ackPayload)),
+		Data:     ackPayload,
+		Tag:      tag,
+	}
+	pkt := &Packet{CmdID: CmdReliableMessageQueueData, Msg: ackRMQ.Marshal()}
+	_ = s.writeWSFrame(WSTypeProxy, pkt.Marshal())
+}
+
+func (s *Session) reassembleRMQ(rmq ReliableMessageQueueData) ([]byte, bool) {
+	if rmq.SeqCnt <= 1 {
+		return rmq.Data, true
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	buf, ok := s.rmqChunks[rmq.MsgID]
+	if !ok {
+		buf = &rmqChunkBuffer{
+			seqCnt:   rmq.SeqCnt,
+			totalLen: rmq.TotalLen,
+			parts:    make(map[uint32][]byte, rmq.SeqCnt),
+		}
+		s.rmqChunks[rmq.MsgID] = buf
+	}
+	buf.parts[rmq.SeqID] = append([]byte(nil), rmq.Data...)
+	if uint32(len(buf.parts)) < buf.seqCnt {
+		return nil, false
+	}
+
+	keys := make([]uint32, 0, len(buf.parts))
+	total := 0
+	for k, v := range buf.parts {
+		keys = append(keys, k)
+		total += len(v)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	out := make([]byte, 0, total)
+	for _, k := range keys {
+		out = append(out, buf.parts[k]...)
+	}
+	delete(s.rmqChunks, rmq.MsgID)
+	return out, true
+}
+
+func (s *Session) writeControlFrame(isControl bool, pktBytes []byte) error {
+	s.mu.Lock()
+	conn := s.ctlWS
+	closed := s.closed
+	s.mu.Unlock()
+	if closed || conn == nil {
+		return errors.New("mihoyo control channel closed")
+	}
+	framed := make([]byte, 1+len(pktBytes))
+	if isControl {
+		framed[0] = 0x00
+	} else {
+		framed[0] = 0x01
+	}
+	copy(framed[1:], pktBytes)
+	s.ctlWriteMu.Lock()
+	defer s.ctlWriteMu.Unlock()
+	return conn.WriteMessage(websocket.BinaryMessage, framed)
+}
+
+func (s *Session) dialControlChannel(sessionIDStr string, sessionIDNum uint32) {
 	s.mu.Lock()
 	if s.closed || s.ctlWS != nil || s.cfg.ControlChannelURL == "" {
 		s.mu.Unlock()
@@ -453,11 +744,11 @@ func (s *Session) dialControlChannel(sessionID string) {
 	s.mu.Unlock()
 
 	target := rawURL
-	if sessionID != "" {
+	if sessionIDStr != "" {
 		if u, err := url.Parse(rawURL); err == nil {
 			q := u.Query()
 			if q.Get("sessionId") == "" {
-				q.Set("sessionId", sessionID)
+				q.Set("sessionId", sessionIDStr)
 				u.RawQuery = q.Encode()
 				target = u.String()
 			}
@@ -481,23 +772,137 @@ func (s *Session) dialControlChannel(sessionID string) {
 		return
 	}
 	s.ctlWS = conn
+	s.ctlReady = false
+	s.ctlLastPong = time.Now()
 	s.mu.Unlock()
 
+	// Send 0x00 + Packet(KcpConnectSync{sessionId}) immediately on connect.
+	syncPkt := (&Packet{
+		CmdID: CmdKcpConnectSync,
+		Msg:   (&KcpSessionMsg{SessionID: sessionIDNum}).Marshal(),
+	}).Marshal()
+	if err := s.writeControlFrame(true, syncPkt); err != nil {
+		s.mu.Lock()
+		if s.ctlWS == conn {
+			s.ctlWS = nil
+		}
+		s.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+
+	ctlDone := make(chan struct{})
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		defer close(ctlDone)
+		pingStarted := false
+
 		for {
-			_, _, err := conn.ReadMessage()
+			_, raw, err := conn.ReadMessage()
 			if err != nil {
 				s.mu.Lock()
 				if s.ctlWS == conn {
 					s.ctlWS = nil
+					s.ctlReady = false
 				}
 				s.mu.Unlock()
 				return
 			}
+			if len(raw) < 2 {
+				continue
+			}
+
+			if raw[0] == 0x00 {
+				pkt, err := UnmarshalPacket(raw[1:])
+				if err != nil {
+					continue
+				}
+				switch pkt.CmdID {
+				case CmdKcpConnectSyncAck:
+					ackMsg, err := UnmarshalKcpSessionMsg(pkt.Msg)
+					if err != nil {
+						continue
+					}
+					ackSID := ackMsg.SessionID
+					if ackSID == 0 {
+						ackSID = sessionIDNum
+					}
+					// Complete 3-way handshake with KcpConnectAck (1252).
+					ackPkt := (&Packet{
+						CmdID: CmdKcpConnectAck,
+						Msg:   (&KcpSessionMsg{SessionID: ackSID}).Marshal(),
+					}).Marshal()
+					_ = s.writeControlFrame(true, ackPkt)
+
+					s.mu.Lock()
+					if s.ctlWS == conn {
+						s.ctlReady = true
+						s.ctlLastPong = time.Now()
+					}
+					s.mu.Unlock()
+
+					if !pingStarted {
+						pingStarted = true
+						s.wg.Add(1)
+						go s.controlChannelPingLoop(conn, ackSID, ctlDone)
+					}
+
+				case CmdKcpPing:
+					pingMsg, err := UnmarshalKcpSessionMsg(pkt.Msg)
+					if err != nil {
+						continue
+					}
+					pongSID := pingMsg.SessionID
+					if pongSID == 0 {
+						pongSID = sessionIDNum
+					}
+					pongPkt := (&Packet{
+						CmdID: CmdKcpPong,
+						Msg:   (&KcpSessionMsg{SessionID: pongSID}).Marshal(),
+					}).Marshal()
+					_ = s.writeControlFrame(true, pongPkt)
+
+				case CmdKcpPong:
+					s.mu.Lock()
+					s.ctlLastPong = time.Now()
+					s.mu.Unlock()
+				}
+			} else if raw[0] == 0x01 {
+				if pkt, err := UnmarshalPacket(raw[1:]); err == nil {
+					s.handleProxyPacket(pkt)
+				}
+			}
 		}
 	}()
+}
+
+func (s *Session) controlChannelPingLoop(conn *websocket.Conn, sessionIDNum uint32, ctlDone <-chan struct{}) {
+	defer s.wg.Done()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-ctlDone:
+			return
+		case <-ticker.C:
+			s.mu.Lock()
+			active := s.ctlWS == conn && s.ctlReady
+			s.mu.Unlock()
+			if !active {
+				return
+			}
+			pingPkt := (&Packet{
+				CmdID: CmdKcpPing,
+				Msg:   (&KcpSessionMsg{SessionID: sessionIDNum}).Marshal(),
+			}).Marshal()
+			if err := s.writeControlFrame(true, pingPkt); err != nil {
+				return
+			}
+		}
+	}
 }
 
 func (s *Session) wsKeepaliveLoop() {
@@ -509,7 +914,8 @@ func (s *Session) wsKeepaliveLoop() {
 		case <-s.stopCh:
 			return
 		case <-ticker.C:
-			_ = s.writeWSFrame(WSTypeKeepalive, nil)
+			// Live cg-sdk SignalingChannel KeepAlive sends an empty text frame "".
+			_ = s.writeWSText("")
 		}
 	}
 }
@@ -525,10 +931,10 @@ func (s *Session) heartbeatLoop() {
 		case <-ticker.C:
 			s.mu.Lock()
 			s.hbSeq++
-			seq := s.hbSeq
+			hbID := s.hbSeq
 			dc := s.dc
 			s.mu.Unlock()
-			hb := &Heartbeat{SendTime: time.Now().UnixMilli(), Seq: seq}
+			hb := &Heartbeat{HeartbeatID: hbID, SendTimestamp: time.Now().UnixMilli()}
 			pkt := &Packet{CmdID: CmdHeartbeat, Msg: hb.Marshal()}
 			if dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen {
 				_ = dc.Send(pkt.Marshal())
@@ -589,30 +995,49 @@ func (s *Session) readAudioTrack(track *webrtc.TrackRemote) {
 	}
 }
 
-func (s *Session) sendRMQData(name string, data []byte, ack uint64) error {
+func (s *Session) sendRMQData(name string, data []byte) error {
 	if name == "" {
 		name = "SDK"
 	}
+	sdkBytes := (&SdkGameData{
+		Name: name,
+		Data: data,
+	}).Marshal()
+
 	s.mu.Lock()
-	s.rmqSeq++
-	seq := s.rmqSeq
+	s.rmqMsgID++
+	msgID := s.rmqMsgID
 	s.mu.Unlock()
 
 	rmq := &ReliableMessageQueueData{
-		Seq: seq,
-		Ack: ack,
-		SdkData: &SdkGameData{
-			Name: name,
-			Data: data,
-		},
+		MsgID:    msgID,
+		MsgType:  RMQMsgTypeNormal,
+		SeqID:    0,
+		SeqCnt:   1,
+		TotalLen: uint32(len(sdkBytes)),
+		DataLen:  uint32(len(sdkBytes)),
+		Data:     sdkBytes,
 	}
 	pkt := &Packet{CmdID: CmdReliableMessageQueueData, Msg: rmq.Marshal()}
 	return s.writeWSFrame(WSTypeProxy, pkt.Marshal())
 }
 
 // SendGameData sends an in-band RMQ 1900 SdkGameData payload over WS proxy type=2.
+// When key is "SDK" (or empty), payload is encrypted with AES-256-ECB-PKCS7 + Base64.
 func (s *Session) SendGameData(_ context.Context, key string, payload string) error {
-	return s.sendRMQData(key, []byte(payload), 0)
+	name := key
+	if name == "" {
+		name = "SDK"
+	}
+	wireData := []byte(payload)
+	if name == "SDK" {
+		enc, err := EncryptSDKPayload(wireData)
+		if err != nil {
+			return err
+		}
+		wireData = enc
+	}
+	return s.sendRMQData(name, wireData)
 }
 
 func (s *Session) sendInputPacket(msg *RtcDataChannel) error {
@@ -624,21 +1049,17 @@ func (s *Session) sendInputPacket(msg *RtcDataChannel) error {
 	s.mu.Lock()
 	closed := s.closed
 	ctlWS := s.ctlWS
+	ctlReady := s.ctlReady
 	dc := s.dc
 	s.mu.Unlock()
 	if closed {
 		return errors.New("mihoyo session closed")
 	}
 
-	// Prefer optional GameControlChannel WSS (0x01 prefix + Packet) when connected; fall back to rtcDataChannel.
-	if ctlWS != nil {
-		framed := make([]byte, 1+len(pktBytes))
-		framed[0] = 0x01
-		copy(framed[1:], pktBytes)
-		s.ctlWriteMu.Lock()
-		err := ctlWS.WriteMessage(websocket.BinaryMessage, framed)
-		s.ctlWriteMu.Unlock()
-		if err == nil {
+	// Prefer GameControlChannel WSS (0x01 prefix + Packet) only after KcpConnectSyncAck handshake completes;
+	// otherwise fall back to rtcDataChannel.
+	if ctlWS != nil && ctlReady {
+		if err := s.writeControlFrame(false, pktBytes); err == nil {
 			return nil
 		}
 	}
@@ -888,11 +1309,11 @@ func (s *Session) resolveClickCoords(x, y float64, explicit bool) (float64, floa
 func resolveMouseTypes(btn string) (down uint32, up uint32, btnType uint32) {
 	switch strings.ToLower(strings.TrimSpace(btn)) {
 	case "right", "r", "2":
-		return DataTypeMouseRButtonDown, DataTypeMouseRButtonUp, 2
-	case "middle", "m", "1":
-		return DataTypeMouseMButtonDown, DataTypeMouseMButtonUp, 1
+		return DataTypeMouseRButtonDown, DataTypeMouseRButtonUp, RtcMouseButtonRight
+	case "middle", "m", "3":
+		return DataTypeMouseMButtonDown, DataTypeMouseMButtonUp, RtcMouseButtonMiddle
 	default:
-		return DataTypeMouseLButtonDown, DataTypeMouseLButtonUp, 0
+		return DataTypeMouseLButtonDown, DataTypeMouseLButtonUp, RtcMouseButtonLeft
 	}
 }
 
@@ -995,7 +1416,7 @@ func (s *Session) SubscribeEvents() (<-chan session.Event, func()) {
 	return s.events.Subscribe()
 }
 
-// Close gracefully sends StopGameReq (CmdId=20004) before closing WebRTC, WS, and C decoders.
+// Close gracefully sends StopGameReq (CmdId=20004, field 1 only) before closing WebRTC, WS, and C decoders.
 func (s *Session) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -1018,7 +1439,7 @@ func (s *Session) Close() error {
 
 	// Graceful StopGameReq (CmdId=20004) before tearing down WS.
 	if ws != nil {
-		stopReq := &StopGameReq{GameToken: gameToken, Reason: 1}
+		stopReq := &StopGameReq{GameToken: gameToken}
 		pkt := &Packet{CmdID: CmdStopGameReq, Msg: stopReq.Marshal()}
 		frame := MarshalWSFrame(WSTypeProxy, pkt.Marshal())
 		s.wsWriteMu.Lock()

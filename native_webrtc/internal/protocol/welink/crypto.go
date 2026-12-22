@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,29 +17,8 @@ const (
 	DefaultOneSDKAESIV  = "PwrdCloudGame000"
 )
 
-// EncryptAES128CBCBase64 encrypts plaintext with AES-128-CBC + PKCS7 padding and returns standard Base64.
-func EncryptAES128CBCBase64(plaintext []byte, keyStr, ivStr string) (string, error) {
-	key := []byte(keyStr)
-	iv := []byte(ivStr)
-	if len(key) != 16 {
-		return "", fmt.Errorf("aes-128 key must be 16 bytes, got %d", len(key))
-	}
-	if len(iv) != aes.BlockSize {
-		return "", fmt.Errorf("aes iv must be 16 bytes, got %d", len(iv))
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return "", err
-	}
-	padded := pkcs7Pad(plaintext, aes.BlockSize)
-	ciphertext := make([]byte, len(padded))
-	mode := cipher.NewCBCEncrypter(block, iv)
-	mode.CryptBlocks(ciphertext, padded)
-	return base64.StdEncoding.EncodeToString(ciphertext), nil
-}
-
-// DecryptAES128CBCBase64 decodes standard Base64 and decrypts AES-128-CBC + PKCS7 padding.
-func DecryptAES128CBCBase64(encoded string, keyStr, ivStr string) ([]byte, error) {
+// EncryptAES128CBC encrypts plaintext with AES-128-CBC + PKCS7 padding and returns raw ciphertext bytes.
+func EncryptAES128CBC(plaintext []byte, keyStr, ivStr string) ([]byte, error) {
 	key := []byte(keyStr)
 	iv := []byte(ivStr)
 	if len(key) != 16 {
@@ -49,10 +27,26 @@ func DecryptAES128CBCBase64(encoded string, keyStr, ivStr string) ([]byte, error
 	if len(iv) != aes.BlockSize {
 		return nil, fmt.Errorf("aes iv must be 16 bytes, got %d", len(iv))
 	}
-	cleaned := strings.TrimSpace(encoded)
-	ciphertext, err := base64.StdEncoding.DecodeString(cleaned)
+	block, err := aes.NewCipher(key)
 	if err != nil {
-		return nil, fmt.Errorf("base64 decode: %w", err)
+		return nil, err
+	}
+	padded := pkcs7Pad(plaintext, aes.BlockSize)
+	ciphertext := make([]byte, len(padded))
+	mode := cipher.NewCBCEncrypter(block, iv)
+	mode.CryptBlocks(ciphertext, padded)
+	return ciphertext, nil
+}
+
+// DecryptAES128CBC decrypts raw AES-128-CBC + PKCS7 ciphertext bytes (no Base64, no trimming).
+func DecryptAES128CBC(ciphertext []byte, keyStr, ivStr string) ([]byte, error) {
+	key := []byte(keyStr)
+	iv := []byte(ivStr)
+	if len(key) != 16 {
+		return nil, fmt.Errorf("aes-128 key must be 16 bytes, got %d", len(key))
+	}
+	if len(iv) != aes.BlockSize {
+		return nil, fmt.Errorf("aes iv must be 16 bytes, got %d", len(iv))
 	}
 	if len(ciphertext) == 0 || len(ciphertext)%aes.BlockSize != 0 {
 		return nil, errors.New("invalid ciphertext block length")
@@ -93,7 +87,7 @@ func pkcs7Unpad(data []byte, blockSize int) ([]byte, error) {
 	return data[:len(data)-padLen], nil
 }
 
-// OneSDKResponder automatically responds to NTE's AES-128-CBC encrypted onGameData RPCs.
+// OneSDKResponder automatically responds to NTE's raw AES-128-CBC encrypted BusinessData RPCs.
 type OneSDKResponder struct {
 	key        string
 	iv         string
@@ -116,17 +110,29 @@ func NewOneSDKResponder(cfg *session.OneSDKLoginConfig) *OneSDKResponder {
 	if iv == "" {
 		iv = DefaultOneSDKAESIV
 	}
-	var devInfo map[string]any
-	if len(cfg.DeviceInfo) > 0 {
-		_ = json.Unmarshal(cfg.DeviceInfo, &devInfo)
+
+	devInfo := map[string]any{
+		"deviceId":        "yhweb_cgm_native",
+		"deviceModel":     "Chrome",
+		"deviceSys":       6,
+		"platformOS":      22,
+		"deviceRAM":       "8192",
+		"channelMediaId":  "9_6800",
+		"channelPlatform": "laohu_9",
+		"gameDeviceModel": "Chrome",
 	}
-	if devInfo == nil {
-		devInfo = map[string]any{
-			"platform": "web",
-			"os":       "Windows",
-			"deviceId": "cgm-native-web",
+	if strings.TrimSpace(cfg.DeviceID) != "" {
+		devInfo["deviceId"] = strings.TrimSpace(cfg.DeviceID)
+	}
+	if len(cfg.DeviceInfo) > 0 {
+		var custom map[string]any
+		if json.Unmarshal(cfg.DeviceInfo, &custom) == nil {
+			for k, v := range custom {
+				devInfo[k] = v
+			}
 		}
 	}
+
 	return &OneSDKResponder{
 		key:        key,
 		iv:         iv,
@@ -137,90 +143,111 @@ func NewOneSDKResponder(cfg *session.OneSDKLoginConfig) *OneSDKResponder {
 	}
 }
 
-// HandleGameData decrypts (if encrypted) an incoming onGameData payload and produces an encrypted RPC reply
-// if the RPC method is one of NTE's OneSDK methods.
+// NewOneSDKResponderFromWeLink constructs a OneSDKResponder from either nested OneSDKLogin
+// or flat onesdk_* fields on WeLinkConfig.
+func NewOneSDKResponderFromWeLink(cfg *session.WeLinkConfig) *OneSDKResponder {
+	if cfg == nil {
+		return nil
+	}
+	if cfg.OneSDKLogin != nil {
+		merged := *cfg.OneSDKLogin
+		if merged.DeviceID == "" {
+			merged.DeviceID = cfg.DeviceID
+		}
+		if len(merged.DeviceInfo) == 0 && len(cfg.OneSDKDeviceInfo) > 0 {
+			merged.DeviceInfo = cfg.OneSDKDeviceInfo
+		}
+		if merged.Token == "" {
+			merged.Token = cfg.OneSDKToken
+		}
+		if merged.UserID == "" {
+			merged.UserID = cfg.OneSDKUID
+		}
+		if merged.UserIP == "" {
+			merged.UserIP = cfg.OneSDKIP
+		}
+		return NewOneSDKResponder(&merged)
+	}
+	if cfg.OneSDKCrypto || cfg.OneSDKToken != "" || cfg.OneSDKUID != "" {
+		return NewOneSDKResponder(&session.OneSDKLoginConfig{
+			AESKey:     DefaultOneSDKAESKey,
+			AESIV:      DefaultOneSDKAESIV,
+			Token:      cfg.OneSDKToken,
+			UserID:     cfg.OneSDKUID,
+			UserIP:     cfg.OneSDKIP,
+			DeviceID:   cfg.DeviceID,
+			DeviceInfo: cfg.OneSDKDeviceInfo,
+		})
+	}
+	return nil
+}
+
+// HandleGameData decrypts an incoming raw AES-128-CBC BusinessData payload and produces a raw AES-128-CBC
+// encrypted RPC reply using the live {"type": ..., "result": ...} wire schema.
 func (r *OneSDKResponder) HandleGameData(raw []byte) (reply []byte, handled bool, decoded map[string]any, err error) {
 	if r == nil || len(raw) == 0 {
 		return nil, false, nil, nil
 	}
 
-	trimmed := bytes.TrimSpace(raw)
-	encrypted := true
-	plain := trimmed
-	if len(trimmed) > 0 && trimmed[0] == '{' {
-		encrypted = false
-	} else {
-		dec, derr := DecryptAES128CBCBase64(string(trimmed), r.key, r.iv)
-		if derr != nil {
-			return nil, false, nil, derr
+	var (
+		req       map[string]any
+		encrypted bool
+	)
+
+	// Try raw AES-128-CBC decryption first (never TrimSpace on raw ciphertext!).
+	if len(raw)%aes.BlockSize == 0 {
+		if dec, derr := DecryptAES128CBC(raw, r.key, r.iv); derr == nil {
+			if jerr := json.Unmarshal(dec, &req); jerr == nil {
+				encrypted = true
+			}
 		}
-		plain = dec
 	}
 
-	var req map[string]any
-	if err := json.Unmarshal(plain, &req); err != nil {
-		return nil, false, nil, err
+	// Fallback to plain JSON only if raw ciphertext decryption did not produce a valid JSON object.
+	if !encrypted {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return nil, false, nil, errors.New("onesdk: failed to decrypt raw AES-128-CBC payload")
+		}
+		if jerr := json.Unmarshal(trimmed, &req); jerr != nil {
+			return nil, false, nil, jerr
+		}
 	}
 
-	method := firstStringField(req, "method", "func", "function", "cmd", "action", "type", "name")
-	if method == "" {
+	reqType := firstStringField(req, "type", "method", "func", "function", "cmd", "action", "name")
+	if reqType == "" {
 		return nil, false, req, nil
 	}
 
-	var respData map[string]any
-	switch method {
+	var result map[string]any
+	switch reqType {
 	case "onesdkLogin":
-		respData = map[string]any{
-			"code":   0,
-			"msg":    "success",
+		result = map[string]any{
+			"status": "success",
 			"token":  r.token,
 			"userId": r.userID,
 			"userIp": r.userIP,
 		}
 	case "onesdkGetUserIP":
-		respData = map[string]any{
-			"code":   0,
+		result = map[string]any{
 			"userIp": r.userIP,
-			"ip":     r.userIP,
 		}
 	case "onesdkGetDeviceInfo":
-		respData = map[string]any{
-			"code": 0,
-		}
+		result = make(map[string]any, len(r.deviceInfo))
 		for k, v := range r.deviceInfo {
-			respData[k] = v
+			result[k] = v
 		}
 	case "activitySDK_setupSDK":
-		respData = map[string]any{
-			"code": 0,
-			"ok":   true,
-		}
+		result = map[string]any{}
 	case "commonGetSafeZoneInfo":
-		respData = map[string]any{
-			"code":   0,
-			"top":    0,
-			"bottom": 0,
-			"left":   0,
-			"right":  0,
-		}
+		result = map[string]any{}
 	default:
 		return nil, false, req, nil
 	}
 
 	envelope := map[string]any{
-		"method": method,
-		"code":   0,
-		"data":   respData,
-	}
-	for k, v := range respData {
-		if _, exists := envelope[k]; !exists {
-			envelope[k] = v
-		}
-	}
-	for _, idKey := range []string{"callbackId", "cbId", "id", "seq", "reqId"} {
-		if v, ok := req[idKey]; ok {
-			envelope[idKey] = v
-		}
+		"type":   reqType,
+		"result": result,
 	}
 
 	replyJSON, err := json.Marshal(envelope)
@@ -230,11 +257,11 @@ func (r *OneSDKResponder) HandleGameData(raw []byte) (reply []byte, handled bool
 	if !encrypted {
 		return replyJSON, true, req, nil
 	}
-	encReply, err := EncryptAES128CBCBase64(replyJSON, r.key, r.iv)
+	encReply, err := EncryptAES128CBC(replyJSON, r.key, r.iv)
 	if err != nil {
 		return nil, false, req, err
 	}
-	return []byte(encReply), true, req, nil
+	return encReply, true, req, nil
 }
 
 func firstStringField(m map[string]any, keys ...string) string {

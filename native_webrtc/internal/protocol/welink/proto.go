@@ -3,6 +3,7 @@ package welink
 import (
 	"encoding/base64"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/neroliu/cloudgame-manager/native-webrtc/internal/proto"
@@ -36,6 +37,7 @@ type SimpleCmd struct {
 	Arg  string // field 2
 	Data []byte // field 3
 	Arg1 string // field 4
+	Arg2 string // field 5
 }
 
 // Marshal serializes SimpleCmd to exact protobuf wire format.
@@ -45,6 +47,7 @@ func (m *SimpleCmd) Marshal() []byte {
 	b = proto.AppendStringField(b, 2, m.Arg)
 	b = proto.AppendBytesField(b, 3, m.Data)
 	b = proto.AppendStringField(b, 4, m.Arg1)
+	b = proto.AppendStringField(b, 5, m.Arg2)
 	return b
 }
 
@@ -98,6 +101,16 @@ func UnmarshalSimpleCmd(b []byte) (SimpleCmd, error) {
 				return m, err
 			}
 			m.Arg1 = string(v)
+			rem = rem[k:]
+		case 5:
+			if wt != proto.WireBytes {
+				return m, proto.ErrInvalidWire
+			}
+			v, k, err := proto.ConsumeBytes(rem)
+			if err != nil {
+				return m, err
+			}
+			m.Arg2 = string(v)
 			rem = rem[k:]
 		default:
 			k, err := proto.SkipField(rem, wt)
@@ -329,11 +342,49 @@ func NewCtrlMsg(ops ...OneInputOPData) SimpleCmd {
 	}
 }
 
-// NewChannelTypeCmd builds SimpleCmd{Cmd: "ChannelType", Arg: "主通道"}.
+// NewLocalImCmd builds SimpleCmd{Cmd: "LocalIm", Arg: "1"}.
+func NewLocalImCmd() SimpleCmd {
+	return SimpleCmd{
+		Cmd: "LocalIm",
+		Arg: "1",
+	}
+}
+
+// NewChannelTypeCmd builds SimpleCmd{Cmd: "ChannelType", Arg: "主通道", Data: "501500001", Arg1: "0", Arg2: "23"}.
 func NewChannelTypeCmd() SimpleCmd {
 	return SimpleCmd{
-		Cmd: "ChannelType",
-		Arg: "主通道",
+		Cmd:  "ChannelType",
+		Arg:  "主通道",
+		Data: []byte("501500001"),
+		Arg1: "0",
+		Arg2: "23",
+	}
+}
+
+// NewBusinessDataConfirmCmd builds SimpleCmd{Cmd: "BusinessDataConfirm", Arg: seqArg}.
+func NewBusinessDataConfirmCmd(seqArg string) SimpleCmd {
+	return SimpleCmd{
+		Cmd: "BusinessDataConfirm",
+		Arg: seqArg,
+	}
+}
+
+// NewSendDataToGameCmd builds SimpleCmd{Cmd: "SendDataToGame", Arg: string(data), Arg1: strconv.Itoa(idx)}.
+func NewSendDataToGameCmd(data []byte, idx int) SimpleCmd {
+	return SimpleCmd{
+		Cmd:  "SendDataToGame",
+		Arg:  string(data),
+		Arg1: strconv.Itoa(idx),
+	}
+}
+
+// NewSendDataToGameWithKeyCmd builds SimpleCmd{Cmd: "DataToGameWithKey", Arg: strconv.Itoa(idx), Data: data, Arg1: key}.
+func NewSendDataToGameWithKeyCmd(data []byte, key string, idx int) SimpleCmd {
+	return SimpleCmd{
+		Cmd:  "DataToGameWithKey",
+		Arg:  strconv.Itoa(idx),
+		Data: append([]byte(nil), data...),
+		Arg1: key,
 	}
 }
 
