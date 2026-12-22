@@ -74,6 +74,9 @@ def detect_browser_path() -> str:
     return ""
 
 
+SYSTEM_NATIVE_SIDECAR_BIN = Path("/usr/local/bin/cgm-webrtc")
+
+
 def detect_native_sidecar_bin() -> str:
     """Best-effort auto-detection of the cgm-webrtc Go native streaming sidecar binary."""
     env_path = os.environ.get("CGM_NATIVE_SIDECAR_BIN", "").strip()
@@ -81,8 +84,8 @@ def detect_native_sidecar_bin() -> str:
         return env_path
     repo_root = Path(__file__).resolve().parent.parent
     candidates = [
-        Path("/usr/local/bin/cgm-webrtc"),
         repo_root / "native_webrtc" / "bin" / "cgm-webrtc",
+        SYSTEM_NATIVE_SIDECAR_BIN,
     ]
     for path in candidates:
         if path.is_file():
@@ -117,6 +120,7 @@ class ManagerConfig:
     self_update_check_time: str = "04:00"
     self_update_auto_apply: bool = False
     self_update_webui_url: str = ""
+    self_update_sidecar_url: str = ""
     explicit_settings_overrides: set[str] = field(default_factory=set)
 
     @classmethod
@@ -141,6 +145,7 @@ class ManagerConfig:
             ("CGM_SELF_UPDATE_CHECK_TIME", "self_update_check_time"),
             ("CGM_SELF_UPDATE_AUTO_APPLY", "self_update_auto_apply"),
             ("CGM_SELF_UPDATE_WEBUI_URL", "self_update_webui_url"),
+            ("CGM_SELF_UPDATE_SIDECAR_URL", "self_update_sidecar_url"),
         ):
             if os.environ.get(env_key, "").strip():
                 explicit.add(setting_key)
@@ -178,6 +183,7 @@ class ManagerConfig:
             self_update_check_time=norm_check_time,
             self_update_auto_apply=_env_bool("CGM_SELF_UPDATE_AUTO_APPLY", False),
             self_update_webui_url=os.environ.get("CGM_SELF_UPDATE_WEBUI_URL", "").strip(),
+            self_update_sidecar_url=os.environ.get("CGM_SELF_UPDATE_SIDECAR_URL", "").strip(),
             explicit_settings_overrides=explicit,
         )
         for key, value in overrides.items():
@@ -201,6 +207,7 @@ class ManagerConfig:
                     "self_update_check_time",
                     "self_update_auto_apply",
                     "self_update_webui_url",
+                    "self_update_sidecar_url",
                 ):
                     cfg.explicit_settings_overrides.add(key)
         return cfg

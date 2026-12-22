@@ -105,3 +105,55 @@ jobs:
               --title "CloudGameManager WebUI (latest)" \
               --notes "Prebuilt Vue 3 WebUI bundle for CloudGameManager self-update (commit ${GITHUB_SHA::12})."
           fi
+
+  publish-sidecar:
+    name: Publish Prebuilt Native Sidecar (sidecar-latest)
+    needs: [backend-test, native-sidecar-test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build cgm-webrtc inside Debian 12 Bookworm container (ABI-compatible with production image)
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}/native_webrtc:/build/native_webrtc" \
+            -w /build/native_webrtc \
+            golang:1.23-bookworm \
+            bash -c '
+              set -euo pipefail
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                pkg-config \
+                libavcodec-dev \
+                libavutil-dev \
+                libswscale-dev \
+                libopus-dev
+              mkdir -p bin
+              CGO_ENABLED=1 go build -o bin/cgm-webrtc ./cmd/cgm-webrtc
+              chmod 0755 bin/cgm-webrtc
+              ldd bin/cgm-webrtc
+              ldd bin/cgm-webrtc | grep -q "libavcodec\.so\.59"
+              ldd bin/cgm-webrtc | grep -q "libopus\.so\.0"
+            '
+      - name: Package cgm-webrtc-linux-amd64.tar.gz & sha256
+        run: |
+          tar -czf cgm-webrtc-linux-amd64.tar.gz -C native_webrtc/bin cgm-webrtc
+          sha256sum cgm-webrtc-linux-amd64.tar.gz > cgm-webrtc-linux-amd64.tar.gz.sha256
+          ls -lh cgm-webrtc-linux-amd64.tar.gz cgm-webrtc-linux-amd64.tar.gz.sha256
+          cat cgm-webrtc-linux-amd64.tar.gz.sha256
+      - name: Upload to rolling GitHub Release (sidecar-latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view sidecar-latest >/dev/null 2>&1; then
+            gh release upload sidecar-latest cgm-webrtc-linux-amd64.tar.gz cgm-webrtc-linux-amd64.tar.gz.sha256 --clobber
+            gh release edit sidecar-latest --target "${{ github.sha }}" --notes "Prebuilt cgm-webrtc Go native streaming sidecar (Debian 12 Bookworm ABI) for CloudGameManager self-update (commit ${GITHUB_SHA::12})."
+          else
+            gh release create sidecar-latest cgm-webrtc-linux-amd64.tar.gz cgm-webrtc-linux-amd64.tar.gz.sha256 \
+              --target "${{ github.sha }}" \
+              --title "CloudGameManager Native Sidecar (latest)" \
+              --notes "Prebuilt cgm-webrtc Go native streaming sidecar (Debian 12 Bookworm ABI) for CloudGameManager self-update (commit ${GITHUB_SHA::12})."
+          fi

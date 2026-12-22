@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import platform
 import re
 import shutil
 import sys
@@ -142,6 +143,69 @@ def safe_extract_tar_gz(archive_path: Path, dest_dir: Path) -> None:
     finally:
         if not swapped and staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
+
+
+def safe_extract_sidecar_tar_gz(archive_path: Path, dest_binary: Path) -> None:
+    """Safely validate & atomically extract the cgm-webrtc binary from a tar.gz archive."""
+    dest_binary = Path(dest_binary).resolve()
+    parent = dest_binary.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".cgm-webrtc-staging-", dir=str(parent))
+    os.close(tmp_fd)
+    staged_path = Path(tmp_name)
+    replaced = False
+    try:
+        with tarfile.open(archive_path, "r:gz") as tf:
+            members = tf.getmembers()
+            if not members:
+                raise SelfUpdateError("原生侧车压缩包为空")
+            target_member: tarfile.TarInfo | None = None
+            for member in members:
+                raw_name = member.name.replace("\\", "/")
+                if raw_name.startswith("/") or re.match(r"^[A-Za-z]:", raw_name):
+                    raise SelfUpdateError(f"原生侧车压缩包包含非法绝对路径: {member.name}")
+                parts = PurePosixPath(raw_name).parts
+                if ".." in parts:
+                    raise SelfUpdateError(f"原生侧车压缩包包含非法路径穿越: {member.name}")
+                if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                    raise SelfUpdateError(f"原生侧车压缩包包含不允许的链接/特殊文件: {member.name}")
+                if member.isfile() and parts in (("cgm-webrtc",), ("bin", "cgm-webrtc")):
+                    if target_member is None or parts == ("cgm-webrtc",):
+                        target_member = member
+
+            if target_member is None:
+                raise SelfUpdateError("原生侧车压缩包缺少 cgm-webrtc 可执行文件")
+
+            src = tf.extractfile(target_member)
+            if src is None:
+                raise SelfUpdateError("无法读取原生侧车压缩包中的 cgm-webrtc 文件")
+
+            total_bytes = 0
+            header = bytearray()
+            with src, staged_path.open("wb") as dst:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    if len(header) < 4:
+                        header.extend(chunk[: 4 - len(header)])
+                    dst.write(chunk)
+                    total_bytes += len(chunk)
+
+        if total_bytes == 0:
+            raise SelfUpdateError("原生侧车可执行文件为空")
+        if sys.platform.startswith("linux") and bytes(header) != b"\x7fELF":
+            raise SelfUpdateError("原生侧车可执行文件不是有效的 Linux ELF 二进制")
+
+        os.chmod(staged_path, 0o755)
+        os.replace(staged_path, dest_binary)
+        replaced = True
+    finally:
+        if not replaced and staged_path.exists():
+            try:
+                staged_path.unlink()
+            except OSError:
+                pass
 
 
 class SelfUpdater:
@@ -311,13 +375,17 @@ class SelfUpdater:
         cmd: list[str],
         *,
         cwd: Path | None = None,
+        extra_env: dict[str, str] | None = None,
     ) -> tuple[int, str]:
         if job is not None:
             self._emit_job_log(job, f"$ {' '.join(cmd)}")
+        env = self._build_cmd_env()
+        if extra_env:
+            env.update(extra_env)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(cwd) if cwd else None,
-            env=self._build_cmd_env(),
+            env=env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             limit=1024 * 1024,
@@ -391,6 +459,7 @@ class SelfUpdater:
             "repo_url": settings.self_update_repo_url or DEFAULT_SELF_UPDATE_REPO_URL,
             "branch": settings.self_update_branch or "main",
             "webui_url": settings.self_update_webui_url or DEFAULT_SELF_UPDATE_WEBUI_URL,
+            "sidecar_url": self._resolve_sidecar_url(),
             "auto_check": bool(settings.self_update_auto_check),
             "check_time": settings.self_update_check_time,
             "auto_apply": bool(settings.self_update_auto_apply),
@@ -726,6 +795,253 @@ class SelfUpdater:
         shutil.copytree(builtin_static, target_static_dir)
         self._emit_job_log(job, f"已回退复制内置 WebUI 静态文件 ({builtin_static} -> {target_static_dir})")
 
+    def _resolve_sidecar_url(self) -> str:
+        """Resolve prebuilt cgm-webrtc tar.gz download URL with optional git mirror prefix."""
+        settings = self.settings_store.get()
+        explicit = (settings.self_update_sidecar_url or "").strip()
+        if explicit:
+            return apply_git_mirror(explicit, settings.git_mirror_prefix)
+
+        if not sys.platform.startswith("linux"):
+            return ""
+
+        machine = platform.machine().strip().lower()
+        arch_map = {
+            "x86_64": "amd64",
+            "amd64": "amd64",
+            "aarch64": "arm64",
+            "arm64": "arm64",
+        }
+        arch = arch_map.get(machine, "")
+        if not arch:
+            return ""
+
+        repo_url = (settings.self_update_repo_url or DEFAULT_SELF_UPDATE_REPO_URL).strip()
+        m = _GITHUB_REPO_RE.search(repo_url)
+        if not m:
+            return ""
+        owner, repo = m.group("owner"), m.group("repo")
+        raw_url = (
+            f"https://github.com/{owner}/{repo}/releases/download/"
+            f"sidecar-latest/cgm-webrtc-linux-{arch}.tar.gz"
+        )
+        return apply_git_mirror(raw_url, settings.git_mirror_prefix)
+
+    async def _download_and_extract_sidecar(
+        self,
+        job: JobRecord,
+        effective_url: str,
+        dest_binary: Path,
+    ) -> bool:
+        settings = self.settings_store.get()
+        proxy = settings.https_proxy or settings.http_proxy or None
+        headers = {"User-Agent": "CloudGameManager", "Accept-Encoding": "identity"}
+        self._emit_job_log(job, f"下载预构建 cgm-webrtc 原生侧车: {effective_url}")
+
+        dest_binary = dest_binary.resolve()
+        parent = dest_binary.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".cgm-webrtc-download-", suffix=".tar.gz", dir=str(parent))
+        os.close(tmp_fd)
+        tmp_path = Path(tmp_name)
+
+        try:
+            retry_delay = max(0.0, float(os.environ.get("CGM_SIDECAR_DOWNLOAD_RETRY_DELAY", "1.0") or "1.0"))
+        except ValueError:
+            retry_delay = 1.0
+
+        sha256_url = f"{effective_url}.sha256" if "?" not in effective_url else ""
+
+        try:
+            async with httpx.AsyncClient(timeout=120.0, follow_redirects=True, proxy=proxy) as client:
+                expected_sha256 = ""
+                if sha256_url:
+                    try:
+                        sha_resp = await client.get(sha256_url, headers=headers)
+                        if sha_resp.status_code == 200:
+                            tokens = sha_resp.text.strip().split()
+                            candidate = tokens[0] if tokens else ""
+                            if not re.fullmatch(r"[0-9a-fA-F]{64}", candidate):
+                                raise SelfUpdateError("原生侧车 .sha256 校验文件格式无效")
+                            expected_sha256 = candidate.lower()
+                            self._emit_job_log(
+                                job, f"已获取 cgm-webrtc SHA256 校验值: {expected_sha256[:16]}..."
+                            )
+                        else:
+                            self._emit_job_log(
+                                job,
+                                f"未找到可选校验文件 .sha256 (HTTP {sha_resp.status_code})，跳过校验",
+                            )
+                    except SelfUpdateError:
+                        raise
+                    except httpx.HTTPError as err:
+                        self._emit_job_log(
+                            job,
+                            f"获取可选 .sha256 校验文件失败 ({err})，继续尝试下载压缩包",
+                            level="WARNING",
+                        )
+
+                for attempt in (1, 2):
+                    try:
+                        async with client.stream("GET", effective_url, headers=headers) as resp:
+                            status = resp.status_code
+                            if status in (408, 429, 500, 502, 503, 504):
+                                if attempt == 1:
+                                    self._emit_job_log(
+                                        job,
+                                        f"预构建侧车下载第 1/2 次失败 (HTTP {status})，重试中...",
+                                        level="WARNING",
+                                    )
+                                    await asyncio.sleep(retry_delay)
+                                    continue
+                                raise SelfUpdateError(f"下载预构建侧车失败 (HTTP {status})")
+                            if status != 200:
+                                raise SelfUpdateError(f"下载预构建侧车失败 (HTTP {status})")
+
+                            cl_header = (resp.headers.get("content-length") or "").strip()
+                            expected_len = int(cl_header) if cl_header.isdigit() else None
+                            downloaded = 0
+                            with tmp_path.open("wb") as f:
+                                async for chunk in resp.aiter_bytes():
+                                    f.write(chunk)
+                                    downloaded += len(chunk)
+
+                            if downloaded == 0:
+                                raise EOFError("empty response (0 bytes)")
+                            if expected_len is not None and downloaded != expected_len:
+                                raise EOFError(f"truncated stream: {downloaded}/{expected_len} bytes")
+
+                        if expected_sha256:
+                            actual_sha256 = _sha256_file(tmp_path).lower()
+                            if actual_sha256 != expected_sha256:
+                                raise SelfUpdateError(
+                                    f"cgm-webrtc SHA256 校验不匹配 "
+                                    f"(expected={expected_sha256[:16]}..., actual={actual_sha256[:16]}...)"
+                                )
+
+                        safe_extract_sidecar_tar_gz(tmp_path, dest_binary)
+                        self._emit_job_log(job, f"预构建 cgm-webrtc 原生侧车已原子更新至 {dest_binary}")
+                        return True
+                    except (httpx.HTTPError, OSError, EOFError, tarfile.TarError, zlib.error) as err:
+                        if attempt == 1:
+                            self._emit_job_log(
+                                job,
+                                f"预构建侧车下载/解压第 1/2 次失败 ({type(err).__name__}: {err})，重试中...",
+                                level="WARNING",
+                            )
+                            await asyncio.sleep(retry_delay)
+                            continue
+                        self._emit_job_log(
+                            job,
+                            f"预构建侧车下载/解压失败: {type(err).__name__}: {err}",
+                            level="WARNING",
+                        )
+                        return False
+        except Exception as err:
+            self._emit_job_log(job, f"下载/安装预构建 cgm-webrtc 失败: {err}", level="WARNING")
+            return False
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+        return False
+
+    async def _sync_native_sidecar(
+        self,
+        job: JobRecord,
+        repo_dir: Path,
+        prev_sha: str,
+        new_sha: str,
+    ) -> bool:
+        """Hot-update native_webrtc/bin/cgm-webrtc via prebuilt release tarball or local Go build fallback."""
+        native_dir = repo_dir / "native_webrtc"
+        dest_binary = native_dir / "bin" / "cgm-webrtc"
+
+        need_sync = not dest_binary.is_file()
+        if not need_sync:
+            if not prev_sha or not new_sha:
+                need_sync = True
+            elif not _same_sha(prev_sha, new_sha):
+                git_bin = shutil.which("git")
+                if git_bin and (repo_dir / ".git").exists():
+                    rc_diff, diff_out = await self._run_command(
+                        job,
+                        [
+                            git_bin,
+                            "-C",
+                            str(repo_dir),
+                            "diff",
+                            "--name-only",
+                            f"{prev_sha}..{new_sha}",
+                            "--",
+                            "native_webrtc/",
+                        ],
+                    )
+                    if rc_diff != 0 or diff_out.strip():
+                        need_sync = True
+                else:
+                    need_sync = True
+
+        if not need_sync:
+            self._emit_job_log(job, "native_webrtc/ 未变更且侧车二进制已存在，跳过 cgm-webrtc 更新")
+            return True
+
+        # Step A: Try prebuilt release tarball
+        effective_url = self._resolve_sidecar_url()
+        if effective_url:
+            if await self._download_and_extract_sidecar(job, effective_url, dest_binary):
+                return True
+        else:
+            self._emit_job_log(
+                job,
+                f"未配置或当前架构 ({sys.platform}/{platform.machine()}) 无预构建 cgm-webrtc 下载地址，尝试本机编译回退",
+                level="WARNING",
+            )
+
+        # Step B: Fallback to local Go build when toolchain and source exist
+        go_bin = shutil.which("go")
+        if go_bin and (native_dir / "go.mod").is_file():
+            self._emit_job_log(job, "尝试使用本机 Go 工具链编译 cgm-webrtc 原生侧车...")
+            bin_dir = native_dir / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            staging_bin = bin_dir / ".cgm-webrtc.staging"
+            build_pkg = "./cmd/cgm-webrtc" if (native_dir / "cmd" / "cgm-webrtc").is_dir() else "."
+            try:
+                rc_build, tail_build = await self._run_command(
+                    job,
+                    [go_bin, "build", "-o", "bin/.cgm-webrtc.staging", build_pkg],
+                    cwd=native_dir,
+                    extra_env={"CGO_ENABLED": "1"},
+                )
+                if rc_build == 0 and staging_bin.is_file():
+                    os.chmod(staging_bin, 0o755)
+                    os.replace(staging_bin, dest_binary)
+                    self._emit_job_log(job, f"本机编译 cgm-webrtc 原生侧车成功并已原子替换至 {dest_binary}")
+                    return True
+                self._emit_job_log(
+                    job,
+                    f"本机编译 cgm-webrtc 失败 (exit={rc_build}): {tail_build}",
+                    level="WARNING",
+                )
+            except Exception as err:
+                self._emit_job_log(job, f"本机编译 cgm-webrtc 异常: {err}", level="WARNING")
+            finally:
+                if staging_bin.exists():
+                    try:
+                        staging_bin.unlink()
+                    except OSError:
+                        pass
+
+        # Step C: Graceful warning — never abort self-update
+        self._emit_job_log(
+            job,
+            "[WARNING] 未能更新 cgm-webrtc 原生侧车（预构建下载与本机编译均不可用），将继续使用现有/内置 /usr/local/bin/cgm-webrtc",
+            level="WARNING",
+        )
+        return False
+
     async def _install_requirements_if_changed(
         self,
         job: JobRecord,
@@ -897,6 +1213,10 @@ class SelfUpdater:
         elif not (target_static / "index.html").is_file():
             self._copy_builtin_static_fallback(job, target_static)
 
+        job.stage = "同步原生协议侧车 (cgm-webrtc)"
+        job.progress = 85
+        await self._sync_native_sidecar(job, repo_dir, previous_sha, new_sha)
+
         job.stage = "写入自更新激活标记"
         job.progress = 90
         self._write_active_marker(
@@ -985,6 +1305,10 @@ class SelfUpdater:
                     await self._download_and_extract_webui(job, target_static)
             else:
                 self._emit_job_log(job, "web/ 目录未变更，跳过前端重新构建")
+
+        job.stage = "同步原生协议侧车 (cgm-webrtc)"
+        job.progress = 90
+        await self._sync_native_sidecar(job, repo_dir, previous_sha, new_sha)
 
         return previous_sha, new_sha
 

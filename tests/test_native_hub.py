@@ -879,3 +879,73 @@ HTTPServer(("127.0.0.1", port), H).serve_forever()
     finally:
         await runtime.shutdown()
 
+
+def test_detect_and_resolve_binary_prefers_overlay_repo_over_system_and_honors_overrides(tmp_path: Path, monkeypatch):
+    import cloudgame_manager.config as config_mod
+    import cloudgame_manager.native_hub as native_hub_mod
+
+    fake_repo = tmp_path / "overlay_repo"
+    (fake_repo / "cloudgame_manager").mkdir(parents=True)
+    repo_bin = fake_repo / "native_webrtc" / "bin" / "cgm-webrtc"
+    repo_bin.parent.mkdir(parents=True)
+    repo_bin.write_bytes(b"\x7fELFrepo-binary")
+    repo_bin.chmod(0o755)
+
+    system_bin = tmp_path / "usr_local_bin" / "cgm-webrtc"
+    system_bin.parent.mkdir(parents=True)
+    system_bin.write_bytes(b"\x7fELFsystem-binary")
+    system_bin.chmod(0o755)
+
+    explicit_bin = tmp_path / "explicit" / "cgm-webrtc"
+    explicit_bin.parent.mkdir(parents=True)
+    explicit_bin.write_bytes(b"\x7fELFexplicit-binary")
+    explicit_bin.chmod(0o755)
+
+    env_bin = tmp_path / "env" / "cgm-webrtc"
+    env_bin.parent.mkdir(parents=True)
+    env_bin.write_bytes(b"\x7fELFenv-binary")
+    env_bin.chmod(0o755)
+
+    monkeypatch.delenv("CGM_NATIVE_SIDECAR_BIN", raising=False)
+    monkeypatch.setattr(config_mod, "__file__", str(fake_repo / "cloudgame_manager" / "config.py"))
+    monkeypatch.setattr(native_hub_mod, "__file__", str(fake_repo / "cloudgame_manager" / "native_hub.py"))
+    monkeypatch.setattr(config_mod, "SYSTEM_NATIVE_SIDECAR_BIN", system_bin)
+    monkeypatch.setattr(native_hub_mod, "SYSTEM_NATIVE_SIDECAR_BIN", system_bin)
+
+    # 1. Both repo/overlay binary and system binary exist -> prefer repo/overlay binary
+    assert config_mod.detect_native_sidecar_bin() == str(repo_bin)
+
+    cfg = ManagerConfig.from_env(data_dir=tmp_path / "data")
+    # Even if non-explicit config.native_sidecar_bin points to system_bin, repo_bin wins
+    cfg.native_sidecar_bin = str(system_bin)
+    assert "native_sidecar_bin" not in cfg.explicit_settings_overrides
+    lm = LogManager(cfg)
+    lm.setup()
+    try:
+        hub = NativeStreamHub(cfg, SettingsStore(cfg), lm)
+        assert hub.resolve_binary() == str(repo_bin)
+
+        # 2. Explicit config override beats repo/overlay binary
+        cfg_explicit = ManagerConfig.from_env(data_dir=tmp_path / "data2", native_sidecar_bin=str(explicit_bin))
+        hub_explicit = NativeStreamHub(cfg_explicit, SettingsStore(cfg_explicit), lm)
+        assert hub_explicit.resolve_binary() == str(explicit_bin)
+
+        # 3. CGM_NATIVE_SIDECAR_BIN env var beats both explicit override and repo/overlay binary
+        monkeypatch.setenv("CGM_NATIVE_SIDECAR_BIN", str(env_bin))
+        assert config_mod.detect_native_sidecar_bin() == str(env_bin)
+        assert hub_explicit.resolve_binary() == str(env_bin)
+        assert hub.resolve_binary() == str(env_bin)
+        monkeypatch.delenv("CGM_NATIVE_SIDECAR_BIN", raising=False)
+
+        # 4. Removing repo/overlay binary (e.g. rollback to built-in /app) reverts to /usr/local/bin/cgm-webrtc
+        repo_bin.unlink()
+        assert config_mod.detect_native_sidecar_bin() == str(system_bin)
+        assert hub.resolve_binary() == str(system_bin)
+
+        # 5. If neither repo nor system exists, non-explicit config.native_sidecar_bin serves as fallback
+        system_bin.unlink()
+        cfg.native_sidecar_bin = str(explicit_bin)
+        assert hub.resolve_binary() == str(explicit_bin)
+    finally:
+        lm.shutdown()
+

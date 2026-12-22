@@ -52,6 +52,7 @@ class ManagerSettings:
     self_update_check_time: str = "04:00"
     self_update_auto_apply: bool = False
     self_update_webui_url: str = ""
+    self_update_sidecar_url: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

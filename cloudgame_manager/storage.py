@@ -53,6 +53,7 @@ class SettingsStore:
             self_update_check_time=self._config.self_update_check_time,
             self_update_auto_apply=self._config.self_update_auto_apply,
             self_update_webui_url=self._config.self_update_webui_url,
+            self_update_sidecar_url=self._config.self_update_sidecar_url,
         )
         if isinstance(raw, dict) and raw:
             merged = {**base.to_dict(), **raw}

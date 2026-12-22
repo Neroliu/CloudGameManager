@@ -18,7 +18,7 @@ from typing import Any, Callable
 import httpx
 import psutil
 
-from cloudgame_manager.config import ManagerConfig, sanitize_account_tag
+from cloudgame_manager.config import SYSTEM_NATIVE_SIDECAR_BIN, ManagerConfig, sanitize_account_tag
 from cloudgame_manager.logging_setup import LogManager
 from cloudgame_manager.models import NativeLease
 from cloudgame_manager.storage import SettingsStore
@@ -137,7 +137,7 @@ class NativeStreamHub:
         return ""
 
     def resolve_binary(self) -> str:
-        """Locate cgm-webrtc binary: CGM_NATIVE_SIDECAR_BIN -> /usr/local/bin -> <repo>/native_webrtc/bin -> PATH."""
+        """Locate cgm-webrtc binary: CGM_NATIVE_SIDECAR_BIN -> explicit override -> <repo>/native_webrtc/bin -> /usr/local/bin -> fallback config -> PATH."""
         env_override = os.environ.get("CGM_NATIVE_SIDECAR_BIN", "").strip()
         if env_override:
             return self._validate_binary_candidate(env_override)
@@ -145,18 +145,18 @@ class NativeStreamHub:
         if "native_sidecar_bin" in self.config.explicit_settings_overrides:
             return self._validate_binary_candidate(self.config.native_sidecar_bin)
 
+        repo_root = Path(__file__).resolve().parent.parent
+        for cand in (
+            repo_root / "native_webrtc" / "bin" / "cgm-webrtc",
+            SYSTEM_NATIVE_SIDECAR_BIN,
+        ):
+            if cand.is_file():
+                return str(cand)
+
         if self.config.native_sidecar_bin:
             found = self._validate_binary_candidate(self.config.native_sidecar_bin)
             if found:
                 return found
-
-        repo_root = Path(__file__).resolve().parent.parent
-        for cand in (
-            Path("/usr/local/bin/cgm-webrtc"),
-            repo_root / "native_webrtc" / "bin" / "cgm-webrtc",
-        ):
-            if cand.is_file():
-                return str(cand)
 
         return shutil.which("cgm-webrtc") or ""
 
