@@ -70,8 +70,8 @@ class NativeStreamHub:
 
         self._port: int = self._configured_port()
         self._launched_binary: str = ""
-        self._started_at: float = 0.0
-        self._last_activity_at: float = 0.0
+        self._started_at: float | None = None
+        self._last_activity_at: float | None = None
         self._last_health: dict[str, Any] = {}
         self._leases: dict[str, NativeLease] = {}
         self._lease_expires_monotonic: dict[str, float] = {}
@@ -320,7 +320,8 @@ class NativeStreamHub:
         if pipe_tasks:
             await asyncio.gather(*pipe_tasks, return_exceptions=True)
 
-        self._started_at = 0.0
+        self._started_at = None
+        self._last_activity_at = None
         self._last_health = {}
         self._launched_binary = ""
 
@@ -560,7 +561,7 @@ class NativeStreamHub:
                 not self._leases
                 and self._is_process_alive()
                 and idle_timeout_sec > 0
-                and self._last_activity_at > 0
+                and self._last_activity_at is not None
                 and (now - self._last_activity_at) >= idle_timeout_sec
             ):
                 logger.info(
@@ -620,10 +621,10 @@ class NativeStreamHub:
             if alive
             else {"pid": None, "process_count": 0, "memory_mb": 0.0, "cpu_percent": 0.0}
         )
-        uptime = round(time.monotonic() - self._started_at, 1) if (alive and self._started_at > 0) else 0.0
+        uptime = round(time.monotonic() - self._started_at, 1) if (alive and self._started_at is not None) else 0.0
         idle_sec = (
             round(time.monotonic() - self._last_activity_at, 1)
-            if (alive and not self._leases and self._last_activity_at > 0)
+            if (alive and not self._leases and self._last_activity_at is not None)
             else 0.0
         )
         health_data = health or {}

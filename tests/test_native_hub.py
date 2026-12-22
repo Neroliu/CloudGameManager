@@ -304,7 +304,7 @@ def test_all_five_adapters_inject_and_protect_native_transport_env(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_native_stream_hub_lifecycle_and_idle_shutdown(tmp_path: Path):
+async def test_native_stream_hub_lifecycle_and_idle_shutdown(tmp_path: Path, monkeypatch):
     fake_bin = _make_fake_cgm_webrtc(tmp_path)
     port = _free_port()
     cfg = ManagerConfig.from_env(
@@ -360,6 +360,29 @@ async def test_native_stream_hub_lifecycle_and_idle_shutdown(tmp_path: Path):
         st_idle = await hub.status()
         assert st_idle["running"] is False
         assert st_idle["pid"] is None
+
+        # Explicitly verify fresh-VM low kernel uptime (< 120s) where _last_activity_at is negative
+        real_monotonic = time.monotonic
+        base_mono = real_monotonic()
+
+        class _LowUptimeTime:
+            @staticmethod
+            def monotonic() -> float:
+                return 55.0 + (real_monotonic() - base_mono)
+
+        with monkeypatch.context() as mp:
+            mp.setattr("cloudgame_manager.native_hub.time", _LowUptimeTime)
+            st_re_low = await hub.restart(force=False)
+            assert st_re_low["running"] is True
+            assert st_re_low["healthy"] is True
+
+            hub._last_activity_at = -10.0
+            st_neg_before = await hub.status()
+            assert st_neg_before["idle_seconds"] >= 65.0
+            await hub._check_idle_and_expiry_tick()
+            st_neg_idle = await hub.status()
+            assert st_neg_idle["running"] is False
+            assert st_neg_idle["pid"] is None
 
         # Restart works cleanly
         st_re = await hub.restart(force=False)
