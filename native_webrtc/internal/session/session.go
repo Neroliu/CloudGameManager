@@ -73,6 +73,7 @@ type WeLinkConfig struct {
 	GSPort           int                `json:"gs_port,omitempty"`
 	ISPURL           string             `json:"isp_url,omitempty"`
 	TenantKey        string             `json:"tenant_key,omitempty"`
+	Origin           string             `json:"origin,omitempty"`
 	IsOldGS          bool               `json:"is_old_gs,omitempty"`
 	PackedData       string             `json:"packed_data,omitempty"`
 	SDPInfo          json.RawMessage    `json:"sdp_info,omitempty"`

@@ -234,29 +234,76 @@ func TestOneSDKAES128CBCRawBinaryResponder(t *testing.T) {
 }
 
 func TestMultiISPGSIp_GSVerPort_AndClientSDPInfo(t *testing.T) {
-	// Mock /sdk_api/web/getIsp endpoint returning CUCC.
-	var gotTenantKey string
+	// Mock /sdk_api/web/getIsp endpoint requiring Origin header and returning code=200 + data.type=CUCC.
+	var (
+		mu           sync.Mutex
+		gotTenantKey string
+		gotOrigin    string
+		gotReferer   string
+	)
 	ispSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/sdk_api/web/getIsp" || r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 		_ = r.ParseMultipartForm(1 << 20)
+		mu.Lock()
 		gotTenantKey = r.FormValue("tenantKey")
+		gotOrigin = r.Header.Get("Origin")
+		gotReferer = r.Header.Get("Referer")
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"code":0,"data":{"isp":"CUCC"}}`))
+		if r.Header.Get("Origin") == "" {
+			_, _ = w.Write([]byte(`{"code":500,"msg":"非法访问！"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":200,"data":{"type":"CUCC"}}`))
 	}))
 	defer ispSrv.Close()
 
 	multiIP := `[{"type":"CTCC","lineIp":"198.51.100.1"},{"type":"CUCC","lineIp":"198.51.100.2"}]`
 
-	// With ISP lookup -> picks CUCC.
+	// With ISP lookup & empty origin -> defaults to https://endfield.hypergryph.com and picks CUCC.
 	gotIP := ResolveGSIP(context.Background(), multiIP, ispSrv.URL, "tenant-abc")
 	if gotIP != "198.51.100.2" {
 		t.Fatalf("ResolveGSIP(with getIsp) = %q, want 198.51.100.2", gotIP)
 	}
+	mu.Lock()
 	if gotTenantKey != "tenant-abc" {
+		mu.Unlock()
 		t.Fatalf("getIsp tenantKey = %q, want tenant-abc", gotTenantKey)
+	}
+	if gotOrigin != defaultISPOrigin {
+		mu.Unlock()
+		t.Fatalf("getIsp default Origin = %q, want %q", gotOrigin, defaultISPOrigin)
+	}
+	if gotReferer != defaultISPOrigin+"/" {
+		mu.Unlock()
+		t.Fatalf("getIsp default Referer = %q, want %q", gotReferer, defaultISPOrigin+"/")
+	}
+	mu.Unlock()
+
+	// With custom origin (including path/trailing slash) -> sends normalized Origin and Referer.
+	gotIPCustom := ResolveGSIP(context.Background(), multiIP, ispSrv.URL, "tenant-xyz", "https://nte.wanmei.com/cloud/play")
+	if gotIPCustom != "198.51.100.2" {
+		t.Fatalf("ResolveGSIP(custom origin) = %q, want 198.51.100.2", gotIPCustom)
+	}
+	mu.Lock()
+	if gotOrigin != "https://nte.wanmei.com" || gotReferer != "https://nte.wanmei.com/" {
+		mu.Unlock()
+		t.Fatalf("getIsp custom Origin/Referer = (%q, %q), want (https://nte.wanmei.com, https://nte.wanmei.com/)", gotOrigin, gotReferer)
+	}
+	mu.Unlock()
+
+	// When getIsp returns HTTP 200 with code != 200 (e.g. code=500 "非法访问！"), must fall back cleanly to gsIpList[0].lineIp.
+	rejectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":500,"msg":"非法访问！","data":{"type":"CUCC"}}`))
+	}))
+	defer rejectSrv.Close()
+	rejectFallbackIP := ResolveGSIP(context.Background(), multiIP, rejectSrv.URL, "tenant-abc")
+	if rejectFallbackIP != "198.51.100.1" {
+		t.Fatalf("ResolveGSIP(code=500 fallback) = %q, want 198.51.100.1", rejectFallbackIP)
 	}
 
 	// Without ISP lookup -> falls back to gsIpList[0].lineIp.
@@ -298,7 +345,7 @@ func TestMultiISPGSIp_GSVerPort_AndClientSDPInfo(t *testing.T) {
 	userMap, _ := parsed["user"].(map[string]any)
 	fnMap, _ := parsed["function"].(map[string]any)
 	netMap, _ := parsed["net"].(map[string]any)
-	if localMap["decode"] != float64(18) || localMap["screen_width"] != float64(1920) ||
+	if localMap["os"] != "WINDOWS" || localMap["decode"] != float64(18) || localMap["screen_width"] != float64(1920) ||
 		userMap["u"] != "u123" || userMap["t"] != "tok-gsm" ||
 		fnMap["support_cmd_v2"] != true || netMap["t"] != "connected" {
 		t.Fatalf("BuildClientSDPInfo missing expected fields: %+v", parsed)

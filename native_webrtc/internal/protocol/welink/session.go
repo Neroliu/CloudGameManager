@@ -29,6 +29,7 @@ const (
 	defaultBizRetryInterval = 800 * time.Millisecond
 	defaultBizMaxAttempts   = 5
 	defaultProxyWaitTimeout = 10 * time.Second
+	defaultISPOrigin        = "https://endfield.hypergryph.com"
 )
 
 // Session implements a full native WeLink WebRTC cloud-gaming session (oknte, okef, okww).
@@ -155,7 +156,7 @@ func parseMajorVersion(ver string) int {
 // ResolveGSIP resolves either a plain IP string or a multi-ISP JSON array string
 // ([{"type":"CTCC","lineIp":"1.2.3.4"}, ...]) via optional POST {ispURL}/sdk_api/web/getIsp
 // with fallback to the first valid lineIp.
-func ResolveGSIP(ctx context.Context, rawGSIP string, ispURL string, tenantKey string) string {
+func ResolveGSIP(ctx context.Context, rawGSIP string, ispURL string, tenantKey string, origin ...string) string {
 	trimmed := strings.TrimSpace(rawGSIP)
 	if trimmed == "" {
 		return ""
@@ -169,8 +170,13 @@ func ResolveGSIP(ctx context.Context, rawGSIP string, ispURL string, tenantKey s
 		return trimmed
 	}
 
+	orig := ""
+	if len(origin) > 0 {
+		orig = origin[0]
+	}
+
 	if strings.TrimSpace(ispURL) != "" {
-		if ispType := queryISPType(ctx, strings.TrimSpace(ispURL), strings.TrimSpace(tenantKey)); ispType != "" {
+		if ispType := queryISPType(ctx, strings.TrimSpace(ispURL), strings.TrimSpace(tenantKey), orig); ispType != "" {
 			for _, e := range entries {
 				if strings.EqualFold(strings.TrimSpace(e.Type), ispType) {
 					if ip := strings.TrimSpace(e.LineIP); ip != "" {
@@ -195,7 +201,18 @@ func ResolveGSIP(ctx context.Context, rawGSIP string, ispURL string, tenantKey s
 	return ""
 }
 
-func queryISPType(ctx context.Context, ispURL string, tenantKey string) string {
+func normalizeOrigin(raw string) string {
+	o := strings.TrimSpace(raw)
+	if o == "" {
+		return defaultISPOrigin
+	}
+	if u, err := url.Parse(o); err == nil && u.Scheme != "" && u.Host != "" {
+		return u.Scheme + "://" + u.Host
+	}
+	return strings.TrimRight(o, "/")
+}
+
+func queryISPType(ctx context.Context, ispURL string, tenantKey string, origin string) string {
 	endpoint := strings.TrimRight(ispURL, "/") + "/sdk_api/web/getIsp"
 	if strings.HasSuffix(strings.TrimRight(ispURL, "/"), "/sdk_api/web/getIsp") {
 		endpoint = strings.TrimRight(ispURL, "/")
@@ -217,7 +234,10 @@ func queryISPType(ctx context.Context, ispURL string, tenantKey string) string {
 	if err != nil {
 		return ""
 	}
+	orig := normalizeOrigin(origin)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Origin", orig)
+	req.Header.Set("Referer", orig+"/")
 
 	client := &http.Client{Timeout: 3 * time.Second}
 	resp, err := client.Do(req)
@@ -233,14 +253,37 @@ func queryISPType(ctx context.Context, ispURL string, tenantKey string) string {
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
 		return ""
 	}
+	if !isGetISPSuccessCode(parsed) {
+		return ""
+	}
 	return extractISPFromResponse(parsed)
+}
+
+func isGetISPSuccessCode(m map[string]any) bool {
+	if m == nil {
+		return false
+	}
+	rawCode, ok := m["code"]
+	if !ok {
+		return false
+	}
+	switch v := rawCode.(type) {
+	case float64:
+		return v == 200
+	case int:
+		return v == 200
+	case string:
+		return strings.TrimSpace(v) == "200"
+	default:
+		return false
+	}
 }
 
 func extractISPFromResponse(m map[string]any) string {
 	if m == nil {
 		return ""
 	}
-	for _, k := range []string{"isp", "ispType", "type", "lineType"} {
+	for _, k := range []string{"type", "isp", "ispType", "lineType"} {
 		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
 			return strings.TrimSpace(s)
 		}
@@ -275,7 +318,7 @@ func ResolveEffectivePort(webrtcPort int, gsVer string, gsPort int) int {
 
 func (s *Session) resolveEndpoints(ctx context.Context) (wsURL string, gsURL string, gsIP string, port int) {
 	port = ResolveEffectivePort(s.cfg.WebRTCPort, s.cfg.GSVer, s.cfg.GSPort)
-	gsIP = ResolveGSIP(ctx, s.cfg.GSIP, s.cfg.ISPURL, s.cfg.TenantKey)
+	gsIP = ResolveGSIP(ctx, s.cfg.GSIP, s.cfg.ISPURL, s.cfg.TenantKey, s.cfg.Origin)
 
 	gsURL = strings.TrimSpace(s.cfg.GSURL)
 	gsURLBroken := strings.Contains(gsURL, "[") || strings.Contains(gsURL, `"`)
@@ -335,7 +378,7 @@ func (s *Session) BuildClientSDPInfo() string {
 	sdpObj := map[string]any{
 		"local": map[string]any{
 			"v":             ver,
-			"os":            "Windows",
+			"os":            "WINDOWS",
 			"t":             "h5",
 			"dpi":           0,
 			"decode":        decode,
