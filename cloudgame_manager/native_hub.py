@@ -335,14 +335,18 @@ class NativeStreamHub:
         port = self._configured_port()
         self._port = port
         listen_addr = f"127.0.0.1:{port}"
+        cloud_data_dir = self.config.data_dir / "native_cloud_data"
+        cloud_data_dir.mkdir(parents=True, exist_ok=True)
         cmd = [binary, "--listen", listen_addr, "--token", self._token]
-        logger.info("Launching cgm-webrtc native sidecar on %s (bin=%s)", listen_addr, binary)
+        logger.info("Launching cgm-webrtc native sidecar on %s (bin=%s, data_dir=%s)", listen_addr, binary, cloud_data_dir)
 
+        proc_env = os.environ.copy()
+        proc_env.setdefault("CGM_WEBRTC_DATA_DIR", str(cloud_data_dir))
         kwargs: dict[str, Any] = {
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
             "limit": 1024 * 1024,
-            "env": os.environ.copy(),
+            "env": proc_env,
         }
         if sys.platform != "win32":
             kwargs["start_new_session"] = True

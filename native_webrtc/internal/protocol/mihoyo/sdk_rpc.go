@@ -6,11 +6,56 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 
 	"github.com/neroliu/cloudgame-manager/native-webrtc/internal/session"
 )
+
+var (
+	defaultCloudDataDirMu sync.RWMutex
+	defaultCloudDataDir   string
+
+	rpgUserKeyRe = regexp.MustCompile(`^User_(\d+)_`)
+)
+
+// SetDefaultCloudDataDir configures the default directory used for persisting miHoYo cloud_get_data / cloud_set_data.
+func SetDefaultCloudDataDir(dir string) {
+	defaultCloudDataDirMu.Lock()
+	defaultCloudDataDir = strings.TrimSpace(dir)
+	defaultCloudDataDirMu.Unlock()
+}
+
+// GetDefaultCloudDataDir returns the configured default directory for miHoYo cloud_data persistence.
+func GetDefaultCloudDataDir() string {
+	defaultCloudDataDirMu.RLock()
+	defer defaultCloudDataDirMu.RUnlock()
+	return defaultCloudDataDir
+}
+
+func sanitizeCloudDataFilePart(s string) string {
+	cleaned := strings.TrimSpace(s)
+	if cleaned == "" {
+		return "default"
+	}
+	var b strings.Builder
+	for _, r := range cleaned {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := b.String()
+	if out == "" {
+		return "default"
+	}
+	return out
+}
 
 // DefaultSDKRPCAESKey is the live 32-byte AES-256-ECB key used by sr_web & ys_web for SdkGameDataMessage(name="SDK").
 const DefaultSDKRPCAESKey = "OK20kydiRu47rOH7HNXzA12xxtlYVOUx"
@@ -110,23 +155,26 @@ type SDKRPCResponder struct {
 	aid                 string
 	comboToken          string
 	autoAcceptAgreement bool
+	autoEnableBattle    bool
+	cloudDataPath       string
 	cloudData           map[string]any
 }
 
 // SDKRPCResult holds full secret-free metadata and encrypted reply for one SDK RPC message.
 type SDKRPCResult struct {
-	Invoker  string
-	Method   string
-	Index    int64
-	Handled  bool
-	Fallback bool
-	ReplyEnc []byte
-	Plain    []byte
+	Invoker         string
+	Method          string
+	Index           int64
+	Handled         bool
+	Fallback        bool
+	ReplyEnc        []byte
+	ExtraRepliesEnc [][]byte
+	Plain           []byte
 }
 
 // NewSDKRPCResponder creates a responder with cached combo_login_result and agreement preference.
 func NewSDKRPCResponder(comboLoginRaw json.RawMessage, autoAcceptAgreement bool) *SDKRPCResponder {
-	return NewSDKRPCResponderFromConfig(&session.MiHoYoConfig{
+	return NewSDKRPCResponderForSession("", &session.MiHoYoConfig{
 		ComboLoginResult:    comboLoginRaw,
 		AutoAcceptAgreement: autoAcceptAgreement,
 	})
@@ -134,6 +182,11 @@ func NewSDKRPCResponder(comboLoginRaw json.RawMessage, autoAcceptAgreement bool)
 
 // NewSDKRPCResponderFromConfig creates a responder from full MiHoYoConfig.
 func NewSDKRPCResponderFromConfig(cfg *session.MiHoYoConfig) *SDKRPCResponder {
+	return NewSDKRPCResponderForSession("", cfg)
+}
+
+// NewSDKRPCResponderForSession creates a responder with optional disk persistence keyed by gameID + openID.
+func NewSDKRPCResponderForSession(gameID string, cfg *session.MiHoYoConfig) *SDKRPCResponder {
 	if cfg == nil {
 		return &SDKRPCResponder{
 			comboLoginResult: map[string]any{},
@@ -168,6 +221,8 @@ func NewSDKRPCResponderFromConfig(cfg *session.MiHoYoConfig) *SDKRPCResponder {
 		aid:                 strings.TrimSpace(cfg.AID),
 		comboToken:          strings.TrimSpace(cfg.ComboToken),
 		autoAcceptAgreement: cfg.AutoAcceptAgreement,
+		autoEnableBattle:    cfg.AutoEnableBattle,
+		cloudDataPath:       strings.TrimSpace(cfg.CloudDataPath),
 		cloudData:           map[string]any{},
 	}
 	// Backfill missing fields from combo_login_result so info_* / cloud_get_data work even when only combo_login_result was passed.
@@ -208,7 +263,141 @@ func NewSDKRPCResponderFromConfig(cfg *session.MiHoYoConfig) *SDKRPCResponder {
 	if r.aid == "" {
 		r.aid = r.openID
 	}
+
+	if r.cloudDataPath == "" {
+		if baseDir := GetDefaultCloudDataDir(); baseDir != "" {
+			acct := r.openID
+			if acct == "" {
+				acct = r.aid
+			}
+			if acct != "" {
+				gPart := sanitizeCloudDataFilePart(gameID)
+				aPart := sanitizeCloudDataFilePart(acct)
+				r.cloudDataPath = filepath.Join(baseDir, fmt.Sprintf("%s_%s.json", gPart, aPart))
+			}
+		}
+	}
+	r.loadCloudDataFromDiskLocked()
+	for k, v := range cfg.InitialCloudData {
+		if _, exists := r.cloudData[k]; !exists {
+			r.cloudData[k] = normalizeCloudDataValue(v)
+		}
+	}
+	if r.autoEnableBattle && r.enforceAutoBattleLocked() {
+		r.saveCloudDataToDiskLocked()
+	}
 	return r
+}
+
+func normalizeCloudDataValue(v any) string {
+	if v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprintf("%v", v)
+	}
+	return string(b)
+}
+
+func (r *SDKRPCResponder) loadCloudDataFromDiskLocked() {
+	if r.cloudDataPath == "" {
+		return
+	}
+	raw, err := os.ReadFile(r.cloudDataPath)
+	if err != nil {
+		return
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+		return
+	}
+	for k, v := range m {
+		r.cloudData[k] = normalizeCloudDataValue(v)
+	}
+}
+
+func (r *SDKRPCResponder) saveCloudDataToDiskLocked() {
+	if r.cloudDataPath == "" {
+		return
+	}
+	dir := filepath.Dir(r.cloudDataPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		log.Printf("[mihoyo:sdk_rpc] mkdir cloud_data dir failed: %v", err)
+		return
+	}
+	data, err := json.MarshalIndent(r.cloudData, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := r.cloudDataPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		log.Printf("[mihoyo:sdk_rpc] write cloud_data tmp failed: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, r.cloudDataPath); err != nil {
+		_ = os.Remove(tmp)
+		log.Printf("[mihoyo:sdk_rpc] rename cloud_data failed: %v", err)
+	}
+}
+
+// enforceAutoBattleLocked ensures HSR RPGCloudSave enables auto-battle & 2x battle speed
+// without overwriting any other existing user settings.
+func (r *SDKRPCResponder) enforceAutoBattleLocked() bool {
+	rawVal, exists := r.cloudData["RPGCloudSave"]
+	if !exists {
+		return false
+	}
+	rawStr, ok := rawVal.(string)
+	if !ok || strings.TrimSpace(rawStr) == "" {
+		return false
+	}
+	var saveObj map[string]any
+	if err := json.Unmarshal([]byte(rawStr), &saveObj); err != nil || saveObj == nil {
+		return false
+	}
+	intDicts, ok := saveObj["IntDicts"].(map[string]any)
+	if !ok || intDicts == nil {
+		intDicts = map[string]any{}
+		saveObj["IntDicts"] = intDicts
+	}
+
+	changed := false
+	setInt1 := func(k string) {
+		if cur, ok := intDicts[k].(float64); ok && cur == 1 {
+			return
+		}
+		intDicts[k] = 1
+		changed = true
+	}
+	setInt1("OtherSettings_AutoBattleOpen")
+	setInt1("OtherSettings_IsSaveBattleSpeed")
+
+	uids := map[string]struct{}{}
+	for _, dictKey := range []string{"IntDicts", "FloatDicts", "StringDicts"} {
+		if sub, ok := saveObj[dictKey].(map[string]any); ok {
+			for k := range sub {
+				if m := rpgUserKeyRe.FindStringSubmatch(k); len(m) == 2 {
+					uids[m[1]] = struct{}{}
+				}
+			}
+		}
+	}
+	for uid := range uids {
+		setInt1("User_" + uid + "_SpeedUpOpen")
+	}
+	if !changed {
+		return false
+	}
+	encoded, err := json.Marshal(saveObj)
+	if err != nil {
+		return false
+	}
+	r.cloudData["RPGCloudSave"] = string(encoded)
+	return true
 }
 
 func parseParamValue(raw json.RawMessage) any {
@@ -352,7 +541,20 @@ func (r *SDKRPCResponder) HandleSDKMessageDetail(raw []byte) (SDKRPCResult, erro
 
 	switch normalizeMethodKey(method) {
 	case "init":
-		// Live Ho.init(): returns new ct(null, "mihoyo web sdk init success") via "on_init_response".
+		// Live Ho.init(): emits on_set_box_config followed by on_init_response.
+		boxCfgBytes, _ := json.Marshal(map[string]any{
+			"save_image_loading":         true,
+			"save_image_time_out":        "10",
+			"get_clipboard_data_timeout": "3",
+		})
+		if boxEnvBytes, err := json.Marshal(map[string]any{
+			"f": "on_set_box_config",
+			"p": string(boxCfgBytes),
+		}); err == nil {
+			if boxEnc, encErr := EncryptSDKPayload(boxEnvBytes); encErr == nil {
+				out.ExtraRepliesEnc = append(out.ExtraRepliesEnc, boxEnc)
+			}
+		}
 		replyFunc = "on_init_response"
 		resultPayload = map[string]any{
 			"ret":     0,
@@ -481,6 +683,9 @@ func (r *SDKRPCResponder) HandleSDKMessageDetail(raw []byte) (SDKRPCResult, erro
 			resultPayload = map[string]any{"account_id": r.aid}
 		} else {
 			r.mu.Lock()
+			if r.autoEnableBattle && r.enforceAutoBattleLocked() {
+				r.saveCloudDataToDiskLocked()
+			}
 			v, ok := r.cloudData[keyStr]
 			r.mu.Unlock()
 			if ok && v != nil {
@@ -494,8 +699,31 @@ func (r *SDKRPCResponder) HandleSDKMessageDetail(raw []byte) (SDKRPCResult, erro
 	case "cloudsetdata":
 		if m, ok := paramsVal.(map[string]any); ok {
 			r.mu.Lock()
-			for k, v := range m {
-				r.cloudData[k] = v
+			updated := false
+			if _, hasKey := m["key"]; hasKey || m["name"] != nil {
+				kStr, _ := m["key"].(string)
+				if kStr == "" {
+					kStr, _ = m["name"].(string)
+				}
+				kStr = strings.TrimSpace(kStr)
+				if kStr != "" {
+					r.cloudData[kStr] = normalizeCloudDataValue(m["data"])
+					updated = true
+				}
+			} else {
+				for k, v := range m {
+					if strings.TrimSpace(k) == "" {
+						continue
+					}
+					r.cloudData[k] = normalizeCloudDataValue(v)
+					updated = true
+				}
+			}
+			if updated {
+				if r.autoEnableBattle {
+					r.enforceAutoBattleLocked()
+				}
+				r.saveCloudDataToDiskLocked()
 			}
 			r.mu.Unlock()
 		}

@@ -949,3 +949,74 @@ def test_detect_and_resolve_binary_prefers_overlay_repo_over_system_and_honors_o
     finally:
         lm.shutdown()
 
+
+@pytest.mark.asyncio
+async def test_queue_native_qr_login_skips_chromium_for_mihoyo_games(tmp_path: Path):
+    """m7a / bgi in native transport_mode use pure-HTTP Passport QR login without acquiring BrowserHub Chromium."""
+    fake_bin = _make_fake_cgm_webrtc(tmp_path)
+    cfg = ManagerConfig.from_env(
+        data_dir=tmp_path / "data",
+        browser_cdp_port=_free_port(),
+        login_browser_cdp_port=_free_port(),
+        native_sidecar_port=_free_port(),
+        native_sidecar_bin=str(fake_bin),
+    )
+
+    runtime = ManagerRuntime(cfg)
+    runtime.instance_store.upsert(
+        GameInstanceRecord(
+            game_id="m7a",
+            installed=True,
+            install_mode="local",
+            local_source_path=str(tmp_path),
+            port=_free_port(),
+            internal_token="tok-m7a",
+            browser_mode="cdp",
+            transport_mode="native",
+        )
+    )
+    runtime.process_manager.is_running = lambda gid: gid == "m7a"  # type: ignore[method-assign]
+
+    async def _ensure_running(gid: str, *, allow_wake: bool = True):
+        rec = runtime.instance_store.get(gid)
+        assert rec is not None
+        return rec
+
+    runtime.process_manager.ensure_running = _ensure_running  # type: ignore[method-assign]
+
+    browser_acquire_calls: list[tuple[str, str]] = []
+
+    async def _fail_if_called(*args, **kwargs):
+        browser_acquire_calls.append((kwargs.get("game_id", ""), kwargs.get("purpose", "")))
+        raise AssertionError("BrowserHub should NOT be called for native-mode m7a login_session")
+
+    runtime.browser_hub.acquire_lease = _fail_if_called  # type: ignore[method-assign]
+
+    try:
+        runtime.queue_manager.start()
+        submitted = runtime.queue_manager.submit_task(
+            game_id="m7a",
+            kind="login_session",
+            account_tag="acct1",
+            timeout_sec=30,
+        )
+        task_id = submitted["task"]["task_id"] if isinstance(submitted.get("task"), dict) else submitted["task_id"]
+        # Wait briefly until task is running
+        for _ in range(40):
+            cur = runtime.queue_manager.get_snapshot().get("login_current")
+            if cur and cur.get("task_id") == task_id and cur.get("status") == "running":
+                break
+            await asyncio.sleep(0.05)
+
+        assert browser_acquire_calls == []
+        ok = await runtime.queue_manager.complete_login_session(task_id, result={"native_qr": True})
+        assert ok is True
+        for _ in range(40):
+            if runtime.queue_manager.get_snapshot().get("login_current") is None:
+                break
+            await asyncio.sleep(0.05)
+        assert runtime.queue_manager.get_snapshot().get("login_current") is None
+    finally:
+        await runtime.queue_manager.shutdown()
+        runtime.log_manager.shutdown()
+

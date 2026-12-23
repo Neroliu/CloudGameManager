@@ -12,18 +12,24 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/neroliu/cloudgame-manager/native-webrtc/internal/protocol/mihoyo"
 	"github.com/neroliu/cloudgame-manager/native-webrtc/internal/server"
 )
 
 func main() {
 	listenAddr := flag.String("listen", "127.0.0.1:9225", "HTTP/WebSocket listen address")
 	token := flag.String("token", "", "Optional bearer token for /api/* authentication")
+	dataDir := flag.String("data-dir", os.Getenv("CGM_WEBRTC_DATA_DIR"), "Optional directory for persistent cloud_data storage")
 	showVersion := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Printf("cgm-webrtc %s (protocols=welink,mihoyo codecs=h264,opus)\n", server.Version)
 		return
+	}
+
+	if *dataDir != "" {
+		mihoyo.SetDefaultCloudDataDir(*dataDir)
 	}
 
 	srv := server.New(*token, nil)

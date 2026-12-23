@@ -96,25 +96,36 @@ type WeLinkConfig struct {
 
 // MiHoYoConfig configures a miHoYo Cloud native WebRTC session (bgi, m7a).
 type MiHoYoConfig struct {
-	WSURL               string          `json:"ws_url"`
-	GameToken           string          `json:"game_token"`
-	AID                 string          `json:"aid,omitempty"`
-	SDKVersion          string          `json:"sdk_version,omitempty"`
-	TerminalType        int32           `json:"terminal_type,omitempty"`
-	OfflineMockInfo     string          `json:"offline_mock_info,omitempty"`
-	SID                 string          `json:"sid,omitempty"`
-	PodID               string          `json:"pod_id,omitempty"`
-	GameConfig          []byte          `json:"game_config,omitempty"`
-	GameSvrAddr         string          `json:"game_svr_addr,omitempty"`
-	RTCUDPPort          int             `json:"rtc_udp_port,omitempty"`
-	ControlChannelURL   string          `json:"control_channel_url,omitempty"`
-	ComboLoginResult    json.RawMessage `json:"combo_login_result,omitempty"`
-	DeviceID            string          `json:"device_id,omitempty"`
-	AppID               string          `json:"app_id,omitempty"`
-	ChannelID           string          `json:"channel_id,omitempty"`
-	OpenID              string          `json:"open_id,omitempty"`
-	ComboToken          string          `json:"combo_token,omitempty"`
-	AutoAcceptAgreement bool            `json:"auto_accept_agreement"`
+	WSURL                        string          `json:"ws_url"`
+	GameToken                    string          `json:"game_token"`
+	AID                          string          `json:"aid,omitempty"`
+	SDKVersion                   string          `json:"sdk_version,omitempty"`
+	TerminalType                 int32           `json:"terminal_type,omitempty"`
+	OfflineMockInfo              string          `json:"offline_mock_info,omitempty"`
+	SID                          string          `json:"sid,omitempty"`
+	PodID                        string          `json:"pod_id,omitempty"`
+	GameConfig                   []byte          `json:"game_config,omitempty"`
+	GameSvrAddr                  string          `json:"game_svr_addr,omitempty"`
+	RTCUDPPort                   int             `json:"rtc_udp_port,omitempty"`
+	ControlChannelURL            string          `json:"control_channel_url,omitempty"`
+	AdditionalControlChannelURLs []string        `json:"additional_control_channel_urls,omitempty"`
+	ComboLoginResult             json.RawMessage `json:"combo_login_result,omitempty"`
+	DeviceID                     string          `json:"device_id,omitempty"`
+	AppID                        string          `json:"app_id,omitempty"`
+	ChannelID                    string          `json:"channel_id,omitempty"`
+	OpenID                       string          `json:"open_id,omitempty"`
+	ComboToken                   string          `json:"combo_token,omitempty"`
+	AutoAcceptAgreement          bool            `json:"auto_accept_agreement"`
+	CloudDataPath                string          `json:"cloud_data_path,omitempty"`
+	InitialCloudData             map[string]any  `json:"initial_cloud_data,omitempty"`
+	AutoEnableBattle             bool            `json:"auto_enable_battle,omitempty"`
+	GraphicsMode                 *uint32         `json:"graphics_mode,omitempty"`
+	BitrateMultiplier            float32         `json:"bitrate_multiplier,omitempty"`
+	KeepaliveKickoutMs           uint32          `json:"keepalive_kickout_ms,omitempty"`
+	KeepaliveTipsMs              uint32          `json:"keepalive_tips_ms,omitempty"`
+	DeviceName                   string          `json:"device_name,omitempty"`
+	GPUModel                     string          `json:"gpu_model,omitempty"`
+	OSVersion                    string          `json:"os_version,omitempty"`
 }
 
 // CreateRequest is the JSON body for POST /api/sessions.

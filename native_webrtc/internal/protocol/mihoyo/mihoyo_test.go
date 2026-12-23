@@ -1717,3 +1717,125 @@ func TestMiHoYoSession_MultiSSRCAndFECFROfferNormalizedToUnifiedPlan(t *testing.
 		t.Fatalf("answer missing H264/Opus:\n%s", ans)
 	}
 }
+
+func TestSDKRPCResponder_CloudDataPersistenceAndAutoBattle(t *testing.T) {
+	storePath := t.TempDir() + "/m7a_cloud_data.json"
+	cfg := &session.MiHoYoConfig{
+		OpenID:           "123456",
+		AID:              "123456",
+		CloudDataPath:    storePath,
+		AutoEnableBattle: true,
+	}
+
+	r1 := NewSDKRPCResponderForSession("m7a", cfg)
+	// Game sends cloud_set_data with {"key": "RPGCloudSave", "data": "<json>"}
+	saveJSON := `{"IntDicts":{"OtherSettings_AutoBattleOpen":0,"OtherSettings_IsSaveBattleSpeed":0,"User_80001_SpeedUpOpen":0,"OtherKey":42},"StringDicts":{"Lang":"cn"}}`
+	setPayload, _ := json.Marshal(map[string]any{
+		"f": "cloud_set_data",
+		"i": 11,
+		"p": func() string {
+			b, _ := json.Marshal(map[string]any{"key": "RPGCloudSave", "data": saveJSON})
+			return string(b)
+		}(),
+	})
+	encSet, err := EncryptSDKPayload(setPayload)
+	if err != nil {
+		t.Fatalf("EncryptSDKPayload: %v", err)
+	}
+	resSet, err := r1.HandleSDKMessageDetail(encSet)
+	if err != nil || !resSet.Handled {
+		t.Fatalf("cloud_set_data failed: handled=%v err=%v", resSet.Handled, err)
+	}
+
+	// Reload in a brand new responder instance to verify disk persistence + auto-battle injection
+	r2 := NewSDKRPCResponderForSession("m7a", cfg)
+	getPayload, _ := json.Marshal(map[string]any{
+		"f": "cloud_get_data",
+		"i": 12,
+		"p": "RPGCloudSave",
+	})
+	encGet, _ := EncryptSDKPayload(getPayload)
+	resGet, err := r2.HandleSDKMessageDetail(encGet)
+	if err != nil || !resGet.Handled || len(resGet.ReplyEnc) == 0 {
+		t.Fatalf("cloud_get_data failed: handled=%v len=%d err=%v", resGet.Handled, len(resGet.ReplyEnc), err)
+	}
+	plainReply, err := DecryptSDKPayload(resGet.ReplyEnc)
+	if err != nil {
+		t.Fatalf("DecryptSDKPayload reply: %v", err)
+	}
+	var outer struct {
+		F string `json:"f"`
+		P string `json:"p"`
+	}
+	if err := json.Unmarshal(plainReply, &outer); err != nil {
+		t.Fatalf("unmarshal reply outer: %v", err)
+	}
+	var inner struct {
+		Index int    `json:"index"`
+		Data  string `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(outer.P), &inner); err != nil {
+		t.Fatalf("unmarshal reply inner: %v", err)
+	}
+	var restored map[string]any
+	if err := json.Unmarshal([]byte(inner.Data), &restored); err != nil {
+		t.Fatalf("unmarshal restored RPGCloudSave: %v (%q)", err, inner.Data)
+	}
+	intDicts := restored["IntDicts"].(map[string]any)
+	if intDicts["OtherSettings_AutoBattleOpen"] != float64(1) ||
+		intDicts["OtherSettings_IsSaveBattleSpeed"] != float64(1) ||
+		intDicts["User_80001_SpeedUpOpen"] != float64(1) ||
+		intDicts["OtherKey"] != float64(42) {
+		t.Fatalf("unexpected RPGCloudSave IntDicts: %#v", intDicts)
+	}
+}
+
+func TestSDKRPCResponder_InitEmitsBoxConfigExtraReply(t *testing.T) {
+	r := NewSDKRPCResponderForSession("bgi", &session.MiHoYoConfig{OpenID: "999"})
+	req, _ := json.Marshal(map[string]any{
+		"f": "invoke",
+		"i": 1,
+		"p": `{"f":"Init","p":""}`,
+	})
+	enc, _ := EncryptSDKPayload(req)
+	res, err := r.HandleSDKMessageDetail(enc)
+	if err != nil || !res.Handled {
+		t.Fatalf("Init failed: %v", err)
+	}
+	if len(res.ExtraRepliesEnc) != 1 {
+		t.Fatalf("expected 1 extra reply (on_set_box_config), got %d", len(res.ExtraRepliesEnc))
+	}
+	boxPlain, err := DecryptSDKPayload(res.ExtraRepliesEnc[0])
+	if err != nil || !strings.Contains(string(boxPlain), `"on_set_box_config"`) {
+		t.Fatalf("unexpected box config reply: %q err=%v", string(boxPlain), err)
+	}
+	initPlain, err := DecryptSDKPayload(res.ReplyEnc)
+	if err != nil || !strings.Contains(string(initPlain), `"on_init_response"`) {
+		t.Fatalf("unexpected init reply: %q err=%v", string(initPlain), err)
+	}
+}
+
+func TestStartupConfigPacketsAndModifiers(t *testing.T) {
+	if genericModifierVK(160) != 16 || genericModifierVK(161) != 16 {
+		t.Fatalf("shift generic VK mismatch")
+	}
+	if genericModifierVK(162) != 17 || genericModifierVK(163) != 17 {
+		t.Fatalf("ctrl generic VK mismatch")
+	}
+	if genericModifierVK(164) != 18 || genericModifierVK(165) != 18 {
+		t.Fatalf("alt generic VK mismatch")
+	}
+	if genericModifierVK(65) != 0 {
+		t.Fatalf("non-modifier key should return 0")
+	}
+
+	if got := (&RtcKeepaliveCfg{KickoutDuration: 300000, TipsDuration: 20000}).Marshal(); len(got) == 0 {
+		t.Fatalf("RtcKeepaliveCfg.Marshal empty")
+	}
+	if got := (&RtcSetBitrateMultiplier{Multiplier: 1.875}).Marshal(); len(got) != 5 {
+		t.Fatalf("RtcSetBitrateMultiplier expected 5 bytes (tag+float32), got %d", len(got))
+	}
+	if got := (&SdkDeviceInfo{GameToken: "tok", SDKVersion: "6.2.0.25", TerminalType: 5, TransportProtocol: "udp"}).Marshal(); len(got) == 0 {
+		t.Fatalf("SdkDeviceInfo.Marshal empty")
+	}
+}

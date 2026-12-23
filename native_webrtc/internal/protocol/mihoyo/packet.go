@@ -37,10 +37,16 @@ const (
 	CmdStartGameRsp             uint16 = 20002
 	CmdStopGameReq              uint16 = 20004
 	CmdStopGameRsp              uint16 = 20005
+	CmdRtcResumeReq             uint16 = 20008
 	CmdRtcDataChannel           uint16 = 20010
 	CmdRtcNotPlayingTips        uint16 = 20014
 	CmdRtcKeepPlaying           uint16 = 20015
+	CmdSdkDeviceInfo            uint16 = 20017
+	CmdRtcKeepaliveCfg          uint16 = 20021
 	CmdHeartbeat                uint16 = 20029
+	CmdKeyFrameReq              uint16 = 20032
+	CmdRtcSetGraphicsMode       uint16 = 20036
+	CmdRtcSetBitrateMultiplier  uint16 = 20039
 )
 
 // Default StartGameReq parameters matching live cg-sdk (CTT_WEB_PC = 5)
@@ -1103,4 +1109,78 @@ func UnmarshalRMQData(b []byte) (ReliableMessageQueueData, error) {
 		}
 	}
 	return r, nil
+}
+
+// RtcResumeReq maps to proto.msg.RtcResumeReq (CmdId=20008).
+type RtcResumeReq struct {
+	GameToken string // field 1
+}
+
+func (m *RtcResumeReq) Marshal() []byte {
+	var b []byte
+	return proto.AppendStringField(b, 1, m.GameToken)
+}
+
+// RtcKeepaliveCfg maps to proto.msg.RtcKeepaliveCfg (CmdId=20021).
+type RtcKeepaliveCfg struct {
+	KickoutDuration uint32 // field 1 (ms, default 300000)
+	TipsDuration    uint32 // field 2 (ms, default 20000)
+}
+
+func (m *RtcKeepaliveCfg) Marshal() []byte {
+	var b []byte
+	b = proto.AppendUint32Field(b, 1, m.KickoutDuration)
+	b = proto.AppendUint32Field(b, 2, m.TipsDuration)
+	return b
+}
+
+// RtcSetGraphicsMode maps to proto.msg.RtcSetGraphicsMode (CmdId=20036).
+type RtcSetGraphicsMode struct {
+	Mode uint32 // field 1
+}
+
+func (m *RtcSetGraphicsMode) Marshal() []byte {
+	var b []byte
+	return proto.AppendUint32Field(b, 1, m.Mode)
+}
+
+// RtcSetBitrateMultiplier maps to proto.msg.RtcSetBitrateMultiplier (CmdId=20039).
+type RtcSetBitrateMultiplier struct {
+	Multiplier float32 // field 1
+}
+
+func (m *RtcSetBitrateMultiplier) Marshal() []byte {
+	var b []byte
+	return proto.AppendFloat32Field(b, 1, m.Multiplier)
+}
+
+// SdkDeviceInfo maps to proto.msg.SdkDeviceInfo (CmdId=20017).
+type SdkDeviceInfo struct {
+	GameToken         string // field 1
+	SDKVersion        string // field 2
+	TerminalType      int32  // field 3
+	DeviceID          string // field 4
+	DeviceName        string // field 6
+	GPUModel          string // field 8
+	OSVersion         string // field 9
+	ScreenWidth       uint32 // field 11
+	ScreenHeight      uint32 // field 12
+	CandidateIP       string // field 17
+	TransportProtocol string // field 20 ("udp")
+}
+
+func (m *SdkDeviceInfo) Marshal() []byte {
+	var b []byte
+	b = proto.AppendStringField(b, 1, m.GameToken)
+	b = proto.AppendStringField(b, 2, m.SDKVersion)
+	b = proto.AppendInt32Field(b, 3, m.TerminalType)
+	b = proto.AppendStringField(b, 4, m.DeviceID)
+	b = proto.AppendStringField(b, 6, m.DeviceName)
+	b = proto.AppendStringField(b, 8, m.GPUModel)
+	b = proto.AppendStringField(b, 9, m.OSVersion)
+	b = proto.AppendUint32Field(b, 11, m.ScreenWidth)
+	b = proto.AppendUint32Field(b, 12, m.ScreenHeight)
+	b = proto.AppendStringField(b, 17, m.CandidateIP)
+	b = proto.AppendStringField(b, 20, m.TransportProtocol)
+	return b
 }

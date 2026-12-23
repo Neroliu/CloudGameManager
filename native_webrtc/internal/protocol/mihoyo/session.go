@@ -74,14 +74,19 @@ type Session struct {
 	rmqStreamRetransmit   bool
 	hbSeq                 int64
 	startRspReceived      bool
+	startupConfigSent     bool
 	answerSent            bool
 	pendingLocalCands     []webrtc.ICECandidateInit
 	closed                bool
 
-	startRspCh chan error
-	stopCh     chan struct{}
-	wg         sync.WaitGroup
-	dcOpen     atomic.Bool
+	startRspCh    chan error
+	stopAckCh     chan struct{}
+	stopAckOnce   sync.Once
+	signalingDone chan struct{}
+	signalingOnce sync.Once
+	stopCh        chan struct{}
+	wg            sync.WaitGroup
+	dcOpen        atomic.Bool
 }
 
 // NewSession constructs a miHoYo Cloud session (call Start to connect).
@@ -126,14 +131,16 @@ func NewSession(id string, req session.CreateRequest) (*Session, error) {
 		videoDec:    vdec,
 		audioDec:    adec,
 		events:      session.NewEventHub(64),
-		sdkRPC:      NewSDKRPCResponderFromConfig(req.MiHoYo),
+		sdkRPC:      NewSDKRPCResponderForSession(req.GameID, req.MiHoYo),
 		state:       session.StateConnecting,
 		cursorMode:  "show",
 		lastNormX:   0.5,
 		lastNormY:   0.5,
 		rmqChunks:   make(map[uint32]*rmqChunkBuffer),
-		startRspCh:  make(chan error, 1),
-		stopCh:      make(chan struct{}),
+		startRspCh:    make(chan error, 1),
+		stopAckCh:     make(chan struct{}),
+		signalingDone: make(chan struct{}),
+		stopCh:        make(chan struct{}),
 	}, nil
 }
 
@@ -301,10 +308,12 @@ func (s *Session) Start(ctx context.Context) error {
 		return errors.New("mihoyo: session stopped before StartGameRsp")
 	}
 
-	// Start 10s WS KeepAlive loop (empty text frame "") and 1s Heartbeat=20029 loop.
-	s.wg.Add(2)
+	// Start 10s WS KeepAlive loop (empty text frame ""), 1s Heartbeat=20029 loop,
+	// and 60s periodic RtcKeepPlaying=20015 loop.
+	s.wg.Add(3)
 	go s.wsKeepaliveLoop()
 	go s.heartbeatLoop()
+	go s.keepPlayingLoop()
 	return nil
 }
 
@@ -345,6 +354,7 @@ func (s *Session) wirePeerCallbacks(pc *webrtc.PeerConnection) {
 				s.state = session.StateStreaming
 			}
 			s.mu.Unlock()
+			s.sendStartupConfigOnce("pc connected")
 		case webrtc.PeerConnectionStateFailed:
 			s.setError("webrtc peer connection failed")
 		case webrtc.PeerConnectionStateClosed, webrtc.PeerConnectionStateDisconnected:
@@ -408,6 +418,7 @@ func (s *Session) wirePeerCallbacks(pc *webrtc.PeerConnection) {
 		dc.OnOpen(func() {
 			s.dcOpen.Store(true)
 			s.events.Publish(session.Event{Type: "datachannel_open", Payload: dc.Label()})
+			s.sendStartupConfigOnce("datachannel open")
 		})
 		dc.OnClose(func() {
 			s.dcOpen.Store(false)
@@ -438,6 +449,7 @@ func hexPreview(b []byte, maxBytes int) string {
 
 func (s *Session) signalingLoop(wsConn *websocket.Conn, pc *webrtc.PeerConnection) {
 	defer s.wg.Done()
+	defer s.signalingOnce.Do(func() { close(s.signalingDone) })
 	for {
 		msgKind, raw, err := wsConn.ReadMessage()
 		if err != nil {
@@ -487,7 +499,7 @@ func (s *Session) signalingLoop(wsConn *websocket.Conn, pc *webrtc.PeerConnectio
 					s.sessionIDNum = sidNum
 					gccType := s.webControlChannelType
 					s.mu.Unlock()
-					if s.cfg.ControlChannelURL != "" && (gccType == 1 || gccType == 2) {
+					if s.hasControlChannelURLs() && (gccType == 1 || gccType == 2) {
 						s.dialControlChannel(sidStr, sidNum)
 					}
 				}
@@ -666,6 +678,22 @@ func (s *Session) handleWebRTCSignaling(pc *webrtc.PeerConnection, payload []byt
 			s.sendLocalCandidate(cand)
 		}
 		log.Printf("[mihoyo:%s] sdp offer applied & answer sent (trickled_cands=%d)", s.id, len(queuedCands))
+		// Request an application-level keyframe shortly after SDP answer to speed up first frame.
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			t := time.NewTimer(1 * time.Second)
+			defer t.Stop()
+			select {
+			case <-s.stopCh:
+				return
+			case <-t.C:
+				_, _, seq, _, _ := s.frames.Stats()
+				if seq == 0 {
+					s.sendKeyFrameReq()
+				}
+			}
+		}()
 		return
 	}
 
@@ -800,6 +828,7 @@ func (s *Session) handleProxyPacket(pkt Packet) {
 		}
 
 	case CmdStopGameRsp:
+		s.stopAckOnce.Do(func() { close(s.stopAckCh) })
 		rsp, err := UnmarshalStopGameRsp(pkt.Msg)
 		if err != nil {
 			log.Printf("[mihoyo:%s] StopGameRsp decode error: %v", s.id, err)
@@ -857,11 +886,20 @@ func (s *Session) handleProxyPacket(pkt Packet) {
 				if len(res.Plain) > 0 {
 					dataStr = string(res.Plain)
 				}
-				log.Printf("[mihoyo:%s] RMQ SDK RPC msg_id=%d invoker=%q method=%q index=%d handled=%v fallback=%v reply_len=%d err=%v",
-					s.id, rmq.MsgID, res.Invoker, res.Method, res.Index, res.Handled, res.Fallback, len(res.ReplyEnc), err)
-				if err == nil && res.Handled && len(res.ReplyEnc) > 0 {
-					if sendErr := s.sendRMQData("SDK", res.ReplyEnc); sendErr != nil {
-						log.Printf("[mihoyo:%s] RMQ SDK RPC send reply error: method=%q err=%v", s.id, res.Method, sendErr)
+				log.Printf("[mihoyo:%s] RMQ SDK RPC msg_id=%d invoker=%q method=%q index=%d handled=%v fallback=%v reply_len=%d extra=%d err=%v",
+					s.id, rmq.MsgID, res.Invoker, res.Method, res.Index, res.Handled, res.Fallback, len(res.ReplyEnc), len(res.ExtraRepliesEnc), err)
+				if err == nil && res.Handled {
+					for _, extraEnc := range res.ExtraRepliesEnc {
+						if len(extraEnc) > 0 {
+							if sendErr := s.sendRMQData("SDK", extraEnc); sendErr != nil {
+								log.Printf("[mihoyo:%s] RMQ SDK RPC send extra reply error: method=%q err=%v", s.id, res.Method, sendErr)
+							}
+						}
+					}
+					if len(res.ReplyEnc) > 0 {
+						if sendErr := s.sendRMQData("SDK", res.ReplyEnc); sendErr != nil {
+							log.Printf("[mihoyo:%s] RMQ SDK RPC send reply error: method=%q err=%v", s.id, res.Method, sendErr)
+						}
 					}
 				}
 			} else {
@@ -977,39 +1015,73 @@ func (s *Session) writeControlFrame(isControl bool, pktBytes []byte) error {
 	return conn.WriteMessage(websocket.BinaryMessage, framed)
 }
 
+func (s *Session) controlChannelURLCandidates() []string {
+	seen := make(map[string]struct{}, 1+len(s.cfg.AdditionalControlChannelURLs))
+	out := make([]string, 0, 1+len(s.cfg.AdditionalControlChannelURLs))
+	add := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		if _, exists := seen[trimmed]; exists {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	add(s.cfg.ControlChannelURL)
+	for _, extra := range s.cfg.AdditionalControlChannelURLs {
+		add(extra)
+	}
+	return out
+}
+
+func (s *Session) hasControlChannelURLs() bool {
+	return len(s.controlChannelURLCandidates()) > 0
+}
+
 func (s *Session) dialControlChannel(sessionIDStr string, sessionIDNum uint32) {
+	candidates := s.controlChannelURLCandidates()
 	s.mu.Lock()
-	if s.closed || s.ctlWS != nil || s.cfg.ControlChannelURL == "" {
+	if s.closed || s.ctlWS != nil || len(candidates) == 0 {
 		s.mu.Unlock()
 		return
 	}
-	rawURL := s.cfg.ControlChannelURL
 	s.mu.Unlock()
-
-	target := rawURL
-	if u, err := url.Parse(rawURL); err == nil {
-		switch strings.ToLower(u.Scheme) {
-		case "https":
-			u.Scheme = "wss"
-		case "http":
-			u.Scheme = "ws"
-		}
-		if sessionIDStr != "" {
-			q := u.Query()
-			if q.Get("sessionId") == "" {
-				q.Set("sessionId", sessionIDStr)
-				u.RawQuery = q.Encode()
-			}
-		}
-		target = u.String()
-	}
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 5 * time.Second,
 		Proxy:            http.ProxyFromEnvironment,
 	}
-	conn, _, err := dialer.Dial(target, s.wsDialHeaders())
-	if err != nil {
+	var (
+		conn *websocket.Conn
+		err  error
+	)
+	for _, rawURL := range candidates {
+		target := rawURL
+		if u, parseErr := url.Parse(rawURL); parseErr == nil {
+			switch strings.ToLower(u.Scheme) {
+			case "https":
+				u.Scheme = "wss"
+			case "http":
+				u.Scheme = "ws"
+			}
+			if sessionIDStr != "" {
+				q := u.Query()
+				if q.Get("sessionId") == "" {
+					q.Set("sessionId", sessionIDStr)
+					u.RawQuery = q.Encode()
+				}
+			}
+			target = u.String()
+		}
+		conn, _, err = dialer.Dial(target, s.wsDialHeaders())
+		if err == nil && conn != nil {
+			break
+		}
+		log.Printf("[mihoyo:%s] GameControlChannel dial failed (%s): %v", s.id, redactURL(target), err)
+	}
+	if conn == nil {
 		// Fall back cleanly to rtcDataChannel.
 		return
 	}
@@ -1140,8 +1212,20 @@ func (s *Session) controlChannelPingLoop(conn *websocket.Conn, sessionIDNum uint
 		case <-ticker.C:
 			s.mu.Lock()
 			active := s.ctlWS == conn && s.ctlReady
+			lastPong := s.ctlLastPong
 			s.mu.Unlock()
 			if !active {
+				return
+			}
+			if !lastPong.IsZero() && time.Since(lastPong) > 5*time.Second {
+				log.Printf("[mihoyo:%s] GameControlChannel pong timeout (>5s); closing and falling back to rtcDataChannel", s.id)
+				s.mu.Lock()
+				if s.ctlWS == conn {
+					s.ctlReady = false
+					s.ctlWS = nil
+				}
+				s.mu.Unlock()
+				_ = conn.Close()
 				return
 			}
 			pingPkt := (&Packet{
@@ -1151,6 +1235,110 @@ func (s *Session) controlChannelPingLoop(conn *websocket.Conn, sessionIDNum uint
 			if err := s.writeControlFrame(true, pingPkt); err != nil {
 				return
 			}
+		}
+	}
+}
+
+func (s *Session) sendKeyFrameReq() {
+	pkt := &Packet{CmdID: CmdKeyFrameReq}
+	_ = s.writeWSFrame(WSTypeProxy, pkt.Marshal())
+}
+
+func (s *Session) sendStartupConfigOnce(reason string) {
+	s.mu.Lock()
+	if s.closed || s.startupConfigSent {
+		s.mu.Unlock()
+		return
+	}
+	s.startupConfigSent = true
+	s.mu.Unlock()
+
+	gfxMode := uint32(0)
+	if s.cfg.GraphicsMode != nil {
+		gfxMode = *s.cfg.GraphicsMode
+	}
+	kickoutMs := s.cfg.KeepaliveKickoutMs
+	if kickoutMs == 0 {
+		kickoutMs = 300000
+	}
+	tipsMs := s.cfg.KeepaliveTipsMs
+	if tipsMs == 0 {
+		tipsMs = 20000
+	}
+	sdkVersion := strings.TrimSpace(s.cfg.SDKVersion)
+	if sdkVersion == "" {
+		sdkVersion = DefaultSDKVersion
+	}
+	terminalType := s.cfg.TerminalType
+	if terminalType == 0 {
+		terminalType = DefaultTerminalType
+	}
+	deviceName := strings.TrimSpace(s.cfg.DeviceName)
+	if deviceName == "" {
+		deviceName = "Chrome"
+	}
+	gpuModel := strings.TrimSpace(s.cfg.GPUModel)
+	if gpuModel == "" {
+		gpuModel = "Unknown"
+	}
+	osVer := strings.TrimSpace(s.cfg.OSVersion)
+	if osVer == "" {
+		osVer = "Windows 10"
+	}
+	candIP := ExtractCandidateHost(s.cfg.GameSvrAddr)
+
+	// Match official cg-sdk post-connect config sequence:
+	// GraphicsMode(20036) -> BitrateMultiplier(20039) -> KeepaliveCfg(20021) -> Resume(20008) -> SdkDeviceInfo(20017).
+	_ = s.writeWSFrame(WSTypeProxy, (&Packet{
+		CmdID: CmdRtcSetGraphicsMode,
+		Msg:   (&RtcSetGraphicsMode{Mode: gfxMode}).Marshal(),
+	}).Marshal())
+	if s.cfg.BitrateMultiplier > 0 {
+		_ = s.writeWSFrame(WSTypeProxy, (&Packet{
+			CmdID: CmdRtcSetBitrateMultiplier,
+			Msg:   (&RtcSetBitrateMultiplier{Multiplier: s.cfg.BitrateMultiplier}).Marshal(),
+		}).Marshal())
+	}
+	_ = s.writeWSFrame(WSTypeProxy, (&Packet{
+		CmdID: CmdRtcKeepaliveCfg,
+		Msg:   (&RtcKeepaliveCfg{KickoutDuration: kickoutMs, TipsDuration: tipsMs}).Marshal(),
+	}).Marshal())
+	_ = s.writeWSFrame(WSTypeProxy, (&Packet{
+		CmdID: CmdRtcResumeReq,
+		Msg:   (&RtcResumeReq{GameToken: s.cfg.GameToken}).Marshal(),
+	}).Marshal())
+	_ = s.writeWSFrame(WSTypeProxy, (&Packet{
+		CmdID: CmdSdkDeviceInfo,
+		Msg: (&SdkDeviceInfo{
+			GameToken:         s.cfg.GameToken,
+			SDKVersion:        sdkVersion,
+			TerminalType:      terminalType,
+			DeviceID:          strings.TrimSpace(s.cfg.DeviceID),
+			DeviceName:        deviceName,
+			GPUModel:          gpuModel,
+			OSVersion:         osVer,
+			ScreenWidth:       uint32(s.width),
+			ScreenHeight:      uint32(s.height),
+			CandidateIP:       candIP,
+			TransportProtocol: "udp",
+		}).Marshal(),
+	}).Marshal())
+	log.Printf("[mihoyo:%s] sent startup config (%s): gfx=%d bitrate_mul=%.2f kickout_ms=%d",
+		s.id, reason, gfxMode, s.cfg.BitrateMultiplier, kickoutMs)
+}
+
+func (s *Session) keepPlayingLoop() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-ticker.C:
+			kp := &RtcKeepPlaying{GameToken: s.cfg.GameToken}
+			replyPkt := &Packet{CmdID: CmdRtcKeepPlaying, Msg: kp.Marshal()}
+			_ = s.writeWSFrame(WSTypeProxy, replyPkt.Marshal())
 		}
 	}
 }
@@ -1182,12 +1370,20 @@ func (s *Session) heartbeatLoop() {
 			s.mu.Lock()
 			s.hbSeq++
 			hbID := s.hbSeq
+			ctlWS := s.ctlWS
+			ctlReady := s.ctlReady
 			dc := s.dc
 			s.mu.Unlock()
 			hb := &Heartbeat{HeartbeatID: hbID, SendTimestamp: time.Now().UnixMilli()}
 			pkt := &Packet{CmdID: CmdHeartbeat, Msg: hb.Marshal()}
+			pktBytes := pkt.Marshal()
+			if ctlWS != nil && ctlReady {
+				if err := s.writeControlFrame(false, pktBytes); err == nil {
+					continue
+				}
+			}
 			if dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen {
-				_ = dc.Send(pkt.Marshal())
+				_ = dc.Send(pktBytes)
 			}
 		}
 	}
@@ -1264,6 +1460,9 @@ func (s *Session) readVideoTrack(pc *webrtc.PeerConnection, track *webrtc.TrackR
 		}
 		if s.videoDec.ConsumeNeedPLI() || (firstFrameLogged && time.Since(lastDecodedAt) >= 2*time.Second) {
 			sendPLI(1 * time.Second)
+			if firstFrameLogged && time.Since(lastDecodedAt) >= 2*time.Second {
+				s.sendKeyFrameReq()
+			}
 		}
 	}
 }
@@ -1465,7 +1664,11 @@ func (s *Session) SendInput(ctx context.Context, cmd input.InputCmd) error {
 
 	case "mouse_click":
 		downType, upType, btnType := resolveMouseTypes(cmd.Button)
+		s.mu.Lock()
+		prevX, prevY := s.lastNormX, s.lastNormY
+		s.mu.Unlock()
 		nx, ny := s.resolveClickCoords(cmd.X, cmd.Y, cmd.HasPos || cmd.X != 0 || cmd.Y != 0)
+		moved := nx != prevX || ny != prevY
 		if err := s.sendInputPacket(&RtcDataChannel{
 			Type: DataTypeMouseMove,
 			Mouse: &RtcMouse{
@@ -1476,12 +1679,17 @@ func (s *Session) SendInput(ctx context.Context, cmd input.InputCmd) error {
 		}); err != nil {
 			return err
 		}
+		if moved {
+			if err := sleepCtx(ctx, 25*time.Millisecond); err != nil {
+				return err
+			}
+		}
 		if err := s.sendInputPacket(&RtcDataChannel{
 			Type: downType,
 			Mouse: &RtcMouse{
 				CursorX:        nx,
 				CursorY:        ny,
-				RttTraceSendMs: nowMs,
+				RttTraceSendMs: time.Now().UnixMilli(),
 				ButtonType:     btnType,
 			},
 		}); err != nil {
@@ -1535,24 +1743,50 @@ func (s *Session) SendInput(ctx context.Context, cmd input.InputCmd) error {
 	}
 }
 
+func genericModifierVK(vk uint32) uint32 {
+	switch vk {
+	case 160, 161:
+		return 16 // VK_SHIFT
+	case 162, 163:
+		return 17 // VK_CONTROL
+	case 164, 165:
+		return 18 // VK_MENU (Alt)
+	default:
+		return 0
+	}
+}
+
 func (s *Session) sendKey(vk uint32, dt uint32, nowMs int64) error {
-	// miHoYo web SDK sends [16, 160] for LeftShift (and [16, 161] for RightShift).
-	if vk == 160 || vk == 161 {
+	// miHoYo web SDK emits both generic and side-specific VKs for Shift/Ctrl/Alt:
+	// key_down: generic first then specific (e.g. 17 -> 162);
+	// key_up: specific first then generic (e.g. 162 -> 17).
+	generic := genericModifierVK(vk)
+	if generic != 0 && dt == DataTypeKeyboardDown {
 		_ = s.sendInputPacket(&RtcDataChannel{
 			Type: dt,
 			Keyboard: &RtcKeyboard{
-				KeyCode:        16,
+				KeyCode:        generic,
 				RttTraceSendMs: nowMs,
 			},
 		})
 	}
-	return s.sendInputPacket(&RtcDataChannel{
+	err := s.sendInputPacket(&RtcDataChannel{
 		Type: dt,
 		Keyboard: &RtcKeyboard{
 			KeyCode:        vk,
 			RttTraceSendMs: nowMs,
 		},
 	})
+	if err == nil && generic != 0 && dt == DataTypeKeyboardUp {
+		_ = s.sendInputPacket(&RtcDataChannel{
+			Type: dt,
+			Keyboard: &RtcKeyboard{
+				KeyCode:        generic,
+				RttTraceSendMs: nowMs,
+			},
+		})
+	}
+	return err
 }
 
 func (s *Session) normalizeCoords(x, y float64) (float64, float64) {
@@ -1732,15 +1966,24 @@ func (s *Session) Close() error {
 	gameToken := s.cfg.GameToken
 	s.mu.Unlock()
 
-	// Graceful StopGameReq (CmdId=20004) before tearing down WS.
+	// Graceful StopGameReq (CmdId=20004) and wait up to 2s for StopGameRsp (CmdId=20005)
+	// before tearing down WS so the cloud instance releases immediately.
 	if ws != nil {
 		stopReq := &StopGameReq{GameToken: gameToken}
 		pkt := &Packet{CmdID: CmdStopGameReq, Msg: stopReq.Marshal()}
 		frame := MarshalWSFrame(WSTypeProxy, pkt.Marshal())
 		s.wsWriteMu.Lock()
-		_ = ws.WriteMessage(websocket.BinaryMessage, frame)
+		writeErr := ws.WriteMessage(websocket.BinaryMessage, frame)
 		s.wsWriteMu.Unlock()
-		time.Sleep(30 * time.Millisecond)
+		if writeErr == nil {
+			timer := time.NewTimer(2 * time.Second)
+			select {
+			case <-s.stopAckCh:
+			case <-s.signalingDone:
+			case <-timer.C:
+			}
+			timer.Stop()
+		}
 	}
 
 	close(s.stopCh)
