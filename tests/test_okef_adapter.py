@@ -362,3 +362,100 @@ async def test_installer_git_lfs_mirror_fast_path_sha256_and_fallback(tmp_path: 
         await installer._sync_git_lfs(job, "git", repo_dir, mirror_prefix="https://gh-proxy.com/")
     assert not obj_path.exists()
     assert len(run_cmds) == 1 and run_cmds[0][-2:] == ["lfs", "pull"]
+
+
+@pytest.mark.asyncio
+async def test_installer_git_lfs_concurrent_shared_client_retry_and_progress_throttling(tmp_path: Path):
+    import asyncio
+    import hashlib
+    from unittest.mock import patch
+
+    cfg = ManagerConfig(data_dir=tmp_path / "data")
+    cfg.ensure_dirs()
+    installer = GameInstaller(cfg, GameCatalog(), SettingsStore(cfg), InstanceStore(cfg), LogManager(cfg))
+
+    repo_dir = tmp_path / "nav-grid-data"
+    git_dir = repo_dir / ".git"
+    repo_dir.mkdir(parents=True)
+    git_dir.mkdir(parents=True)
+    (repo_dir / ".gitattributes").write_text("*.npz filter=lfs diff=lfs merge=lfs -text\n", encoding="utf-8")
+
+    # 60 LFS files to trigger batch/throttled logging (>10 files) and bounded concurrency
+    blobs: dict[str, bytes] = {}
+    ls_lines: list[str] = []
+    for idx in range(60):
+        data = f"grid-tile-{idx:04d}".encode("utf-8")
+        oid = hashlib.sha256(data).hexdigest()
+        blobs[oid] = data
+        ls_lines.append(f"{oid} - tile_{idx:04d}.npz")
+
+    job = JobRecord(job_id="j_batch", game_id="okef", action="install", progress=25, log_file=str(cfg.job_logs_dir / "j_batch.log"))
+    emitted_logs: list[str] = []
+    orig_emit = installer._emit_job_log
+
+    def spy_emit(j, msg, *, level="INFO"):
+        emitted_logs.append(msg)
+        orig_emit(j, msg, level=level)
+
+    installer._emit_job_log = spy_emit  # type: ignore[method-assign]
+
+    async def fake_git_capture(git_bin, rdir, args):
+        if args == ["remote", "get-url", "origin"]:
+            return 0, "https://github.com/ok-oldking/nav-grid-data.git"
+        if args == ["rev-parse", "HEAD"]:
+            return 0, "c" * 40
+        if args == ["rev-parse", "--git-dir"]:
+            return 0, ".git"
+        if args == ["lfs", "ls-files", "--long"]:
+            return 0, "\n".join(ls_lines)
+        return 1, ""
+
+    client_ids: set[int] = set()
+    in_flight = 0
+    max_in_flight = 0
+    flaky_attempts = 0
+    flaky_oid = next(iter(blobs.keys()))
+    run_cmds: list[list[str]] = []
+
+    async def fake_download(url, tmp_path_arg, expected_oid, expected_size, *, client=None):
+        nonlocal in_flight, max_in_flight, flaky_attempts
+        assert client is not None
+        client_ids.add(id(client))
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.01)
+            if expected_oid == flaky_oid and flaky_attempts == 0:
+                flaky_attempts += 1
+                raise InstallerError("HTTP 502")
+            data = blobs[expected_oid]
+            tmp_path_arg.write_bytes(data)
+            return len(data), 0.01
+        finally:
+            in_flight -= 1
+
+    async def fake_run(j, cmd, cwd=None):
+        run_cmds.append(cmd)
+        return 0, "ok"
+
+    installer._git_capture_stdout = fake_git_capture  # type: ignore[method-assign]
+    installer._download_lfs_object_to_file = fake_download  # type: ignore[method-assign]
+    installer._run_command = fake_run  # type: ignore[method-assign]
+
+    with patch("cloudgame_manager.installer.shutil.which", return_value="/usr/bin/git-lfs"):
+        await installer._sync_git_lfs(job, "git", repo_dir, mirror_prefix="https://gh-proxy.com/")
+
+    # Shared Keep-Alive client reused across all 60 files
+    assert len(client_ids) == 1
+    # Genuine concurrency achieved and bounded <= 10
+    assert 2 <= max_in_flight <= 10
+    # Transient 502 retried and recovered cleanly without falling back to git lfs pull
+    assert flaky_attempts == 1
+    assert len(run_cmds) == 1 and run_cmds[0][-2:] == ["lfs", "checkout"]
+    # All 60 objects stored in .git/lfs/objects/
+    for oid, data in blobs.items():
+        obj_path = git_dir / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
+        assert obj_path.is_file() and obj_path.read_bytes() == data
+    # Job progress advanced beyond initial 25% and logs were throttled (not 120 lines!)
+    assert job.progress > 25
+    assert len(emitted_logs) < 15

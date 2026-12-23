@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.util
+import inspect
 import logging
 import os
 import re
@@ -146,6 +148,36 @@ def build_github_lfs_media_url(owner: str, repo: str, ref: str, rel_path: str, m
     encoded_path = urllib.parse.quote(clean_path, safe="/")
     media_url = f"https://media.githubusercontent.com/media/{owner}/{repo}/{ref}/{encoded_path}"
     return f"{prefix}{media_url}" if prefix else media_url
+
+
+def _build_lfs_http_client(proxy_url: str | None = None, *, max_connections: int = 16) -> httpx.AsyncClient:
+    """Create a shared Keep-Alive httpx.AsyncClient for Git LFS mirror downloads (enabling HTTP/2 when h2 is installed)."""
+    pool_size = max(4, int(max_connections))
+    timeout = httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=30.0)
+    limits = httpx.Limits(
+        max_connections=pool_size,
+        max_keepalive_connections=pool_size,
+        keepalive_expiry=60.0,
+    )
+    client_kwargs: dict[str, Any] = {
+        "follow_redirects": True,
+        "timeout": timeout,
+        "limits": limits,
+        "http2": importlib.util.find_spec("h2") is not None,
+    }
+    if proxy_url:
+        client_kwargs["proxy"] = proxy_url
+    return httpx.AsyncClient(**client_kwargs)
+
+
+def _resolve_lfs_concurrency() -> int:
+    raw = os.environ.get("CGM_LFS_CONCURRENCY", "").strip()
+    if raw:
+        try:
+            return max(1, min(16, int(raw)))
+        except ValueError:
+            pass
+    return 10
 
 
 def _sha256_file(path: Path) -> str:
@@ -330,19 +362,27 @@ class GameInstaller:
         except Exception:
             return -1, ""
 
-    async def _download_lfs_object_to_file(self, url: str, tmp_path: Path, expected_oid: str, expected_size: int | None) -> tuple[int, float]:
+    async def _download_lfs_object_to_file(
+        self,
+        url: str,
+        tmp_path: Path,
+        expected_oid: str,
+        expected_size: int | None,
+        *,
+        client: httpx.AsyncClient | None = None,
+    ) -> tuple[int, float]:
         """Stream an LFS object from mirror URL to tmp_path while verifying SHA-256 and optional size."""
-        settings = self.settings_store.get()
-        proxy_url = settings.https_proxy or settings.http_proxy or None
-        timeout = httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)
-        client_kwargs: dict[str, Any] = {"follow_redirects": True, "timeout": timeout}
-        if proxy_url:
-            client_kwargs["proxy"] = proxy_url
+        own_client = client is None
+        if own_client:
+            settings = self.settings_store.get()
+            proxy_url = settings.https_proxy or settings.http_proxy or None
+            client = _build_lfs_http_client(proxy_url)
 
         started = time.monotonic()
         digest = hashlib.sha256()
         total_bytes = 0
-        async with httpx.AsyncClient(**client_kwargs) as client:
+        try:
+            assert client is not None
             async with client.stream("GET", url) as resp:
                 if resp.status_code != 200:
                     raise InstallerError(f"HTTP {resp.status_code}")
@@ -353,6 +393,9 @@ class GameInstaller:
                         fh.write(chunk)
                         digest.update(chunk)
                         total_bytes += len(chunk)
+        finally:
+            if own_client and client is not None:
+                await client.aclose()
 
         actual_oid = digest.hexdigest().lower()
         if actual_oid != expected_oid.lower():
@@ -371,13 +414,14 @@ class GameInstaller:
         lfs_dir: Path,
         *,
         mirror_prefix: str,
+        progress_start: int | None = None,
+        progress_end: int | None = None,
     ) -> bool:
         """Download Git LFS objects through git_mirror_prefix via media.githubusercontent.com + local checkout.
 
-        Git LFS is two-stage: batch metadata hits github.com (covered by insteadOf), but the actual
-        object download redirects to objects/media.githubusercontent.com which bypasses github.com insteadOf.
-        Populating <git_dir>/lfs/objects/<oid[:2]>/<oid[2:4]>/<oid> directly via mirror + SHA256 check
-        and then running `git lfs checkout` keeps downloads fast and falls back cleanly on any error.
+        Uses a shared Keep-Alive httpx.AsyncClient and bounded concurrency (default 10) with short
+        backoff retries and throttled progress/log updates so large LFS submodules (thousands of files)
+        complete quickly without log flooding or stalled progress bars.
         """
         prefix = (mirror_prefix or "").strip()
         if not prefix or not (lfs_dir / ".git").exists():
@@ -412,9 +456,14 @@ class GameInstaller:
         tmp_dir = git_dir / "lfs" / "tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
 
-        downloaded_count = 0
+        # Deduplicate by OID and classify already-cached objects vs pending downloads.
+        seen_oids: set[str] = set()
         cached_count = 0
+        pending: list[tuple[str, str, int | None, Path]] = []
         for oid, is_checked_out, rel_path in entries:
+            if oid in seen_oids:
+                continue
+            seen_oids.add(oid)
             obj_path = git_dir / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
             if obj_path.is_file() and obj_path.stat().st_size > 0:
                 try:
@@ -425,7 +474,6 @@ class GameInstaller:
                 except OSError:
                     pass
 
-            # Inspect pointer size if working-tree file is still a small pointer file
             expected_size: int | None = None
             wt_file = lfs_dir / rel_path
             if wt_file.is_file():
@@ -435,7 +483,6 @@ class GameInstaller:
                         if ptr and ptr[0] == oid:
                             expected_size = ptr[1]
                     elif is_checked_out and await asyncio.to_thread(_sha256_file, wt_file) == oid:
-                        # Already checked out and matches SHA256; seed cache locally without network
                         obj_path.parent.mkdir(parents=True, exist_ok=True)
                         tmp_copy = tmp_dir / f"{oid}.{uuid.uuid4().hex[:8]}.tmp"
                         shutil.copy2(wt_file, tmp_copy)
@@ -445,28 +492,130 @@ class GameInstaller:
                 except OSError:
                     pass
 
-            media_url = build_github_lfs_media_url(owner, repo, commit_sha, rel_path, prefix)
-            tmp_file = tmp_dir / f"{oid}.{uuid.uuid4().hex[:8]}.tmp"
-            self._emit_job_log(job, f"通过镜像拉取 Git LFS 文件 ({lfs_dir.name}): {rel_path}")
-            try:
-                size_bytes, elapsed = await self._download_lfs_object_to_file(media_url, tmp_file, oid, expected_size)
-                obj_path.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(tmp_file, obj_path)
-                downloaded_count += 1
-                mb = size_bytes / (1024 * 1024)
-                speed_mb = mb / elapsed
+            pending.append((oid, rel_path, expected_size, obj_path))
+
+        downloaded_count = 0
+        total_pending = len(pending)
+        if total_pending > 0:
+            concurrency = min(_resolve_lfs_concurrency(), total_pending)
+            max_retries = 2
+            verbose_per_file = total_pending <= 10
+            log_step = max(50, total_pending // 20)
+            batch_started = time.monotonic()
+            last_log_at = batch_started
+            total_downloaded_bytes = 0
+            completed = 0
+            first_error: tuple[str, Exception] | None = None
+            abort_event = asyncio.Event()
+            sem = asyncio.Semaphore(concurrency)
+
+            if not verbose_per_file:
                 self._emit_job_log(
                     job,
-                    f"镜像 LFS 下载并校验成功: {rel_path} ({mb:.2f} MB, {speed_mb:.2f} MB/s, sha256={oid[:12]})",
+                    f"开始通过镜像并发拉取 Git LFS ({lfs_dir.name}): 待下载 {total_pending} 个，已缓存 {cached_count} 个 (并发={concurrency})",
                 )
-            except Exception as err:
-                tmp_file.unlink(missing_ok=True)
+
+            settings = self.settings_store.get()
+            proxy_url = settings.https_proxy or settings.http_proxy or None
+            dl_sig = inspect.signature(self._download_lfs_object_to_file)
+            supports_client_kwarg = "client" in dl_sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in dl_sig.parameters.values()
+            )
+
+            async with _build_lfs_http_client(proxy_url, max_connections=max(16, concurrency)) as shared_client:
+                async def _worker(oid: str, rel_path: str, expected_size: int | None, obj_path: Path) -> None:
+                    nonlocal downloaded_count, total_downloaded_bytes, completed, last_log_at, first_error
+                    if abort_event.is_set():
+                        return
+                    media_url = build_github_lfs_media_url(owner, repo, commit_sha, rel_path, prefix)
+                    async with sem:
+                        if abort_event.is_set():
+                            return
+                        if verbose_per_file:
+                            self._emit_job_log(job, f"通过镜像拉取 Git LFS 文件 ({lfs_dir.name}): {rel_path}")
+                        last_err: Exception | None = None
+                        for attempt in range(max_retries + 1):
+                            if abort_event.is_set():
+                                return
+                            tmp_file = tmp_dir / f"{oid}.{uuid.uuid4().hex[:8]}.tmp"
+                            try:
+                                if supports_client_kwarg:
+                                    size_bytes, elapsed = await self._download_lfs_object_to_file(
+                                        media_url, tmp_file, oid, expected_size, client=shared_client
+                                    )
+                                else:
+                                    size_bytes, elapsed = await self._download_lfs_object_to_file(
+                                        media_url, tmp_file, oid, expected_size
+                                    )
+                                obj_path.parent.mkdir(parents=True, exist_ok=True)
+                                os.replace(tmp_file, obj_path)
+                                downloaded_count += 1
+                                completed += 1
+                                total_downloaded_bytes += size_bytes
+
+                                if progress_start is not None and progress_end is not None and progress_end > progress_start:
+                                    ratio = completed / total_pending
+                                    new_prog = progress_start + int(ratio * (progress_end - progress_start))
+                                    if new_prog > job.progress:
+                                        job.progress = min(progress_end, new_prog)
+                                if not verbose_per_file:
+                                    job.stage = f"拉取 Git LFS ({lfs_dir.name} {completed}/{total_pending})"
+
+                                if verbose_per_file:
+                                    mb = size_bytes / (1024 * 1024)
+                                    speed_mb = mb / elapsed
+                                    self._emit_job_log(
+                                        job,
+                                        f"镜像 LFS 下载并校验成功: {rel_path} ({mb:.2f} MB, {speed_mb:.2f} MB/s, sha256={oid[:12]})",
+                                    )
+                                else:
+                                    now = time.monotonic()
+                                    if completed == total_pending or completed % log_step == 0 or (now - last_log_at) >= 5.0:
+                                        last_log_at = now
+                                        elapsed_total = max(0.001, now - batch_started)
+                                        total_mb = total_downloaded_bytes / (1024 * 1024)
+                                        avg_speed = total_mb / elapsed_total
+                                        pct = int((completed * 100) / total_pending)
+                                        self._emit_job_log(
+                                            job,
+                                            f"镜像 LFS 进度 ({lfs_dir.name}): {completed}/{total_pending} ({pct}%), "
+                                            f"已下载 {total_mb:.2f} MB, 平均 {avg_speed:.2f} MB/s",
+                                        )
+                                return
+                            except Exception as err:
+                                tmp_file.unlink(missing_ok=True)
+                                last_err = err
+                                if attempt < max_retries and not abort_event.is_set():
+                                    err_str = str(err)
+                                    delay = (1.5 * (attempt + 1)) if "429" in err_str else (0.5 * (attempt + 1))
+                                    await asyncio.sleep(delay)
+                                    continue
+                                break
+
+                        if first_error is None and last_err is not None:
+                            first_error = (rel_path, last_err)
+                        abort_event.set()
+
+                tasks = [asyncio.create_task(_worker(*item)) for item in pending]
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+            if first_error is not None:
+                failed_path, failed_err = first_error
                 self._emit_job_log(
                     job,
-                    f"通过镜像下载 LFS 文件失败 ({rel_path}: {err})，将回退原生 git lfs pull",
+                    f"通过镜像下载 LFS 文件失败 ({failed_path}: {failed_err}，已完成 {downloaded_count}/{total_pending})，将回退原生 git lfs pull",
                     level="WARNING",
                 )
                 return False
+
+            if not verbose_per_file:
+                total_elapsed = max(0.001, time.monotonic() - batch_started)
+                total_mb = total_downloaded_bytes / (1024 * 1024)
+                self._emit_job_log(
+                    job,
+                    f"镜像 LFS 批量下载完成 ({lfs_dir.name}): {downloaded_count} 个文件 ({total_mb:.2f} MB, "
+                    f"耗时 {total_elapsed:.1f}s, 平均 {total_mb / total_elapsed:.2f} MB/s)",
+                )
 
         self._emit_job_log(
             job,
@@ -506,10 +655,23 @@ class GameInstaller:
             raise InstallerError("检测到仓库依赖 Git LFS 大文件，但系统未安装 git-lfs，请先安装 git-lfs")
 
         mirror_args = _git_mirror_config_args(mirror_prefix)
-        for lfs_dir in lfs_dirs:
+        base_prog = max(job.progress, 25)
+        span_total = 9  # Advance smoothly within e.g. 25..34 (install) or 35..44 (update)
+        per_dir_span = max(1, span_total // max(1, len(lfs_dirs)))
+        for idx, lfs_dir in enumerate(lfs_dirs):
+            p_start = base_prog + idx * per_dir_span
+            p_end = base_prog + (idx + 1) * per_dir_span
+            job.stage = f"拉取 Git LFS 资源 ({lfs_dir.name})"
             self._emit_job_log(job, f"拉取 Git LFS 资源 ({lfs_dir.name})...")
             if mirror_prefix.strip():
-                if await self._try_sync_git_lfs_via_mirror(job, git_bin, lfs_dir, mirror_prefix=mirror_prefix):
+                if await self._try_sync_git_lfs_via_mirror(
+                    job,
+                    git_bin,
+                    lfs_dir,
+                    mirror_prefix=mirror_prefix,
+                    progress_start=p_start,
+                    progress_end=p_end,
+                ):
                     continue
             rc, tail = await self._run_command(
                 job,
