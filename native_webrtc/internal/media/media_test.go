@@ -140,6 +140,61 @@ func TestVideoDecoder_H264_BT709_RedFidelity(t *testing.T) {
 	}
 }
 
+func TestVideoDecoder_H264_HD_UnspecifiedDefaultsToBT709(t *testing.T) {
+	fb := NewFrameBuffer()
+	defer fb.Close()
+
+	dec, err := NewVideoDecoder(fb)
+	if err != nil {
+		t.Fatalf("NewVideoDecoder: %v", err)
+	}
+	defer dec.Close()
+
+	// Simulate WeLink 720p+/1080p NVENC H.264 stream with VUI matrix_coefficients=2 (AVCOL_SPC_UNSPECIFIED)
+	// carrying BT.709 YUV of NTE CinemaDate green phone button RGB(60, 190, 165).
+	const (
+		w, h            = 1280, 720
+		wantR, wantG, wantB = 60, 190, 165
+	)
+	annexB := BuildTestH264IPCMFrame(w, h, wantR, wantG, wantB, 2, false, 0)
+	if n, err := dec.DecodeAnnexB(annexB); err != nil || n != 1 {
+		t.Fatalf("DecodeAnnexB HD unspecified: n=%d err=%v", n, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	snap, err := fb.WaitFrame(ctx, 0, true)
+	if err != nil {
+		t.Fatalf("WaitFrame: %v", err)
+	}
+	if snap.ColorSpace != "bt709" {
+		t.Fatalf("HD unspecified ColorSpace = %q, want %q", snap.ColorSpace, "bt709")
+	}
+
+	idx := ((h/2)*w + (w / 2)) * 3
+	gotB := int(snap.Data[idx+0])
+	gotG := int(snap.Data[idx+1])
+	gotR := int(snap.Data[idx+2])
+	t.Logf("HD unspecified decoded RGB=(%d, %d, %d) want=(%d, %d, %d)", gotR, gotG, gotB, wantR, wantG, wantB)
+	if absInt(gotR-wantR) > 3 || absInt(gotG-wantG) > 3 || absInt(gotB-wantB) > 3 {
+		t.Fatalf("HD unspecified BT.709 fidelity failed! got RGB(%d,%d,%d), want RGB(%d,%d,%d) ±3",
+			gotR, gotG, gotB, wantR, wantG, wantB)
+	}
+
+	// SD unspecified frames (e.g. 64x64) continue defaulting to BT.601.
+	sdAnnexB := BuildTestH264IPCMFrame(64, 64, wantR, wantG, wantB, 2, false, 1)
+	if n, err := dec.DecodeAnnexB(sdAnnexB); err != nil || n != 1 {
+		t.Fatalf("DecodeAnnexB SD unspecified: n=%d err=%v", n, err)
+	}
+	sdSnap, err := fb.WaitFrame(ctx, 1, true)
+	if err != nil {
+		t.Fatalf("WaitFrame SD: %v", err)
+	}
+	if sdSnap.ColorSpace != "bt601" {
+		t.Fatalf("SD unspecified ColorSpace = %q, want %q", sdSnap.ColorSpace, "bt601")
+	}
+}
+
 func TestAudioDecoder_Opus_StereoToMono_AndLazyGating(t *testing.T) {
 	dec, err := NewAudioDecoder()
 	if err != nil {

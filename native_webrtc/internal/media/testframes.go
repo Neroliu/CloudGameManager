@@ -169,6 +169,8 @@ func BuildTestH264IPCMFrame(width, height int, r, g, b uint8, matrixCoeff int, f
 	prim := uint32(6)
 	if matrixCoeff == 1 {
 		prim = 1
+	} else if matrixCoeff == 2 {
+		prim = 2
 	}
 	sps.writeBits(prim, 8)                // colour_primaries
 	sps.writeBits(prim, 8)                // transfer_characteristics
@@ -201,7 +203,12 @@ func BuildTestH264IPCMFrame(width, height int, r, g, b uint8, matrixCoeff int, f
 	ppsNAL := makeNALU(0x68, pps.finishRBSP())
 
 	// 3. IDR Slice with I_PCM macroblocks (NAL header 0x65)
-	yVal, cbVal, crVal := rgbToYUV(r, g, b, matrixCoeff, fullRange)
+	// When matrixCoeff == 2 (unspecified), encode HD frames using BT.709 YUV to simulate NVENC 1080p/720p streams.
+	encodeMatrix := matrixCoeff
+	if encodeMatrix == 2 && (width >= 1280 || height >= 720) {
+		encodeMatrix = 1
+	}
+	yVal, cbVal, crVal := rgbToYUV(r, g, b, encodeMatrix, fullRange)
 	var idr bitWriter
 	idr.writeUE(0)              // first_mb_in_slice
 	idr.writeUE(7)              // slice_type = I (all I)

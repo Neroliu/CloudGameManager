@@ -31,6 +31,7 @@ const (
 	defaultBizRetryInterval = 800 * time.Millisecond
 	defaultBizMaxAttempts   = 5
 	defaultProxyWaitTimeout = 10 * time.Second
+	defaultExitAckTimeout   = 500 * time.Millisecond
 	defaultISPOrigin        = "https://endfield.hypergryph.com"
 )
 
@@ -74,10 +75,13 @@ type Session struct {
 	bizRetryInterval time.Duration
 	bizMaxAttempts   int
 
-	readyCh chan struct{}
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
-	dcOpen  atomic.Bool
+	readyCh        chan struct{}
+	stopCh         chan struct{}
+	exitAckCh      chan struct{}
+	exitAckOnce    sync.Once
+	exitAckTimeout time.Duration
+	wg             sync.WaitGroup
+	dcOpen         atomic.Bool
 }
 
 // NewSession constructs a WeLink session (call Start to connect).
@@ -130,6 +134,8 @@ func NewSession(id string, req session.CreateRequest) (*Session, error) {
 		bizMaxAttempts:   defaultBizMaxAttempts,
 		readyCh:          make(chan struct{}),
 		stopCh:           make(chan struct{}),
+		exitAckCh:        make(chan struct{}),
+		exitAckTimeout:   defaultExitAckTimeout,
 	}, nil
 }
 
@@ -1031,6 +1037,9 @@ func (s *Session) handleDataChannelMessage(inDC *webrtc.DataChannel, msg webrtc.
 		}
 		log.Printf("[welink:%s] server exit cmd=%q reason=%q", s.id, cmd.Cmd, reason)
 		s.markEnded(reason)
+		s.exitAckOnce.Do(func() {
+			close(s.exitAckCh)
+		})
 		s.events.Publish(session.Event{Type: "session_ended", Reason: reason, Payload: reason})
 	}
 }
@@ -1506,11 +1515,30 @@ func (s *Session) Close() error {
 	ws := s.ws
 	s.mu.Unlock()
 
-	// Graceful WeLink exit command before tearing down transport.
-	if dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen {
+	// Graceful WeLink exit command before tearing down transport, waiting briefly for
+	// server GameExit/Offline acknowledgement so the remote VM releases promptly.
+	sendDC := dc
+	if sendDC == nil || sendDC.ReadyState() != webrtc.DataChannelStateOpen {
+		for _, inDC := range inDCs {
+			if inDC != nil && inDC.ReadyState() == webrtc.DataChannelStateOpen {
+				sendDC = inDC
+				break
+			}
+		}
+	}
+	if sendDC != nil && sendDC.ReadyState() == webrtc.DataChannelStateOpen {
 		exitCmd := NewExitGameCmd()
-		_ = dc.Send(exitCmd.Marshal())
-		time.Sleep(30 * time.Millisecond)
+		if err := sendDC.Send(exitCmd.Marshal()); err == nil {
+			waitTimeout := s.exitAckTimeout
+			if waitTimeout <= 0 {
+				waitTimeout = defaultExitAckTimeout
+			}
+			select {
+			case <-s.exitAckCh:
+				log.Printf("[welink:%s] received server exit ack before teardown", s.id)
+			case <-time.After(waitTimeout):
+			}
+		}
 	}
 
 	close(s.stopCh)

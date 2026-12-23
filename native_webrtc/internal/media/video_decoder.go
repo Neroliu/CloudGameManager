@@ -129,8 +129,16 @@ static int cgm_h264_scale_bgr24(cgm_h264_dec *d, uint8_t *dst_bgr, int dst_strid
     case AVCOL_SPC_BT2020_CL:
         sws_cs = SWS_CS_BT2020;
         break;
-    default:
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M:
         sws_cs = SWS_CS_ITU601;
+        break;
+    case AVCOL_SPC_UNSPECIFIED:
+    case AVCOL_SPC_RESERVED:
+    default:
+        // Match Chromium/WebRTC HD convention: unspecified 720p+/1080p H.264 streams
+        // (such as WeLink NVENC) are encoded in BT.709 rather than SD BT.601.
+        sws_cs = (w >= 1280 || h >= 720) ? SWS_CS_ITU709 : SWS_CS_ITU601;
         break;
     }
 
@@ -487,14 +495,14 @@ func (v *VideoDecoder) decodePacketLocked(data []byte) (int, error) {
 		if sr := C.cgm_h264_scale_bgr24(v.dec, (*C.uint8_t)(unsafe.Pointer(&dst[0])), C.int(w*3)); sr != 0 {
 			return decoded, fmt.Errorf("sws_scale failed: %d", int(sr))
 		}
-		csName := colorSpaceName(int(ccs), int(crange))
+		csName := colorSpaceName(int(ccs), int(crange), w, h)
 		v.frames.CommitWriteBuffer(w, h, csName)
 		decoded++
 	}
 	return decoded, nil
 }
 
-func colorSpaceName(avColorSpace int, avColorRange int) string {
+func colorSpaceName(avColorSpace int, avColorRange int, w int, h int) string {
 	base := "bt601"
 	switch avColorSpace {
 	case int(C.AVCOL_SPC_BT709):
@@ -505,6 +513,10 @@ func colorSpaceName(avColorSpace int, avColorRange int) string {
 		base = "bt2020"
 	case int(C.AVCOL_SPC_BT470BG), int(C.AVCOL_SPC_SMPTE170M):
 		base = "bt601"
+	default:
+		if w >= 1280 || h >= 720 {
+			base = "bt709"
+		}
 	}
 	if avColorRange == int(C.AVCOL_RANGE_JPEG) {
 		return base + "_full"

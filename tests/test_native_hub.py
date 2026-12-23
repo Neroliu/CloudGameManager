@@ -975,7 +975,19 @@ async def test_queue_native_qr_login_skips_chromium_for_mihoyo_games(tmp_path: P
             transport_mode="native",
         )
     )
-    runtime.process_manager.is_running = lambda gid: gid == "m7a"  # type: ignore[method-assign]
+    runtime.instance_store.upsert(
+        GameInstanceRecord(
+            game_id="oknte",
+            installed=True,
+            install_mode="local",
+            local_source_path=str(tmp_path),
+            port=_free_port(),
+            internal_token="tok-oknte",
+            browser_mode="cdp",
+            transport_mode="native",
+        )
+    )
+    runtime.process_manager.is_running = lambda gid: gid in ("m7a", "oknte")  # type: ignore[method-assign]
 
     async def _ensure_running(gid: str, *, allow_wake: bool = True):
         rec = runtime.instance_store.get(gid)
@@ -1011,6 +1023,32 @@ async def test_queue_native_qr_login_skips_chromium_for_mihoyo_games(tmp_path: P
         assert browser_acquire_calls == []
         ok = await runtime.queue_manager.complete_login_session(task_id, result={"native_qr": True})
         assert ok is True
+        for _ in range(40):
+            if runtime.queue_manager.get_snapshot().get("login_current") is None:
+                break
+            await asyncio.sleep(0.05)
+        assert runtime.queue_manager.get_snapshot().get("login_current") is None
+
+        # Also verify oknte pure-HTTP Wanmei SMS login skips BrowserHub Chromium in native mode
+        submitted_nte = runtime.queue_manager.submit_task(
+            game_id="oknte",
+            kind="login_session",
+            account_tag="nte_acct1",
+            timeout_sec=30,
+        )
+        nte_tid = (
+            submitted_nte["task"]["task_id"]
+            if isinstance(submitted_nte.get("task"), dict)
+            else submitted_nte["task_id"]
+        )
+        for _ in range(40):
+            cur = runtime.queue_manager.get_snapshot().get("login_current")
+            if cur and cur.get("task_id") == nte_tid and cur.get("status") == "running":
+                break
+            await asyncio.sleep(0.05)
+        assert browser_acquire_calls == []
+        ok_nte = await runtime.queue_manager.complete_login_session(nte_tid, result={"native_sms": True})
+        assert ok_nte is True
         for _ in range(40):
             if runtime.queue_manager.get_snapshot().get("login_current") is None:
                 break

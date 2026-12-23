@@ -677,6 +677,10 @@ func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
 					mu.Lock()
 					gotExitGame = true
 					mu.Unlock()
+					if srvDC != nil && srvDC.ReadyState() == webrtc.DataChannelStateOpen {
+						ackExit := SimpleCmd{Cmd: "GameExit", Arg: "user_exit"}
+						_ = srvDC.Send(ackExit.Marshal())
+					}
 					select {
 					case exitReceivedCh <- struct{}{}:
 					default:

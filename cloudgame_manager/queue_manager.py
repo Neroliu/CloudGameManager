@@ -536,13 +536,13 @@ class TaskQueueManager:
             # 1. Ensure target game subprocess is running (auto_wake if enabled)
             instance = await self.process_manager.ensure_running(task.game_id, allow_wake=True)
 
-            # 2. Acquire NativeStreamHub lease (native task), skip browser for native-QR login_session
-            #    (m7a / bgi pure-HTTP Passport QR), or acquire BrowserHub lease.
+            # 2. Acquire NativeStreamHub lease (native task), skip browser for pure-HTTP native
+            #    login_session (m7a / bgi Passport QR, oknte Wanmei Passport SMS), or acquire BrowserHub lease.
             use_native = False
-            use_native_qr_login = (
+            use_native_http_login = (
                 instance.transport_mode == "native"
                 and task.kind == "login_session"
-                and task.game_id in ("m7a", "bgi")
+                and task.game_id in ("m7a", "bgi", "oknte")
             )
             if instance.transport_mode == "native" and task.kind != "login_session":
                 if self.native_hub is not None and self.native_hub.is_available():
@@ -563,9 +563,9 @@ class TaskQueueManager:
                 )
                 native_lease_id = native_lease.lease_id
                 task.lease_id = native_lease_id
-            elif use_native_qr_login:
+            elif use_native_http_login:
                 logger.info(
-                    "Game %s using pure-HTTP native QR login for task %s (skipping BrowserHub Chromium)",
+                    "Game %s using pure-HTTP native login for task %s (skipping BrowserHub Chromium)",
                     task.game_id,
                     task.task_id,
                 )
