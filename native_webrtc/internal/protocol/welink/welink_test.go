@@ -952,6 +952,327 @@ func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
 	}
 }
 
+func TestWeLinkSession_H264OnlyRemoteAnswer(t *testing.T) {
+	// Regression test: WeLink GS answers with ONLY video/H264 (profile-level-id=42e01f) + audio/opus
+	// and NO VP8. With Recvonly transceivers, Pion must NOT create a dummy VP8 local sender track,
+	// so SetRemoteDescription succeeds without ErrUnsupportedCodec, DataChannel opens, and
+	// protoVersion handshake completes cleanly.
+	var (
+		mu             sync.Mutex
+		serverPC       *webrtc.PeerConnection
+		gotOfferSDP    string
+		gotAnswerSDP   string
+		gotReady       bool
+		gotChannelType bool
+		handshakeDone  = make(chan struct{}, 1)
+	)
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		// Mock WeLink GS MediaEngine with ONLY video/H264 (profile-level-id=42e01f) + audio/opus (NO VP8!).
+		me := &webrtc.MediaEngine{}
+		videoRTCPFeedback := []webrtc.RTCPFeedback{
+			{Type: "goog-remb"},
+			{Type: "ccm", Parameter: "fir"},
+			{Type: "nack"},
+			{Type: "nack", Parameter: "pli"},
+		}
+		if err := me.RegisterCodec(webrtc.RTPCodecParameters{
+			RTPCodecCapability: webrtc.RTPCodecCapability{
+				MimeType:     webrtc.MimeTypeH264,
+				ClockRate:    90000,
+				SDPFmtpLine:  "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+				RTCPFeedback: videoRTCPFeedback,
+			},
+			PayloadType: 106,
+		}, webrtc.RTPCodecTypeVideo); err != nil {
+			t.Errorf("server register H264: %v", err)
+			return
+		}
+		if err := me.RegisterCodec(webrtc.RTPCodecParameters{
+			RTPCodecCapability: webrtc.RTPCodecCapability{
+				MimeType:    webrtc.MimeTypeOpus,
+				ClockRate:   48000,
+				Channels:    2,
+				SDPFmtpLine: "minptime=10;useinbandfec=1",
+			},
+			PayloadType: 111,
+		}, webrtc.RTPCodecTypeAudio); err != nil {
+			t.Errorf("server register Opus: %v", err)
+			return
+		}
+
+		api := webrtc.NewAPI(webrtc.WithMediaEngine(me))
+		pc, err := api.NewPeerConnection(webrtc.Configuration{})
+		if err != nil {
+			t.Errorf("server NewPeerConnection: %v", err)
+			return
+		}
+		mu.Lock()
+		serverPC = pc
+		mu.Unlock()
+
+		videoTrack, err := webrtc.NewTrackLocalStaticSample(
+			webrtc.RTPCodecCapability{
+				MimeType:    webrtc.MimeTypeH264,
+				ClockRate:   90000,
+				SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+			},
+			"video", "welink-h264-only",
+		)
+		if err != nil {
+			t.Errorf("server video track: %v", err)
+			return
+		}
+		if _, err := pc.AddTransceiverFromTrack(videoTrack, webrtc.RTPTransceiverInit{
+			Direction: webrtc.RTPTransceiverDirectionSendonly,
+		}); err != nil {
+			t.Errorf("server AddTransceiverFromTrack video: %v", err)
+			return
+		}
+
+		audioTrack, err := webrtc.NewTrackLocalStaticSample(
+			webrtc.RTPCodecCapability{
+				MimeType:  webrtc.MimeTypeOpus,
+				ClockRate: 48000,
+				Channels:  2,
+			},
+			"audio", "welink-h264-only",
+		)
+		if err != nil {
+			t.Errorf("server audio track: %v", err)
+			return
+		}
+		if _, err := pc.AddTransceiverFromTrack(audioTrack, webrtc.RTPTransceiverInit{
+			Direction: webrtc.RTPTransceiverDirectionSendonly,
+		}); err != nil {
+			t.Errorf("server AddTransceiverFromTrack audio: %v", err)
+			return
+		}
+
+		pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+			if dc.Label() != "welink" {
+				return
+			}
+			dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+				if msg.IsString && string(msg.Data) == "READY" {
+					mu.Lock()
+					first := !gotReady
+					gotReady = true
+					mu.Unlock()
+					if first {
+						_ = dc.Send((&SimpleCmd{Cmd: "protoVersion", Arg: "2"}).Marshal())
+					}
+					return
+				}
+				cmd, err := UnmarshalSimpleCmd(msg.Data)
+				if err != nil {
+					return
+				}
+				if cmd.Cmd == "ChannelType" {
+					mu.Lock()
+					gotChannelType = true
+					mu.Unlock()
+					select {
+					case handshakeDone <- struct{}{}:
+					default:
+					}
+				}
+			})
+		})
+
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var m map[string]any
+			if err := json.Unmarshal(raw, &m); err != nil {
+				continue
+			}
+			if _, ok := m["gsUrl"]; ok {
+				_ = conn.WriteJSON(map[string]any{"code": 0, "message": "connected to gs"})
+				continue
+			}
+			if m["type"] == "offer" {
+				sdpStr, _ := m["sdp"].(string)
+				mu.Lock()
+				gotOfferSDP = sdpStr
+				mu.Unlock()
+
+				if err := pc.SetRemoteDescription(webrtc.SessionDescription{
+					Type: webrtc.SDPTypeOffer,
+					SDP:  sdpStr,
+				}); err != nil {
+					t.Errorf("server SetRemoteDescription: %v", err)
+					return
+				}
+				ans, err := pc.CreateAnswer(nil)
+				if err != nil {
+					t.Errorf("server CreateAnswer: %v", err)
+					return
+				}
+				gatherDone := webrtc.GatheringCompletePromise(pc)
+				if err := pc.SetLocalDescription(ans); err != nil {
+					t.Errorf("server SetLocalDescription: %v", err)
+					return
+				}
+				<-gatherDone
+
+				ansSDP := pc.LocalDescription().SDP
+				mu.Lock()
+				gotAnswerSDP = ansSDP
+				mu.Unlock()
+
+				_ = conn.WriteJSON(map[string]any{
+					"code": 0,
+					"answer": map[string]any{
+						"type": "answer",
+						"sdp":  ansSDP,
+					},
+				})
+			}
+		}
+	}))
+	defer func() {
+		mu.Lock()
+		pc := serverPC
+		mu.Unlock()
+		if pc != nil {
+			_ = pc.Close()
+		}
+		srv.Close()
+	}()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws-proxy"
+	sess, err := NewSession("wl-h264-only", session.CreateRequest{
+		GameID:      "oknte",
+		Protocol:    "welink",
+		Width:       1920,
+		Height:      1080,
+		EnableAudio: true,
+		WeLink: &session.WeLinkConfig{
+			WSURL:   wsURL,
+			GSURL:   "ws://127.0.0.1:49999",
+			SDPInfo: json.RawMessage(`"{}"`),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+
+	evCh, unsub := sess.SubscribeEvents()
+	defer unsub()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := sess.Start(ctx); err != nil {
+		t.Fatalf("sess.Start: %v", err)
+	}
+
+	// Wait for proto_ready event proving SetRemoteDescription succeeded, DataChannel opened,
+	// and protoVersion handshake completed.
+	gotProtoReady := false
+	for !gotProtoReady {
+		select {
+		case ev := <-evCh:
+			if ev.Type == "proto_ready" && ev.Payload == "2" {
+				gotProtoReady = true
+			}
+		case <-ctx.Done():
+			st := sess.Status()
+			t.Fatalf("timed out waiting for proto_ready (state=%s lastError=%q)", st.State, st.LastError)
+		}
+	}
+
+	select {
+	case <-handshakeDone:
+	case <-ctx.Done():
+		st := sess.Status()
+		t.Fatalf("timed out waiting for server ChannelType after protoVersion (state=%s lastError=%q)", st.State, st.LastError)
+	}
+
+	st := sess.Status()
+	if st.LastError != "" {
+		t.Fatalf("unexpected session LastError: %q", st.LastError)
+	}
+	if !sess.dcOpen.Load() {
+		t.Fatal("expected DataChannel to be open")
+	}
+
+	mu.Lock()
+	offerSDP := gotOfferSDP
+	answerSDP := gotAnswerSDP
+	readyOK := gotReady
+	chTypeOK := gotChannelType
+	mu.Unlock()
+
+	if !readyOK || !chTypeOK {
+		t.Fatalf("expected READY and ChannelType handshake, got ready=%v channelType=%v", readyOK, chTypeOK)
+	}
+	if strings.Count(offerSDP, "a=recvonly") != 2 {
+		t.Fatalf("client offer should have recvonly on video and audio transceivers:\n%s", offerSDP)
+	}
+	if appIdx := strings.Index(offerSDP, "m=application"); appIdx > 0 && strings.Contains(offerSDP[:appIdx], "a=sendrecv") {
+		t.Fatalf("client offer media sections should not use sendrecv:\n%s", offerSDP)
+	}
+	for _, forbidden := range []string{"VP8/90000", "VP9/90000", "AV1/90000", "H265/90000", "G722/", "PCMU/", "PCMA/"} {
+		if strings.Contains(offerSDP, forbidden) {
+			t.Fatalf("client offer must NOT advertise unsupported codec %q:\n%s", forbidden, offerSDP)
+		}
+	}
+	var sawOfferH264, sawOfferRTX, sawOfferOpus bool
+	var curSection string
+	for _, rawLine := range strings.Split(strings.ReplaceAll(offerSDP, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "m=") {
+			curSection = strings.Fields(line)[0]
+			continue
+		}
+		if !strings.HasPrefix(line, "a=rtpmap:") {
+			continue
+		}
+		parts := strings.SplitN(strings.TrimPrefix(line, "a=rtpmap:"), " ", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		codec := strings.ToLower(parts[1])
+		switch curSection {
+		case "m=video":
+			switch codec {
+			case "h264/90000":
+				sawOfferH264 = true
+			case "rtx/90000":
+				sawOfferRTX = true
+			default:
+				t.Fatalf("client offer advertised unexpected video codec %q:\n%s", parts[1], offerSDP)
+			}
+		case "m=audio":
+			if codec == "opus/48000/2" {
+				sawOfferOpus = true
+			} else {
+				t.Fatalf("client offer advertised unexpected audio codec %q:\n%s", parts[1], offerSDP)
+			}
+		}
+	}
+	if !sawOfferH264 || !sawOfferRTX || !sawOfferOpus {
+		t.Fatalf("client offer missing required codecs (h264=%v rtx=%v opus=%v):\n%s", sawOfferH264, sawOfferRTX, sawOfferOpus, offerSDP)
+	}
+	if strings.Contains(answerSDP, "VP8") {
+		t.Fatalf("mock WeLink answer must not include VP8:\n%s", answerSDP)
+	}
+	if !strings.Contains(answerSDP, "H264/90000") || !strings.Contains(answerSDP, "a=sendonly") {
+		t.Fatalf("mock WeLink answer must be H264-only sendonly:\n%s", answerSDP)
+	}
+}
+
 func TestWeLink_ServerExitCommandNames(t *testing.T) {
 	for _, exitCmd := range []string{"GameExit", "GameExitV2", "Offline", "OfflineV2", "踢下线"} {
 		t.Run(exitCmd, func(t *testing.T) {

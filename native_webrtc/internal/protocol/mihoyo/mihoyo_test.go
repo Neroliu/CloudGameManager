@@ -911,3 +911,329 @@ func TestMiHoYo_RealPionWebRTCLoopback(t *testing.T) {
 		t.Fatalf("StopGameReq mismatch: %+v wireLen=%d wantLen=%d", gotStopReq, gotStopWireLen, wantStopLen)
 	}
 }
+
+func TestMiHoYoSession_MultiCodecOfferSelectsH264OpusOnly(t *testing.T) {
+	// Regression test: when a miHoYo server offers multiple codecs with VP8/H265/PCMU
+	// listed BEFORE H264/Opus, the client's SDP answer MUST select ONLY H.264 (+RTX)
+	// and Opus (never VP8/VP9/AV1/H265/PCMU/PCMA/G722), and the WebRTC handshake
+	// must complete cleanly.
+	var (
+		mu           sync.Mutex
+		serverPC     *webrtc.PeerConnection
+		gotOfferSDP  string
+		gotAnswerSDP string
+		answerDoneCh = make(chan struct{}, 1)
+	)
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	sigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		var writeMu sync.Mutex
+		sendWS := func(msgType uint32, payload []byte) {
+			writeMu.Lock()
+			_ = conn.WriteMessage(websocket.BinaryMessage, MarshalWSFrame(msgType, payload))
+			writeMu.Unlock()
+		}
+
+		// Configure mock server with PCMU/PCMA/G722 ahead of Opus and VP8/H265 ahead of H264/VP9/AV1.
+		me := &webrtc.MediaEngine{}
+		for _, ac := range []webrtc.RTPCodecParameters{
+			{
+				RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypePCMU, ClockRate: 8000},
+				PayloadType:        0,
+			},
+			{
+				RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypePCMA, ClockRate: 8000},
+				PayloadType:        8,
+			},
+			{
+				RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeG722, ClockRate: 8000},
+				PayloadType:        9,
+			},
+			{
+				RTPCodecCapability: webrtc.RTPCodecCapability{
+					MimeType:    webrtc.MimeTypeOpus,
+					ClockRate:   48000,
+					Channels:    2,
+					SDPFmtpLine: "minptime=10;useinbandfec=1",
+				},
+				PayloadType: 111,
+			},
+		} {
+			if err := me.RegisterCodec(ac, webrtc.RTPCodecTypeAudio); err != nil {
+				t.Errorf("server register audio codec %s: %v", ac.MimeType, err)
+				return
+			}
+		}
+
+		videoRTCPFeedback := []webrtc.RTCPFeedback{
+			{Type: "goog-remb"},
+			{Type: "ccm", Parameter: "fir"},
+			{Type: "nack"},
+			{Type: "nack", Parameter: "pli"},
+		}
+		for _, vc := range []webrtc.RTPCodecParameters{
+			{
+				RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000, RTCPFeedback: videoRTCPFeedback},
+				PayloadType:        96,
+			},
+			{
+				RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=96"},
+				PayloadType:        97,
+			},
+			{
+				RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH265, ClockRate: 90000, RTCPFeedback: videoRTCPFeedback},
+				PayloadType:        116,
+			},
+			{
+				RTPCodecCapability: webrtc.RTPCodecCapability{
+					MimeType:     webrtc.MimeTypeH264,
+					ClockRate:    90000,
+					SDPFmtpLine:  "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+					RTCPFeedback: videoRTCPFeedback,
+				},
+				PayloadType: 106,
+			},
+			{
+				RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: "apt=106"},
+				PayloadType:        107,
+			},
+			{
+				RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP9, ClockRate: 90000, SDPFmtpLine: "profile-id=0", RTCPFeedback: videoRTCPFeedback},
+				PayloadType:        98,
+			},
+			{
+				RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeAV1, ClockRate: 90000, RTCPFeedback: videoRTCPFeedback},
+				PayloadType:        45,
+			},
+		} {
+			if err := me.RegisterCodec(vc, webrtc.RTPCodecTypeVideo); err != nil {
+				t.Errorf("server register video codec %s: %v", vc.MimeType, err)
+				return
+			}
+		}
+
+		api := webrtc.NewAPI(webrtc.WithMediaEngine(me))
+		pc, err := api.NewPeerConnection(webrtc.Configuration{})
+		if err != nil {
+			t.Errorf("server NewPeerConnection: %v", err)
+			return
+		}
+		mu.Lock()
+		serverPC = pc
+		mu.Unlock()
+
+		videoTrack, err := webrtc.NewTrackLocalStaticSample(
+			webrtc.RTPCodecCapability{
+				MimeType:    webrtc.MimeTypeH264,
+				ClockRate:   90000,
+				SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+			},
+			"video", "mihoyo-multi-codec",
+		)
+		if err != nil {
+			t.Errorf("server video track: %v", err)
+			return
+		}
+		if _, err := pc.AddTransceiverFromTrack(videoTrack, webrtc.RTPTransceiverInit{
+			Direction: webrtc.RTPTransceiverDirectionSendonly,
+		}); err != nil {
+			t.Errorf("server AddTransceiverFromTrack video: %v", err)
+			return
+		}
+		audioTrack, err := webrtc.NewTrackLocalStaticSample(
+			webrtc.RTPCodecCapability{
+				MimeType:  webrtc.MimeTypeOpus,
+				ClockRate: 48000,
+				Channels:  2,
+			},
+			"audio", "mihoyo-multi-codec",
+		)
+		if err != nil {
+			t.Errorf("server audio track: %v", err)
+			return
+		}
+		if _, err := pc.AddTransceiverFromTrack(audioTrack, webrtc.RTPTransceiverInit{
+			Direction: webrtc.RTPTransceiverDirectionSendonly,
+		}); err != nil {
+			t.Errorf("server AddTransceiverFromTrack audio: %v", err)
+			return
+		}
+		ordered := true
+		if _, err := pc.CreateDataChannel("input", &webrtc.DataChannelInit{Ordered: &ordered}); err != nil {
+			t.Errorf("server CreateDataChannel: %v", err)
+			return
+		}
+
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			msgType, payload, err := UnmarshalWSFrame(raw)
+			if err != nil {
+				continue
+			}
+
+			switch msgType {
+			case WSTypeProxy:
+				pkt, err := UnmarshalPacket(payload)
+				if err == nil && pkt.CmdID == CmdStartGameReq {
+					rsp := &StartGameRsp{Retcode: 0, GameAppID: 4}
+					sendWS(WSTypeProxy, (&Packet{CmdID: CmdStartGameRsp, Msg: rsp.Marshal()}).Marshal())
+				}
+
+			case WSTypeHandshake:
+				sendWS(WSTypeHandshake, []byte(`{"session_id":12345}`))
+				offer, err := pc.CreateOffer(nil)
+				if err != nil {
+					t.Errorf("server CreateOffer: %v", err)
+					return
+				}
+				gatherDone := webrtc.GatheringCompletePromise(pc)
+				if err := pc.SetLocalDescription(offer); err != nil {
+					t.Errorf("server SetLocalDescription: %v", err)
+					return
+				}
+				<-gatherDone
+				offerSDP := pc.LocalDescription().SDP
+				mu.Lock()
+				gotOfferSDP = offerSDP
+				mu.Unlock()
+				offerJSON, _ := json.Marshal(map[string]any{
+					"type": "offer",
+					"sdp":  offerSDP,
+				})
+				sendWS(WSTypeWebRTC, offerJSON)
+
+			case WSTypeWebRTC:
+				var m map[string]any
+				if json.Unmarshal(payload, &m) == nil && m["type"] == "answer" {
+					sdpStr, _ := m["sdp"].(string)
+					if err := pc.SetRemoteDescription(webrtc.SessionDescription{
+						Type: webrtc.SDPTypeAnswer,
+						SDP:  sdpStr,
+					}); err != nil {
+						t.Errorf("server SetRemoteDescription(answer): %v", err)
+						return
+					}
+					mu.Lock()
+					gotAnswerSDP = sdpStr
+					mu.Unlock()
+					select {
+					case answerDoneCh <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}
+	}))
+	defer func() {
+		mu.Lock()
+		pc := serverPC
+		mu.Unlock()
+		if pc != nil {
+			_ = pc.Close()
+		}
+		sigSrv.Close()
+	}()
+
+	wsURL := "ws" + strings.TrimPrefix(sigSrv.URL, "http")
+	sess, err := NewSession("mhy-h264-opus-only", session.CreateRequest{
+		GameID:      "bgi",
+		Protocol:    "mihoyo",
+		Width:       1920,
+		Height:      1080,
+		EnableAudio: true,
+		MiHoYo: &session.MiHoYoConfig{
+			WSURL:     wsURL,
+			GameToken: "mhy-tok",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := sess.Start(ctx); err != nil {
+		t.Fatalf("sess.Start: %v", err)
+	}
+
+	select {
+	case <-answerDoneCh:
+	case <-ctx.Done():
+		st := sess.Status()
+		t.Fatalf("timed out waiting for miHoYo SDP answer (state=%s lastError=%q)", st.State, st.LastError)
+	}
+
+	if st := sess.Status(); st.LastError != "" {
+		t.Fatalf("unexpected session LastError: %q", st.LastError)
+	}
+
+	mu.Lock()
+	offerSDP := gotOfferSDP
+	answerSDP := gotAnswerSDP
+	mu.Unlock()
+
+	// Confirm the mock server actually offered the forbidden codecs alongside H.264 + Opus.
+	for _, expectedInOffer := range []string{"VP8/90000", "H265/90000", "H264/90000", "PCMU/8000", "opus/48000/2"} {
+		if !strings.Contains(offerSDP, expectedInOffer) {
+			t.Fatalf("mock server offer missing expected codec %q:\n%s", expectedInOffer, offerSDP)
+		}
+	}
+
+	// Confirm the client answer rejected EVERY unsupported codec and selected ONLY H.264 (+RTX) + Opus.
+	for _, forbidden := range []string{"VP8/90000", "VP9/90000", "AV1/90000", "H265/90000", "G722/", "PCMU/", "PCMA/"} {
+		if strings.Contains(answerSDP, forbidden) {
+			t.Fatalf("miHoYo client answer must NOT select unsupported codec %q:\n%s", forbidden, answerSDP)
+		}
+	}
+
+	var sawAnswerH264, sawAnswerOpus bool
+	var curSection string
+	for _, rawLine := range strings.Split(strings.ReplaceAll(answerSDP, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "m=") {
+			curSection = strings.Fields(line)[0]
+			continue
+		}
+		if !strings.HasPrefix(line, "a=rtpmap:") {
+			continue
+		}
+		parts := strings.SplitN(strings.TrimPrefix(line, "a=rtpmap:"), " ", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		codec := strings.ToLower(parts[1])
+		switch curSection {
+		case "m=video":
+			switch codec {
+			case "h264/90000":
+				sawAnswerH264 = true
+			case "rtx/90000":
+				// RTX paired with H264 is allowed.
+			default:
+				t.Fatalf("miHoYo client answer selected unexpected video codec %q:\n%s", parts[1], answerSDP)
+			}
+		case "m=audio":
+			if codec == "opus/48000/2" {
+				sawAnswerOpus = true
+			} else {
+				t.Fatalf("miHoYo client answer selected unexpected audio codec %q:\n%s", parts[1], answerSDP)
+			}
+		}
+	}
+	if !sawAnswerH264 || !sawAnswerOpus {
+		t.Fatalf("miHoYo client answer missing required codecs (h264=%v opus=%v):\n%s", sawAnswerH264, sawAnswerOpus, answerSDP)
+	}
+	if !strings.Contains(answerSDP, "stereo=1") {
+		t.Fatalf("miHoYo client answer missing stereo=1 on Opus fmtp:\n%s", answerSDP)
+	}
+}

@@ -5,11 +5,13 @@ import (
 	"context"
 	"image/jpeg"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
+	"github.com/pion/webrtc/v4"
 )
 
 func absInt(x int) int {
@@ -249,5 +251,59 @@ func TestAudioDecoder_Opus_StereoToMono_AndLazyGating(t *testing.T) {
 	}
 	if dec.DecodedCount() != before {
 		t.Fatalf("DecodedCount changed after unsubscribe (%d -> %d)", before, dec.DecodedCount())
+	}
+}
+
+func TestRegisterSupportedCodecs_H264OpusOnly(t *testing.T) {
+	if err := RegisterSupportedCodecs(nil); err == nil {
+		t.Fatal("expected error for nil MediaEngine")
+	}
+
+	me := &webrtc.MediaEngine{}
+	if err := RegisterSupportedCodecs(me); err != nil {
+		t.Fatalf("RegisterSupportedCodecs: %v", err)
+	}
+	api := webrtc.NewAPI(webrtc.WithMediaEngine(me))
+	pc, err := api.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatalf("NewPeerConnection: %v", err)
+	}
+	defer pc.Close()
+
+	if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{
+		Direction: webrtc.RTPTransceiverDirectionRecvonly,
+	}); err != nil {
+		t.Fatalf("AddTransceiverFromKind video: %v", err)
+	}
+	if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{
+		Direction: webrtc.RTPTransceiverDirectionRecvonly,
+	}); err != nil {
+		t.Fatalf("AddTransceiverFromKind audio: %v", err)
+	}
+
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatalf("CreateOffer: %v", err)
+	}
+
+	for _, forbidden := range []string{"VP8/90000", "VP9/90000", "AV1/90000", "H265/90000", "G722/", "PCMU/", "PCMA/"} {
+		if strings.Contains(offer.SDP, forbidden) {
+			t.Fatalf("SDP unexpectedly advertises %q:\n%s", forbidden, offer.SDP)
+		}
+	}
+	for _, wantFmtp := range []string{
+		"a=fmtp:111 minptime=10;useinbandfec=1",
+		"level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+		"level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f",
+		"level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+		"level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f",
+		"level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f",
+		"level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=4d001f",
+		"level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f",
+		"level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=64001f",
+	} {
+		if !strings.Contains(offer.SDP, wantFmtp) {
+			t.Fatalf("SDP missing expected fmtp %q:\n%s", wantFmtp, offer.SDP)
+		}
 	}
 }

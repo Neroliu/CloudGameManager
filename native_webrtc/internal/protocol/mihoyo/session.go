@@ -139,8 +139,9 @@ func (s *Session) Start(ctx context.Context) error {
 		return errors.New("mihoyo: ws_url is required")
 	}
 
+	// Configure pion MediaEngine with ONLY the codecs cgm-webrtc can decode (H.264 + Opus).
 	me := &webrtc.MediaEngine{}
-	if err := me.RegisterDefaultCodecs(); err != nil {
+	if err := media.RegisterSupportedCodecs(me); err != nil {
 		return fmt.Errorf("mihoyo: register codecs: %w", err)
 	}
 	api := webrtc.NewAPI(webrtc.WithMediaEngine(me))

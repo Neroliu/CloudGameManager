@@ -420,9 +420,9 @@ func (s *Session) Start(ctx context.Context) error {
 	s.resolvedPort = port
 	s.mu.Unlock()
 
-	// Configure pion MediaEngine with H.264 + Opus.
+	// Configure pion MediaEngine with ONLY the codecs cgm-webrtc can decode (H.264 + Opus).
 	me := &webrtc.MediaEngine{}
-	if err := me.RegisterDefaultCodecs(); err != nil {
+	if err := media.RegisterSupportedCodecs(me); err != nil {
 		return fmt.Errorf("welink: register codecs: %w", err)
 	}
 	api := webrtc.NewAPI(webrtc.WithMediaEngine(me))
@@ -432,13 +432,13 @@ func (s *Session) Start(ctx context.Context) error {
 	}
 
 	if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{
-		Direction: webrtc.RTPTransceiverDirectionSendrecv,
+		Direction: webrtc.RTPTransceiverDirectionRecvonly,
 	}); err != nil {
 		_ = pc.Close()
 		return fmt.Errorf("welink: add video transceiver: %w", err)
 	}
 	if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{
-		Direction: webrtc.RTPTransceiverDirectionSendrecv,
+		Direction: webrtc.RTPTransceiverDirectionRecvonly,
 	}); err != nil {
 		_ = pc.Close()
 		return fmt.Errorf("welink: add audio transceiver: %w", err)
