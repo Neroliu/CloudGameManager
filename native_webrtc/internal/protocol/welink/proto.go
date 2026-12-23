@@ -1,7 +1,6 @@
 package welink
 
 import (
-	"encoding/base64"
 	"fmt"
 	"strconv"
 	"strings"
@@ -388,13 +387,15 @@ func NewSendDataToGameWithKeyCmd(data []byte, key string, idx int) SimpleCmd {
 	}
 }
 
-// NewPackedDataCmd builds SimpleCmd{Cmd: "PackedData", Arg: sdpInfoJSON, Data: btoa(encodeURI(packedData))}.
+// NewPackedDataCmd builds SimpleCmd{Cmd: "PackedData", Arg: sdpInfoJSON, Data: []byte(EncodeURI(packedData))}.
+// Live WelinkCloudGame JS passes btoa(encodeURI(packedData)) to jspb setData() for protobuf bytes field 3,
+// and jspb BinaryWriter.writeBytes Base64-decodes string inputs back into raw bytes. Thus btoa() and writeBytes
+// cancel out, and the actual protobuf wire bytes in field 3 are raw []byte(EncodeURI(packedData)).
 func NewPackedDataCmd(sdpInfoJSON string, packedData string) SimpleCmd {
-	encoded := base64.StdEncoding.EncodeToString([]byte(EncodeURI(packedData)))
 	return SimpleCmd{
 		Cmd:  "PackedData",
 		Arg:  sdpInfoJSON,
-		Data: []byte(encoded),
+		Data: []byte(EncodeURI(packedData)),
 	}
 }
 

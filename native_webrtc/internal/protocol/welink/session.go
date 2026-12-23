@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -210,6 +211,17 @@ func normalizeOrigin(raw string) string {
 		return u.Scheme + "://" + u.Host
 	}
 	return strings.TrimRight(o, "/")
+}
+
+func redactURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return raw
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
 }
 
 func queryISPType(ctx context.Context, ispURL string, tenantKey string, origin string) string {
@@ -472,6 +484,7 @@ func (s *Session) Start(ctx context.Context) error {
 	s.mu.Lock()
 	s.ws = wsConn
 	s.mu.Unlock()
+	log.Printf("[welink:%s] ws connected url=%s gs_url=%s", s.id, redactURL(wsURL), redactURL(gsURL))
 
 	// Step 1: ws-proxy handshake — send ONLY {"gsUrl": ...} (include auth/verify only when legacy isOldGS is true),
 	// and WAIT for the proxy's {"code": 0, ...} connected reply before sending the SDP offer.
@@ -495,6 +508,7 @@ func (s *Session) Start(ctx context.Context) error {
 			_ = s.Close()
 			return err
 		}
+		log.Printf("[welink:%s] ws-proxy connected gs_url=%s", s.id, redactURL(gsURL))
 	} else if s.cfg.IsOldGS && (s.cfg.Auth != "" || s.cfg.Verify != "") {
 		initMsg := map[string]any{}
 		if s.cfg.Auth != "" {
@@ -605,6 +619,7 @@ func waitWSProxyConnected(ctx context.Context, wsConn *websocket.Conn) error {
 
 func (s *Session) wirePeerCallbacks(pc *webrtc.PeerConnection, dc *webrtc.DataChannel) {
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
+		log.Printf("[welink:%s] pc state=%s", s.id, st.String())
 		switch st {
 		case webrtc.PeerConnectionStateConnected:
 			s.mu.Lock()
@@ -620,6 +635,9 @@ func (s *Session) wirePeerCallbacks(pc *webrtc.PeerConnection, dc *webrtc.DataCh
 	})
 
 	pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		codec := track.Codec()
+		log.Printf("[welink:%s] onTrack kind=%s mime=%s pt=%d ssrc=%d",
+			s.id, track.Kind().String(), codec.MimeType, track.PayloadType(), track.SSRC())
 		switch track.Kind() {
 		case webrtc.RTPCodecTypeVideo:
 			s.wg.Add(1)
@@ -649,6 +667,7 @@ func (s *Session) wirePeerCallbacks(pc *webrtc.PeerConnection, dc *webrtc.DataCh
 		if inDC == nil {
 			return
 		}
+		log.Printf("[welink:%s] pc.OnDataChannel label=%q", s.id, inDC.Label())
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
@@ -670,6 +689,7 @@ func (s *Session) wirePeerCallbacks(pc *webrtc.PeerConnection, dc *webrtc.DataCh
 	})
 
 	dc.OnOpen(func() {
+		log.Printf("[welink:%s] dc.OnOpen label=%q", s.id, dc.Label())
 		s.dcOpen.Store(true)
 		s.wg.Add(1)
 		go s.readyLoop(dc)
@@ -747,9 +767,11 @@ func (s *Session) signalingLoop(wsConn *websocket.Conn, pc *webrtc.PeerConnectio
 				Type: webrtc.SDPTypeAnswer,
 				SDP:  answerSDP,
 			}); err != nil {
+				log.Printf("[welink:%s] sdp answer SetRemoteDescription error: %v", s.id, err)
 				s.setError(fmt.Sprintf("SetRemoteDescription: %v", err))
 				return
 			}
+			log.Printf("[welink:%s] sdp answer applied (rewrote_candidates=%v)", s.id, gsIP != "" && port > 0)
 			continue
 		}
 
@@ -790,13 +812,27 @@ func (s *Session) readVideoTrack(pc *webrtc.PeerConnection, track *webrtc.TrackR
 	}()
 	defer close(pliDone)
 
+	firstFrameLogged := false
+	decodeErrCount := 0
 	for {
 		pkt, _, err := track.ReadRTP()
 		if err != nil {
 			return
 		}
 		n, err := s.videoDec.ProcessRTP(pkt)
-		if err == nil && n > 0 {
+		if err != nil {
+			if decodeErrCount < 3 {
+				decodeErrCount++
+				log.Printf("[welink:%s] video decode error (%d/3): %v", s.id, decodeErrCount, err)
+			}
+			continue
+		}
+		if n > 0 {
+			if !firstFrameLogged {
+				firstFrameLogged = true
+				fw, fh, _, cs, _ := s.frames.Stats()
+				log.Printf("[welink:%s] first video frame decoded %dx%d color_space=%s", s.id, fw, fh, cs)
+			}
 			s.mu.Lock()
 			if s.state == session.StateConnecting {
 				s.state = session.StateStreaming
@@ -892,8 +928,13 @@ func (s *Session) handleDataChannelMessage(inDC *webrtc.DataChannel, msg webrtc.
 				chType := NewChannelTypeCmd()
 				_ = sendDC.Send(chType.Marshal())
 
-				packed := NewPackedDataCmd(s.BuildClientSDPInfo(), s.cfg.PackedData)
+				sdpInfo := s.BuildClientSDPInfo()
+				packed := NewPackedDataCmd(sdpInfo, s.cfg.PackedData)
 				_ = sendDC.Send(packed.Marshal())
+				log.Printf("[welink:%s] protoVersion=%q received -> sent LocalIm + ChannelType + PackedData (packed_len=%d sdp_len=%d)",
+					s.id, cmd.Arg, len(packed.Data), len(sdpInfo))
+			} else {
+				log.Printf("[welink:%s] protoVersion=%q received but send DC not open", s.id, cmd.Arg)
 			}
 			s.startHeartbeatLoops()
 			s.events.Publish(session.Event{Type: "proto_ready", Payload: cmd.Arg})
@@ -958,6 +999,7 @@ func (s *Session) handleDataChannelMessage(inDC *webrtc.DataChannel, msg webrtc.
 		if reason == "" {
 			reason = cmd.Cmd
 		}
+		log.Printf("[welink:%s] server exit cmd=%q reason=%q", s.id, cmd.Cmd, reason)
 		s.markEnded(reason)
 		s.events.Publish(session.Event{Type: "session_ended", Reason: reason, Payload: reason})
 	}
@@ -968,8 +1010,12 @@ func (s *Session) handleUnkeyedGameData(raw []byte) {
 	if s.oneSDK != nil {
 		reply, handled, dec, err := s.oneSDK.HandleGameData(raw)
 		decoded = dec
-		if err == nil && handled && len(reply) > 0 {
-			_ = s.sendDataToGameReliable(reply)
+		if err == nil && handled {
+			rpcType, _ := dec["type"].(string)
+			log.Printf("[welink:%s] OneSDK RPC handled type=%q reply_len=%d", s.id, rpcType, len(reply))
+			if len(reply) > 0 {
+				_ = s.sendDataToGameReliable(reply)
+			}
 		}
 	}
 	s.events.Publish(session.Event{

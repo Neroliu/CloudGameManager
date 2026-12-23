@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"sort"
@@ -168,6 +169,7 @@ func (s *Session) Start(ctx context.Context) error {
 	s.mu.Lock()
 	s.ws = wsConn
 	s.mu.Unlock()
+	log.Printf("[mihoyo:%s] ws connected url=%s", s.id, redactURL(wsURL))
 
 	// Step 1: Send type=2 StartGameReq (CmdId=20001) FIRST (matching live cg-sdk onRtcSignalingConnected).
 	sdkVersion := strings.TrimSpace(s.cfg.SDKVersion)
@@ -253,6 +255,7 @@ func (s *Session) writeWSText(text string) error {
 
 func (s *Session) wirePeerCallbacks(pc *webrtc.PeerConnection) {
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
+		log.Printf("[mihoyo:%s] pc state=%s", s.id, st.String())
 		switch st {
 		case webrtc.PeerConnectionStateConnected:
 			s.mu.Lock()
@@ -268,6 +271,9 @@ func (s *Session) wirePeerCallbacks(pc *webrtc.PeerConnection) {
 	})
 
 	pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		codec := track.Codec()
+		log.Printf("[mihoyo:%s] onTrack kind=%s mime=%s pt=%d ssrc=%d",
+			s.id, track.Kind().String(), codec.MimeType, track.PayloadType(), track.SSRC())
 		switch track.Kind() {
 		case webrtc.RTPCodecTypeVideo:
 			s.wg.Add(1)
@@ -475,6 +481,7 @@ func (s *Session) handleWebRTCSignaling(pc *webrtc.PeerConnection, payload []byt
 			Type: webrtc.SDPTypeOffer,
 			SDP:  sdpStr,
 		}); err != nil {
+			log.Printf("[mihoyo:%s] sdp offer SetRemoteDescription error: %v", s.id, err)
 			s.setError(fmt.Sprintf("SetRemoteDescription(offer): %v", err))
 			return
 		}
@@ -502,7 +509,11 @@ func (s *Session) handleWebRTCSignaling(pc *webrtc.PeerConnection, payload []byt
 			"type": "answer",
 			"sdp":  MungeAnswerSDP(local.SDP),
 		})
-		_ = s.writeWSFrame(WSTypeWebRTC, ansBytes)
+		if err := s.writeWSFrame(WSTypeWebRTC, ansBytes); err != nil {
+			log.Printf("[mihoyo:%s] send sdp answer error: %v", s.id, err)
+			return
+		}
+		log.Printf("[mihoyo:%s] sdp offer applied & answer sent", s.id)
 		return
 	}
 
@@ -582,6 +593,8 @@ func (s *Session) handleProxyPacket(pkt Packet) {
 		s.startRspReceived = true
 		s.webControlChannelType = rsp.WebControlChannelType()
 		s.mu.Unlock()
+		log.Printf("[mihoyo:%s] StartGameRsp retcode=%d game_app_id=%d gcc_type=%d",
+			s.id, rsp.Retcode, rsp.GameAppID, rsp.WebControlChannelType())
 
 		if rsp.Retcode != 0 {
 			errMsg := fmt.Errorf("StartGameRsp retcode=%d game_app_id=%d", rsp.Retcode, rsp.GameAppID)
@@ -645,8 +658,11 @@ func (s *Session) handleProxyPacket(pkt Packet) {
 				if len(plain) > 0 {
 					dataStr = string(plain)
 				}
-				if err == nil && handled && len(replyEnc) > 0 {
-					_ = s.sendRMQData("SDK", replyEnc)
+				if err == nil && handled {
+					log.Printf("[mihoyo:%s] SDK RPC handled method=%q reply_len=%d", s.id, method, len(replyEnc))
+					if len(replyEnc) > 0 {
+						_ = s.sendRMQData("SDK", replyEnc)
+					}
 				}
 			}
 			s.events.Publish(session.Event{
@@ -842,6 +858,7 @@ func (s *Session) dialControlChannel(sessionIDStr string, sessionIDNum uint32) {
 						s.ctlLastPong = time.Now()
 					}
 					s.mu.Unlock()
+					log.Printf("[mihoyo:%s] GameControlChannel KCP handshake complete session_id=%d", s.id, ackSID)
 
 					if !pingStarted {
 						pingStarted = true
@@ -969,13 +986,27 @@ func (s *Session) readVideoTrack(pc *webrtc.PeerConnection, track *webrtc.TrackR
 	}()
 	defer close(pliDone)
 
+	firstFrameLogged := false
+	decodeErrCount := 0
 	for {
 		pkt, _, err := track.ReadRTP()
 		if err != nil {
 			return
 		}
 		n, err := s.videoDec.ProcessRTP(pkt)
-		if err == nil && n > 0 {
+		if err != nil {
+			if decodeErrCount < 3 {
+				decodeErrCount++
+				log.Printf("[mihoyo:%s] video decode error (%d/3): %v", s.id, decodeErrCount, err)
+			}
+			continue
+		}
+		if n > 0 {
+			if !firstFrameLogged {
+				firstFrameLogged = true
+				fw, fh, _, cs, _ := s.frames.Stats()
+				log.Printf("[mihoyo:%s] first video frame decoded %dx%d color_space=%s", s.id, fw, fh, cs)
+			}
 			s.mu.Lock()
 			if s.state == session.StateConnecting {
 				s.state = session.StateStreaming
@@ -1326,6 +1357,17 @@ func clampFloat(v, lo, hi float64) float64 {
 		return hi
 	}
 	return v
+}
+
+func redactURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return raw
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
 }
 
 func holdDuration(holdMs int, defaultMs int) time.Duration {

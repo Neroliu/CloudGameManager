@@ -104,14 +104,25 @@ func TestSimpleCmdAndInputOPDataRoundTrip(t *testing.T) {
 		t.Fatalf("len(Ops) = %d, want 3", len(gotOps.Ops))
 	}
 
-	// Verify PackedData encodeURI + base64 encoding.
-	packed := NewPackedDataCmd(`{"width":1920}`, "a=1&b=测试 space")
-	decB64, err := base64.StdEncoding.DecodeString(string(packed.Data))
+	// Verify PackedData writes raw []byte(EncodeURI(packedData)) in protobuf field 3 (NOT Base64 ASCII!).
+	rawPacked := "a=1&b=测试 space"
+	wantURI := EncodeURI(rawPacked)
+	packed := NewPackedDataCmd(`{"width":1920}`, rawPacked)
+	gotPacked, err := UnmarshalSimpleCmd(packed.Marshal())
 	if err != nil {
-		t.Fatalf("base64 decode packed data: %v", err)
+		t.Fatalf("UnmarshalSimpleCmd(PackedData): %v", err)
 	}
-	if !strings.Contains(string(decB64), "%20") || !strings.Contains(string(decB64), "a=1&b=") {
-		t.Fatalf("unexpected encoded packed data: %q", string(decB64))
+	if gotPacked.Cmd != "PackedData" || gotPacked.Arg != `{"width":1920}` {
+		t.Fatalf("PackedData header mismatch: %+v", gotPacked)
+	}
+	if !bytes.Equal(gotPacked.Data, []byte(wantURI)) {
+		t.Fatalf("PackedData field 3 = %q, want raw EncodeURI bytes %q", string(gotPacked.Data), wantURI)
+	}
+	if b64 := base64.StdEncoding.EncodeToString([]byte(wantURI)); bytes.Equal(gotPacked.Data, []byte(b64)) {
+		t.Fatalf("PackedData field 3 must NOT be Base64-encoded ASCII: %q", string(gotPacked.Data))
+	}
+	if !strings.Contains(string(gotPacked.Data), "%20") || !strings.Contains(string(gotPacked.Data), "a=1&b=") {
+		t.Fatalf("unexpected encoded packed data: %q", string(gotPacked.Data))
 	}
 }
 
@@ -934,6 +945,9 @@ func TestWeLink_RealPionWebRTCLoopback(t *testing.T) {
 	}
 	if gotPackedData.Cmd != "PackedData" || !strings.Contains(gotPackedData.Arg, `"support_cmd_v2":true`) || !strings.Contains(gotPackedData.Arg, `"decode":18`) {
 		t.Fatalf("PackedData client-built sdpInfo mismatch: %+v", gotPackedData)
+	}
+	if string(gotPackedData.Data) != EncodeURI("token=abc&user=1") {
+		t.Fatalf("PackedData wire Data = %q, want raw EncodeURI %q", string(gotPackedData.Data), EncodeURI("token=abc&user=1"))
 	}
 	if len(gotBizConfirms) < 3 {
 		t.Fatalf("expected >=3 BusinessDataConfirm ACKs (101, 102, 103), got %+v", gotBizConfirms)
