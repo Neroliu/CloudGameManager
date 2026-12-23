@@ -22,6 +22,7 @@ import (
 	"github.com/neroliu/cloudgame-manager/native-webrtc/internal/input"
 	"github.com/neroliu/cloudgame-manager/native-webrtc/internal/media"
 	"github.com/neroliu/cloudgame-manager/native-webrtc/internal/session"
+	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 )
@@ -432,12 +433,21 @@ func (s *Session) Start(ctx context.Context) error {
 	s.resolvedPort = port
 	s.mu.Unlock()
 
-	// Configure pion MediaEngine with ONLY the codecs cgm-webrtc can decode (H.264 + Opus).
+	// Configure pion MediaEngine with ONLY the codecs cgm-webrtc can decode (H.264 + Opus),
+	// and register default RTCP interceptors (NACK + Receiver Reports) so UDP packet loss
+	// triggers retransmission instead of corrupting the H.264 reference picture buffer.
 	me := &webrtc.MediaEngine{}
 	if err := media.RegisterSupportedCodecs(me); err != nil {
 		return fmt.Errorf("welink: register codecs: %w", err)
 	}
-	api := webrtc.NewAPI(webrtc.WithMediaEngine(me))
+	ir := &interceptor.Registry{}
+	if err := webrtc.RegisterDefaultInterceptors(me, ir); err != nil {
+		return fmt.Errorf("welink: register interceptors: %w", err)
+	}
+	api := webrtc.NewAPI(
+		webrtc.WithMediaEngine(me),
+		webrtc.WithInterceptorRegistry(ir),
+	)
 	pc, err := api.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		return fmt.Errorf("welink: NewPeerConnection: %w", err)
@@ -788,6 +798,22 @@ func (s *Session) signalingLoop(wsConn *websocket.Conn, pc *webrtc.PeerConnectio
 
 func (s *Session) readVideoTrack(pc *webrtc.PeerConnection, track *webrtc.TrackRemote) {
 	defer s.wg.Done()
+	ssrc := uint32(track.SSRC())
+	var lastPLINano atomic.Int64
+	sendPLI := func(minInterval time.Duration) {
+		now := time.Now().UnixNano()
+		prev := lastPLINano.Load()
+		if prev != 0 && time.Duration(now-prev) < minInterval {
+			return
+		}
+		if !lastPLINano.CompareAndSwap(prev, now) {
+			return
+		}
+		_ = pc.WriteRTCP([]rtcp.Packet{
+			&rtcp.PictureLossIndication{MediaSSRC: ssrc},
+		})
+	}
+
 	// Send periodic PLI until first frame decodes so keyframe arrives rapidly.
 	pliDone := make(chan struct{})
 	go func() {
@@ -804,9 +830,7 @@ func (s *Session) readVideoTrack(pc *webrtc.PeerConnection, track *webrtc.TrackR
 				if seq > 0 {
 					return
 				}
-				_ = pc.WriteRTCP([]rtcp.Packet{
-					&rtcp.PictureLossIndication{MediaSSRC: uint32(track.SSRC())},
-				})
+				sendPLI(900 * time.Millisecond)
 			}
 		}
 	}()
@@ -814,6 +838,7 @@ func (s *Session) readVideoTrack(pc *webrtc.PeerConnection, track *webrtc.TrackR
 
 	firstFrameLogged := false
 	decodeErrCount := 0
+	lastDecodedAt := time.Now()
 	for {
 		pkt, _, err := track.ReadRTP()
 		if err != nil {
@@ -825,9 +850,11 @@ func (s *Session) readVideoTrack(pc *webrtc.PeerConnection, track *webrtc.TrackR
 				decodeErrCount++
 				log.Printf("[welink:%s] video decode error (%d/3): %v", s.id, decodeErrCount, err)
 			}
+			sendPLI(1 * time.Second)
 			continue
 		}
 		if n > 0 {
+			lastDecodedAt = time.Now()
 			if !firstFrameLogged {
 				firstFrameLogged = true
 				fw, fh, _, cs, _ := s.frames.Stats()
@@ -838,6 +865,9 @@ func (s *Session) readVideoTrack(pc *webrtc.PeerConnection, track *webrtc.TrackR
 				s.state = session.StateStreaming
 			}
 			s.mu.Unlock()
+		}
+		if s.videoDec.ConsumeNeedPLI() || (firstFrameLogged && time.Since(lastDecodedAt) >= 2*time.Second) {
+			sendPLI(1 * time.Second)
 		}
 	}
 }
@@ -1217,6 +1247,10 @@ func (s *Session) SendInput(ctx context.Context, cmd input.InputCmd) error {
 			CursorPos:  &CoordinatePos{X: x, Y: y},
 			OPDevice:   DeviceMouse,
 		})); err != nil {
+			return err
+		}
+		// Give UE5/Slate UI at least one frame to register pointer hover before StateDown.
+		if err := sleepCtx(ctx, 30*time.Millisecond); err != nil {
 			return err
 		}
 		if err := s.sendSimpleCmd(NewCtrlMsg(OneInputOPData{

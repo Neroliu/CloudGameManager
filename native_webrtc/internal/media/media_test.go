@@ -307,3 +307,243 @@ func TestRegisterSupportedCodecs_H264OpusOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestVideoDecoder_DropsCorruptedAUAndRequestsPLI(t *testing.T) {
+	fb := NewFrameBuffer()
+	defer fb.Close()
+
+	dec, err := NewVideoDecoder(fb)
+	if err != nil {
+		t.Fatalf("NewVideoDecoder: %v", err)
+	}
+	defer dec.Close()
+
+	annexB := BuildTestH264IPCMFrame(64, 64, 40, 180, 60, 1, false, 0)
+	var payloader codecs.H264Payloader
+	payloads := payloader.Payload(400, annexB)
+	if len(payloads) < 4 {
+		t.Fatalf("expected >=4 fragmented RTP payloads, got %d", len(payloads))
+	}
+
+	// Frame 1: drop middle RTP packet (index 1) to simulate UDP packet loss mid-AU.
+	seq := uint16(500)
+	decodedCorrupt := 0
+	for i, pl := range payloads {
+		s := seq
+		seq++
+		if i == 1 {
+			continue // drop mid-AU fragment
+		}
+		n, err := dec.ProcessRTP(&rtp.Packet{
+			Header: rtp.Header{
+				Version:        2,
+				PayloadType:    96,
+				SequenceNumber: s,
+				Timestamp:      90000,
+				SSRC:           0x22334455,
+				Marker:         i == len(payloads)-1,
+			},
+			Payload: pl,
+		})
+		if err != nil {
+			t.Fatalf("ProcessRTP corrupt[%d]: %v", i, err)
+		}
+		decodedCorrupt += n
+	}
+	if decodedCorrupt != 0 {
+		t.Fatalf("expected corrupted AU to be dropped (decoded=0), got %d", decodedCorrupt)
+	}
+	if !dec.ConsumeNeedPLI() {
+		t.Fatal("expected ConsumeNeedPLI() == true after mid-AU RTP packet loss")
+	}
+
+	// Frame 2: clean IDR arrives -> recovers immediately and decodes cleanly without stale corruption flag.
+	decodedClean := 0
+	for i, pl := range payloads {
+		s := seq
+		seq++
+		n, err := dec.ProcessRTP(&rtp.Packet{
+			Header: rtp.Header{
+				Version:        2,
+				PayloadType:    96,
+				SequenceNumber: s,
+				Timestamp:      93000,
+				SSRC:           0x22334455,
+				Marker:         i == len(payloads)-1,
+			},
+			Payload: pl,
+		})
+		if err != nil {
+			t.Fatalf("ProcessRTP clean[%d]: %v", i, err)
+		}
+		decodedClean += n
+	}
+	if decodedClean != 1 {
+		t.Fatalf("expected clean recovery IDR to decode 1 frame, got %d", decodedClean)
+	}
+	if dec.ConsumeNeedPLI() {
+		t.Fatal("expected ConsumeNeedPLI() == false after clean IDR decode")
+	}
+}
+
+func TestVideoDecoder_AwaitingIDRGate_DropsNonIDRsUntilCleanIDR(t *testing.T) {
+	fb := NewFrameBuffer()
+	defer fb.Close()
+
+	dec, err := NewVideoDecoder(fb)
+	if err != nil {
+		t.Fatalf("NewVideoDecoder: %v", err)
+	}
+	defer dec.Close()
+
+	const w, h = 64, 64
+	redIDR := BuildTestH264IPCMFrame(w, h, 220, 40, 40, 1, false, 0)
+	blueNonIDR := BuildTestH264NonIDRSlice(w, h, 40, 40, 220, 1, false, 1)
+	yellowNonIDR := BuildTestH264NonIDRSlice(w, h, 220, 220, 40, 1, false, 1)
+	greenIDR := BuildTestH264IPCMFrame(w, h, 40, 220, 40, 1, false, 1)
+
+	// Extract SPS+PPS and bare IDR slice from greenIDR to also verify SPS/PPS-only AU
+	// and cached SPS/PPS prepending during recovery.
+	var spsPpsOnly, greenBareIDR []byte
+	splitAnnexB(greenIDR, func(nalu []byte) {
+		switch nalu[0] & 0x1F {
+		case 7, 8:
+			spsPpsOnly = append(spsPpsOnly, annexBStartCode...)
+			spsPpsOnly = append(spsPpsOnly, nalu...)
+		case 5:
+			greenBareIDR = append(greenBareIDR, annexBStartCode...)
+			greenBareIDR = append(greenBareIDR, nalu...)
+		}
+	})
+
+	var payloader codecs.H264Payloader
+	seq := uint16(1000)
+	ts := uint32(90000)
+	sendAU := func(annexB []byte, dropIdx int) int {
+		payloads := payloader.Payload(400, annexB)
+		if dropIdx >= 0 && len(payloads) <= dropIdx+1 {
+			t.Fatalf("expected >%d RTP payloads for drop test, got %d", dropIdx+1, len(payloads))
+		}
+		decoded := 0
+		for i, pl := range payloads {
+			s := seq
+			seq++
+			if i == dropIdx {
+				continue
+			}
+			n, err := dec.ProcessRTP(&rtp.Packet{
+				Header: rtp.Header{
+					Version:        2,
+					PayloadType:    96,
+					SequenceNumber: s,
+					Timestamp:      ts,
+					SSRC:           0x33445566,
+					Marker:         i == len(payloads)-1,
+				},
+				Payload: pl,
+			})
+			if err != nil {
+				t.Fatalf("ProcessRTP(ts=%d, idx=%d): %v", ts, i, err)
+			}
+			decoded += n
+		}
+		ts += 3000
+		return decoded
+	}
+
+	centerRGB := func() (uint32, int, int, int) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		snap, err := fb.WaitFrame(ctx, 0, true)
+		if err != nil {
+			t.Fatalf("WaitFrame: %v", err)
+		}
+		idx := ((h/2)*w + (w / 2)) * 3
+		return snap.Seq, int(snap.Data[idx+2]), int(snap.Data[idx+1]), int(snap.Data[idx+0])
+	}
+
+	// 1. Clean IDR (Red) + clean non-IDR (Blue) both decode normally when awaitingIDR == false.
+	if n := sendAU(redIDR, -1); n != 1 {
+		t.Fatalf("initial IDR decoded=%d, want 1", n)
+	}
+	if n := sendAU(blueNonIDR, -1); n != 1 {
+		t.Fatalf("initial non-IDR decoded=%d, want 1", n)
+	}
+	seqBeforeLoss, rBefore, gBefore, bBefore := centerRGB()
+	if seqBeforeLoss != 2 || absInt(rBefore-40) > 3 || absInt(gBefore-40) > 3 || absInt(bBefore-220) > 3 {
+		t.Fatalf("unexpected clean blue frame before loss: seq=%d rgb=(%d,%d,%d)", seqBeforeLoss, rBefore, gBefore, bBefore)
+	}
+
+	// 2. Corrupted RTP AU (sequence gap mid-AU): dropped and arms awaitingIDR + needPLI.
+	if n := sendAU(yellowNonIDR, 1); n != 0 {
+		t.Fatalf("corrupted AU decoded=%d, want 0", n)
+	}
+	if !dec.ConsumeNeedPLI() {
+		t.Fatal("expected ConsumeNeedPLI() == true after corrupted AU")
+	}
+
+	// 3. Subsequent clean non-IDR P-frame AUs must be dropped, holding last clean frame (Blue)
+	// and keeping needPLI == true.
+	for attempt := 1; attempt <= 3; attempt++ {
+		if n := sendAU(yellowNonIDR, -1); n != 0 {
+			t.Fatalf("non-IDR[%d] while awaitingIDR decoded=%d, want 0", attempt, n)
+		}
+		if !dec.ConsumeNeedPLI() {
+			t.Fatalf("expected ConsumeNeedPLI() == true on dropped non-IDR[%d]", attempt)
+		}
+		gotSeq, r, g, b := centerRGB()
+		if gotSeq != seqBeforeLoss || r != rBefore || g != gBefore || b != bBefore {
+			t.Fatalf("FrameBuffer changed while awaitingIDR: got seq=%d rgb=(%d,%d,%d), want seq=%d rgb=(%d,%d,%d)",
+				gotSeq, r, g, b, seqBeforeLoss, rBefore, gBefore, bBefore)
+		}
+	}
+
+	// 4. Non-VCL AU (SPS/PPS only) while awaitingIDR caches parameter sets without decoding or clearing gate.
+	if n := sendAU(spsPpsOnly, -1); n != 0 {
+		t.Fatalf("SPS/PPS-only AU decoded=%d, want 0", n)
+	}
+	if dec.awaitingIDRDrops != 3 || !dec.awaitingIDR {
+		t.Fatalf("SPS/PPS-only AU perturbed awaitingIDR state: awaitingIDR=%v drops=%d", dec.awaitingIDR, dec.awaitingIDRDrops)
+	}
+
+	// 5. Clean IDR arrives (even without inline SPS/PPS) -> prepends cached SPS/PPS, decodes Green,
+	// clears awaitingIDR & needPLI.
+	if n := sendAU(greenBareIDR, -1); n != 1 {
+		t.Fatalf("recovery IDR decoded=%d, want 1", n)
+	}
+	if dec.ConsumeNeedPLI() {
+		t.Fatal("expected ConsumeNeedPLI() == false after clean recovery IDR")
+	}
+	if dec.awaitingIDR || dec.awaitingIDRDrops != 0 {
+		t.Fatalf("expected awaitingIDR cleared after recovery IDR, got awaitingIDR=%v drops=%d", dec.awaitingIDR, dec.awaitingIDRDrops)
+	}
+	seqAfterIDR, rAfter, gAfter, bAfter := centerRGB()
+	if seqAfterIDR != 3 || absInt(rAfter-40) > 3 || absInt(gAfter-220) > 3 || absInt(bAfter-40) > 3 {
+		t.Fatalf("unexpected frame after recovery IDR: seq=%d rgb=(%d,%d,%d)", seqAfterIDR, rAfter, gAfter, bAfter)
+	}
+
+	// 6. Non-IDR frames decode normally again once awaitingIDR is cleared.
+	if n := sendAU(blueNonIDR, -1); n != 1 {
+		t.Fatalf("post-recovery non-IDR decoded=%d, want 1", n)
+	}
+
+	// 7. Safety valve: after 90 dropped non-IDR frames without an IDR, the 91st resumes decoding.
+	if n := sendAU(yellowNonIDR, 1); n != 0 {
+		t.Fatalf("second corrupted AU decoded=%d, want 0", n)
+	}
+	_ = dec.ConsumeNeedPLI()
+	for i := 0; i < maxAwaitingIDRDrops; i++ {
+		if n := sendAU(yellowNonIDR, -1); n != 0 {
+			t.Fatalf("safety-valve drop[%d] decoded=%d, want 0", i, n)
+		}
+		if !dec.ConsumeNeedPLI() {
+			t.Fatalf("expected needPLI == true during drop[%d]", i)
+		}
+	}
+	if n := sendAU(yellowNonIDR, -1); n != 1 {
+		t.Fatalf("expected safety valve to resume decoding after %d drops, got decoded=%d", maxAwaitingIDRDrops, n)
+	}
+	if dec.awaitingIDR {
+		t.Fatal("expected awaitingIDR == false after safety valve triggered")
+	}
+}

@@ -36,16 +36,20 @@ const (
 	CmdStartGameReq             uint16 = 20001
 	CmdStartGameRsp             uint16 = 20002
 	CmdStopGameReq              uint16 = 20004
+	CmdStopGameRsp              uint16 = 20005
 	CmdRtcDataChannel           uint16 = 20010
 	CmdRtcNotPlayingTips        uint16 = 20014
 	CmdRtcKeepPlaying           uint16 = 20015
 	CmdHeartbeat                uint16 = 20029
 )
 
-// Default StartGameReq parameters matching live cg-sdk 6.2.0.25.
+// Default StartGameReq parameters matching live cg-sdk (CTT_WEB_PC = 5)
+// and live ResultCode.RtcSucc = 1 (RtcNone = 0 is NOT success!).
 const (
-	DefaultSDKVersion          = "6.2.0.25"
-	DefaultTerminalType  int32 = 16
+	DefaultSDKVersion         = "6.2.0.25"
+	DefaultTerminalType int32 = 5
+	ResultCodeRtcNone   int32 = 0
+	ResultCodeRtcSucc   int32 = 1
 )
 
 // RMQ message types (proto.common.ReliableMessageQueueData.msg_type).
@@ -111,6 +115,8 @@ func (p *Packet) Marshal() []byte {
 }
 
 // UnmarshalPacket parses a framed miHoYo Packet.
+// Supports both standard layout ([headLen:2][msgLen:4][head][msg]) and cg-sdk parsePacket
+// layout when headLen > 0 ([headLen:2][head][msgLen:4][msg]).
 func UnmarshalPacket(raw []byte) (Packet, error) {
 	var p Packet
 	if len(raw) < PacketMinSize {
@@ -121,22 +127,42 @@ func UnmarshalPacket(raw []byte) (Packet, error) {
 	}
 	cmdID := binary.BigEndian.Uint16(raw[2:4])
 	headLen := int(binary.BigEndian.Uint16(raw[4:6]))
-	msgLen := int(binary.BigEndian.Uint32(raw[6:10]))
-	total := PacketMinSize + headLen + msgLen
-	if len(raw) < total {
+
+	// Layout A: [0..1]=0x4567 [2..3]=cmdId [4..5]=headLen [6..9]=msgLen [10..10+headLen]=head [10+headLen..]=msg [tail]
+	msgLenA := int(binary.BigEndian.Uint32(raw[6:10]))
+	totalA := PacketMinSize + headLen + msgLenA
+	if msgLenA >= 0 && totalA >= PacketMinSize && totalA <= len(raw) &&
+		raw[totalA-2] == PacketTailMagic0 && raw[totalA-1] == PacketTailMagic1 {
+		p.CmdID = cmdID
+		if headLen > 0 {
+			p.Head = append([]byte(nil), raw[10:10+headLen]...)
+		}
+		if msgLenA > 0 {
+			p.Msg = append([]byte(nil), raw[10+headLen:10+headLen+msgLenA]...)
+		}
+		return p, nil
+	}
+
+	// Layout B (cg-sdk parsePacket when headLen > 0):
+	// [0..1]=0x4567 [2..3]=cmdId [4..5]=headLen [6..6+headLen]=head [6+headLen..10+headLen]=msgLen [10+headLen..]=msg [tail]
+	if headLen > 0 && 6+headLen+4 <= len(raw) {
+		msgLenB := int(binary.BigEndian.Uint32(raw[6+headLen : 10+headLen]))
+		totalB := PacketMinSize + headLen + msgLenB
+		if msgLenB >= 0 && totalB >= PacketMinSize && totalB <= len(raw) &&
+			raw[totalB-2] == PacketTailMagic0 && raw[totalB-1] == PacketTailMagic1 {
+			p.CmdID = cmdID
+			p.Head = append([]byte(nil), raw[6:6+headLen]...)
+			if msgLenB > 0 {
+				p.Msg = append([]byte(nil), raw[10+headLen:10+headLen+msgLenB]...)
+			}
+			return p, nil
+		}
+	}
+
+	if totalA > len(raw) {
 		return p, ErrTruncatedPacket
 	}
-	if raw[total-2] != PacketTailMagic0 || raw[total-1] != PacketTailMagic1 {
-		return p, ErrBadPacketMagic
-	}
-	p.CmdID = cmdID
-	if headLen > 0 {
-		p.Head = append([]byte(nil), raw[10:10+headLen]...)
-	}
-	if msgLen > 0 {
-		p.Msg = append([]byte(nil), raw[10+headLen:10+headLen+msgLen]...)
-	}
-	return p, nil
+	return p, ErrBadPacketMagic
 }
 
 // MarshalWSFrame encodes a signaling WebSocket binary frame: [uint32 BE type][uint32 BE len][payload].
@@ -149,16 +175,19 @@ func MarshalWSFrame(msgType uint32, payload []byte) []byte {
 }
 
 // UnmarshalWSFrame decodes a signaling WebSocket binary frame.
+// Matches live cg-sdk SignalingChannel.onmessage: reads msgType from bytes 0..3 and falls back
+// to raw[8:] when header bytes 4..7 hold 0, totalLen (len(raw)), or any non-payload length value.
 func UnmarshalWSFrame(raw []byte) (uint32, []byte, error) {
 	if len(raw) < 8 {
 		return 0, nil, fmt.Errorf("mihoyo: ws frame too short (%d bytes)", len(raw))
 	}
 	msgType := binary.BigEndian.Uint32(raw[0:4])
 	msgLen := int(binary.BigEndian.Uint32(raw[4:8]))
-	if len(raw) < 8+msgLen {
-		return 0, nil, fmt.Errorf("mihoyo: ws frame truncated (need %d, have %d)", 8+msgLen, len(raw))
+	if msgLen > 0 && 8+msgLen <= len(raw) {
+		payload := append([]byte(nil), raw[8:8+msgLen]...)
+		return msgType, payload, nil
 	}
-	payload := append([]byte(nil), raw[8:8+msgLen]...)
+	payload := append([]byte(nil), raw[8:]...)
 	return msgType, payload, nil
 }
 
@@ -210,7 +239,9 @@ type StartGameReq struct {
 	SID             string // field 6
 	PodID           string // field 7
 	HasRTCConnected bool   // field 8
-	GameConfig      []byte // field 12 (optional SdkGameConfig bytes)
+	SinceStartSec   uint32 // field 9
+	LinkTasksMs     uint32 // field 10
+	GameConfig      []byte // field 12 (optional SdkGameConfig bytes; non-nil always emitted like google-protobuf)
 }
 
 func (m *StartGameReq) Marshal() []byte {
@@ -223,7 +254,11 @@ func (m *StartGameReq) Marshal() []byte {
 	b = proto.AppendStringField(b, 6, m.SID)
 	b = proto.AppendStringField(b, 7, m.PodID)
 	b = proto.AppendBoolField(b, 8, m.HasRTCConnected)
-	b = proto.AppendBytesField(b, 12, m.GameConfig)
+	b = proto.AppendUint32Field(b, 9, m.SinceStartSec)
+	b = proto.AppendUint32Field(b, 10, m.LinkTasksMs)
+	if m.GameConfig != nil {
+		b = proto.AppendBytesFieldAlways(b, 12, m.GameConfig)
+	}
 	return b
 }
 
@@ -292,6 +327,20 @@ func UnmarshalStartGameReq(b []byte) (StartGameReq, error) {
 				return m, err
 			}
 			m.HasRTCConnected = v != 0
+			rem = rem[k:]
+		case 9:
+			v, k, err := proto.ConsumeVarint(rem)
+			if err != nil {
+				return m, err
+			}
+			m.SinceStartSec = uint32(v)
+			rem = rem[k:]
+		case 10:
+			v, k, err := proto.ConsumeVarint(rem)
+			if err != nil {
+				return m, err
+			}
+			m.LinkTasksMs = uint32(v)
 			rem = rem[k:]
 		case 12:
 			v, k, err := proto.ConsumeBytes(rem)
@@ -465,6 +514,60 @@ func UnmarshalStopGameReq(b []byte) (StopGameReq, error) {
 			m.GameToken = string(v)
 			rem = rem[k:]
 		} else {
+			k, err := proto.SkipField(rem, wt)
+			if err != nil {
+				return m, err
+			}
+			rem = rem[k:]
+		}
+	}
+	return m, nil
+}
+
+// StopGameRsp maps to live proto.msg.StopGameRsp (CmdId=20005): 1=event(int32), 2=msg(string).
+type StopGameRsp struct {
+	Event int32  // field 1
+	Msg   string // field 2
+}
+
+func (m *StopGameRsp) Marshal() []byte {
+	var b []byte
+	b = proto.AppendInt32Field(b, 1, m.Event)
+	b = proto.AppendStringField(b, 2, m.Msg)
+	return b
+}
+
+func UnmarshalStopGameRsp(b []byte) (StopGameRsp, error) {
+	var m StopGameRsp
+	rem := b
+	for len(rem) > 0 {
+		num, wt, n, err := proto.ConsumeTag(rem)
+		if err != nil {
+			return m, err
+		}
+		rem = rem[n:]
+		switch num {
+		case 1:
+			if wt != proto.WireVarint {
+				return m, proto.ErrInvalidWire
+			}
+			v, k, err := proto.ConsumeVarint(rem)
+			if err != nil {
+				return m, err
+			}
+			m.Event = int32(v)
+			rem = rem[k:]
+		case 2:
+			if wt != proto.WireBytes {
+				return m, proto.ErrInvalidWire
+			}
+			v, k, err := proto.ConsumeBytes(rem)
+			if err != nil {
+				return m, err
+			}
+			m.Msg = string(v)
+			rem = rem[k:]
+		default:
 			k, err := proto.SkipField(rem, wt)
 			if err != nil {
 				return m, err

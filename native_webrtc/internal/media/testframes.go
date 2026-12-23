@@ -235,6 +235,37 @@ func BuildTestH264IPCMFrame(width, height int, r, g, b uint8, matrixCoeff int, f
 	return out
 }
 
+// BuildTestH264NonIDRSlice builds a valid Annex-B H.264 non-IDR VCL slice (NALU type 1)
+// compatible with the SPS/PPS emitted by BuildTestH264IPCMFrame.
+func BuildTestH264NonIDRSlice(width, height int, r, g, b uint8, matrixCoeff int, fullRange bool, frameNum uint32) []byte {
+	mbW := uint32(width / 16)
+	mbH := uint32(height / 16)
+	yVal, cbVal, crVal := rgbToYUV(r, g, b, matrixCoeff, fullRange)
+
+	var sl bitWriter
+	sl.writeUE(0)               // first_mb_in_slice
+	sl.writeUE(7)               // slice_type = I (all I) inside non-IDR NALU
+	sl.writeUE(0)               // pic_parameter_set_id
+	sl.writeBits(frameNum&0xF, 4) // frame_num
+	sl.writeSE(0)               // slice_qp_delta
+
+	totalMBs := int(mbW * mbH)
+	for mb := 0; mb < totalMBs; mb++ {
+		sl.writeUE(25) // I_PCM
+		sl.alignZero()
+		for i := 0; i < 256; i++ {
+			sl.writeByteAligned(yVal)
+		}
+		for i := 0; i < 64; i++ {
+			sl.writeByteAligned(cbVal)
+		}
+		for i := 0; i < 64; i++ {
+			sl.writeByteAligned(crVal)
+		}
+	}
+	return makeNALU(0x01, sl.finishRBSP())
+}
+
 // EncodeTestOpusStereo encodes 960 stereo samples (20ms @ 48kHz, interleaved L/R) using libopus.
 func EncodeTestOpusStereo(stereoInterleaved []float32) ([]byte, error) {
 	frames, err := EncodeTestOpusStereoFrames([][]float32{stereoInterleaved})

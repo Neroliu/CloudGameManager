@@ -28,7 +28,7 @@ func TestPacketFramingAndProtoSchemas(t *testing.T) {
 		GameToken:       "tok-1",
 		AID:             "aid-2",
 		SDKVersion:      "6.2.0.25",
-		TerminalType:    16,
+		TerminalType:    5,
 		OfflineMockInfo: "mock-5",
 		SID:             "sid-6",
 		PodID:           "pod-7",
@@ -78,14 +78,14 @@ func TestPacketFramingAndProtoSchemas(t *testing.T) {
 		t.Fatalf("UnmarshalStartGameReq: %v", err)
 	}
 	if gotReq.GameToken != "tok-1" || gotReq.AID != "aid-2" || gotReq.SDKVersion != "6.2.0.25" ||
-		gotReq.TerminalType != 16 || gotReq.OfflineMockInfo != "mock-5" || gotReq.SID != "sid-6" ||
+		gotReq.TerminalType != 5 || gotReq.OfflineMockInfo != "mock-5" || gotReq.SID != "sid-6" ||
 		gotReq.PodID != "pod-7" || !gotReq.HasRTCConnected || !bytes.Equal(gotReq.GameConfig, []byte{0x08, 0x01}) {
 		t.Fatalf("StartGameReq roundtrip mismatch: %+v", gotReq)
 	}
 
-	// 2. StartGameRsp (20002): 1=retcode(int32), 2=game_app_id(uint32), 3=CaGameConfig{8=web_control_channel_type(int32)}
+	// 2. StartGameRsp (20002): 1=retcode(int32, ResultCode.RtcSucc=1), 2=game_app_id(uint32), 3=CaGameConfig{8=web_control_channel_type(int32)}
 	rsp := &StartGameRsp{
-		Retcode:    0,
+		Retcode:    ResultCodeRtcSucc,
 		GameAppID:  4,
 		GameConfig: &CaGameConfig{WebControlChannelType: 2},
 	}
@@ -93,7 +93,7 @@ func TestPacketFramingAndProtoSchemas(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UnmarshalStartGameRsp: %v", err)
 	}
-	if gotRsp.Retcode != 0 || gotRsp.GameAppID != 4 || gotRsp.WebControlChannelType() != 2 {
+	if gotRsp.Retcode != ResultCodeRtcSucc || gotRsp.GameAppID != 4 || gotRsp.WebControlChannelType() != 2 {
 		t.Fatalf("StartGameRsp roundtrip mismatch: %+v", gotRsp)
 	}
 
@@ -106,6 +106,13 @@ func TestPacketFramingAndProtoSchemas(t *testing.T) {
 	val, k, err := proto.ConsumeBytes(stopWire[n:])
 	if err != nil || string(val) != "tok-stop" || n+k != len(stopWire) {
 		t.Fatalf("StopGameReq has unexpected extra bytes: val=%q total=%d consumed=%d", string(val), len(stopWire), n+k)
+	}
+
+	// 3b. StopGameRsp (20005): field 1 = event (int32), field 2 = msg (string).
+	stopRsp := &StopGameRsp{Event: 7, Msg: "invalid terminal_type"}
+	gotStopRsp, err := UnmarshalStopGameRsp(stopRsp.Marshal())
+	if err != nil || gotStopRsp.Event != 7 || gotStopRsp.Msg != "invalid terminal_type" {
+		t.Fatalf("StopGameRsp roundtrip mismatch: %+v err=%v", gotStopRsp, err)
 	}
 
 	// 4. Heartbeat (20029): field 1 = heartbeat_id, field 2 = send_timestamp.
@@ -122,11 +129,42 @@ func TestPacketFramingAndProtoSchemas(t *testing.T) {
 		t.Fatalf("KcpSessionMsg mismatch: %+v err=%v", gotKcp, err)
 	}
 
-	// 6. WS frame roundtrip
+	// 6. WS frame roundtrip (including server-side totalLen / zero length header compatibility)
 	wsWire := MarshalWSFrame(WSTypeProxy, wire)
 	wsType, wsPayload, err := UnmarshalWSFrame(wsWire)
 	if err != nil || wsType != WSTypeProxy || !bytes.Equal(wsPayload, wire) {
 		t.Fatalf("WS frame mismatch: type=%d len=%d err=%v", wsType, len(wsPayload), err)
+	}
+
+	// Server putting totalLen (8 + len(payload)) in bytes 4..7 MUST still decode payload = raw[8:]!
+	wsTotalLenWire := append([]byte(nil), wsWire...)
+	wsTotalLenWire[4] = byte(len(wsTotalLenWire) >> 24)
+	wsTotalLenWire[5] = byte(len(wsTotalLenWire) >> 16)
+	wsTotalLenWire[6] = byte(len(wsTotalLenWire) >> 8)
+	wsTotalLenWire[7] = byte(len(wsTotalLenWire))
+	wsType2, wsPayload2, err := UnmarshalWSFrame(wsTotalLenWire)
+	if err != nil || wsType2 != WSTypeProxy || !bytes.Equal(wsPayload2, wire) {
+		t.Fatalf("WS totalLen frame mismatch: type=%d len=%d err=%v", wsType2, len(wsPayload2), err)
+	}
+
+	// Server putting 0 in bytes 4..7 MUST still decode payload = raw[8:]!
+	wsZeroLenWire := append([]byte(nil), wsWire...)
+	wsZeroLenWire[4], wsZeroLenWire[5], wsZeroLenWire[6], wsZeroLenWire[7] = 0, 0, 0, 0
+	wsType3, wsPayload3, err := UnmarshalWSFrame(wsZeroLenWire)
+	if err != nil || wsType3 != WSTypeProxy || !bytes.Equal(wsPayload3, wire) {
+		t.Fatalf("WS zeroLen frame mismatch: type=%d len=%d err=%v", wsType3, len(wsPayload3), err)
+	}
+
+	// Layout B Packet (cg-sdk parsePacket when headLen > 0: [headLen:2][head][msgLen:4][msg])
+	layoutB := make([]byte, 0, PacketMinSize+2+len(reqWire))
+	layoutB = append(layoutB, PacketHeadMagic0, PacketHeadMagic1, byte(CmdStartGameReq>>8), byte(CmdStartGameReq&0xFF), 0, 2)
+	layoutB = append(layoutB, 0xAA, 0xBB) // head
+	layoutB = append(layoutB, byte(len(reqWire)>>24), byte(len(reqWire)>>16), byte(len(reqWire)>>8), byte(len(reqWire)))
+	layoutB = append(layoutB, reqWire...)
+	layoutB = append(layoutB, PacketTailMagic0, PacketTailMagic1)
+	gotB, err := UnmarshalPacket(layoutB)
+	if err != nil || gotB.CmdID != CmdStartGameReq || !bytes.Equal(gotB.Head, []byte{0xAA, 0xBB}) || !bytes.Equal(gotB.Msg, reqWire) {
+		t.Fatalf("Layout B UnmarshalPacket mismatch: err=%v pkt=%+v", err, gotB)
 	}
 }
 
@@ -182,6 +220,34 @@ func TestRMQ1900ProtoAndMultiChunkReassembly(t *testing.T) {
 	if !ready || !bytes.Equal(full, sdkBytes) {
 		t.Fatalf("reassembly mismatch: ready=%v full=%x want=%x", ready, full, sdkBytes)
 	}
+
+	// Verify live cg-sdk RmqReceiver stream reassembly across consecutive MsgIDs (SeqCnt=1, TotalLen > DataLen).
+	splitAt := len(sdkBytes) / 2
+	partA := sdkBytes[:splitAt]
+	partB := sdkBytes[splitAt:]
+	if _, ready := sess.reassembleRMQ(ReliableMessageQueueData{
+		MsgID:    3540,
+		MsgType:  RMQMsgTypeNormal,
+		SeqID:    1,
+		SeqCnt:   1,
+		TotalLen: uint32(len(sdkBytes)),
+		DataLen:  uint32(len(partA)),
+		Data:     partA,
+	}); ready {
+		t.Fatal("stream reassembly should wait for remaining bytes when len < TotalLen")
+	}
+	fullStream, ready := sess.reassembleRMQ(ReliableMessageQueueData{
+		MsgID:    3541,
+		MsgType:  RMQMsgTypeNormal,
+		SeqID:    1,
+		SeqCnt:   1,
+		TotalLen: uint32(len(sdkBytes)),
+		DataLen:  uint32(len(partB)),
+		Data:     partB,
+	})
+	if !ready || !bytes.Equal(fullStream, sdkBytes) {
+		t.Fatalf("stream reassembly mismatch: ready=%v full=%x want=%x", ready, fullStream, sdkBytes)
+	}
 }
 
 func TestRtcDataChannelProtoAndMouseButtonEnum(t *testing.T) {
@@ -235,6 +301,7 @@ func TestSDKRPCResponder_AES256ECBAndEnvelopes(t *testing.T) {
 		DeviceID:            "dev-uuid-1",
 		AppID:               "8",
 		ChannelID:           "1",
+		AID:                 "10001",
 		ComboLoginResult:    json.RawMessage(`{"combo_token":"ct-secret","open_id":"10001","data":"{\"guest\":false,\"account_type\":1}"}`),
 		AutoAcceptAgreement: true,
 	})
@@ -258,7 +325,7 @@ func TestSDKRPCResponder_AES256ECBAndEnvelopes(t *testing.T) {
 			wantReplyFunc:  "on_init_response",
 			wantIndex:      1,
 			wantMethod:     "Init",
-			wantDataChecks: []string{`"retcode":0`},
+			wantDataChecks: []string{`"ret":0`, `"mihoyo web sdk init success"`},
 		},
 		{
 			name:          "loginByCloudGame",
@@ -267,6 +334,8 @@ func TestSDKRPCResponder_AES256ECBAndEnvelopes(t *testing.T) {
 			wantIndex:     2,
 			wantMethod:    "loginByCloudGame",
 			wantDataChecks: []string{
+				`"ret":0`,
+				`"data":{`,
 				`"device_id":"dev-uuid-1"`,
 				`"app_id":"8"`,
 				`"channel_id":"1"`,
@@ -277,12 +346,88 @@ func TestSDKRPCResponder_AES256ECBAndEnvelopes(t *testing.T) {
 			},
 		},
 		{
+			name:          "login_login_by_cloud_game_snake_case",
+			plainReq:      `{"f":"invoke","p":"{\"f\":\"login_login_by_cloud_game\",\"p\":\"{}\"}","i":6}`,
+			wantReplyFunc: "on_get_invoke_response",
+			wantIndex:     6,
+			wantMethod:    "login_login_by_cloud_game",
+			wantDataChecks: []string{
+				`"ret":0`,
+				`"combo_token":"ct-secret"`,
+				`"open_id":"10001"`,
+			},
+		},
+		{
+			name:           "invoke_return_info_get_device_id",
+			plainReq:       `{"f":"invoke_return","p":"{\"f\":\"info_get_device_id\",\"p\":\"\"}","i":7}`,
+			wantReplyFunc:  "on_get_invoke_response",
+			wantIndex:      7,
+			wantMethod:     "info_get_device_id",
+			wantDataChecks: []string{`dev-uuid-1`},
+		},
+		{
+			name:           "invoke_return_info_get_channel_id",
+			plainReq:       `{"f":"invoke_return","p":"{\"f\":\"info_get_channel_id\",\"p\":\"\"}","i":8}`,
+			wantReplyFunc:  "on_get_invoke_response",
+			wantIndex:      8,
+			wantMethod:     "info_get_channel_id",
+			wantDataChecks: []string{`1`},
+		},
+		{
+			name:           "invoke_return_info_get_cps",
+			plainReq:       `{"f":"invoke_return","p":"{\"f\":\"info_get_cps\",\"p\":\"\"}","i":10}`,
+			wantReplyFunc:  "on_get_invoke_response",
+			wantIndex:      10,
+			wantMethod:     "info_get_cps",
+			wantDataChecks: []string{`pc_mihoyo`},
+		},
+		{
+			name:           "invoke_return_login_get_asterisk_name",
+			plainReq:       `{"f":"invoke_return","p":"{\"f\":\"login_get_asterisk_name\",\"p\":\"\"}","i":12}`,
+			wantReplyFunc:  "on_get_invoke_response",
+			wantIndex:      12,
+			wantMethod:     "login_get_asterisk_name",
+			wantDataChecks: []string{``},
+		},
+		{
+			name:           "invoke_return_unknown_fallback_never_deadlocks",
+			plainReq:       `{"f":"invoke_return","p":"{\"f\":\"info_some_future_getter\",\"p\":\"\"}","i":13}`,
+			wantReplyFunc:  "on_get_invoke_response",
+			wantIndex:      13,
+			wantMethod:     "info_some_future_getter",
+			wantDataChecks: []string{``},
+		},
+		{
+			name:           "webview_get_global_user_agent",
+			plainReq:       `{"f":"webview","p":"{\"f\":\"get_global_user_agent\",\"p\":\"\"}","i":24}`,
+			wantReplyFunc:  "on_get_invoke_response",
+			wantIndex:      24,
+			wantMethod:     "get_global_user_agent",
+			wantDataChecks: []string{`Mozilla/5.0`, `Chrome/130.0.0.0`},
+		},
+		{
+			name:           "webview_unknown_fallback_never_deadlocks",
+			plainReq:       `{"f":"webview","p":"{\"f\":\"some_future_webview_call\",\"p\":\"\"}","i":25}`,
+			wantReplyFunc:  "on_get_invoke_response",
+			wantIndex:      25,
+			wantMethod:     "some_future_webview_call",
+			wantDataChecks: []string{``},
+		},
+		{
+			name:           "cloud_get_data_account_id",
+			plainReq:       `{"f":"cloud_get_data","p":"account_id","i":9}`,
+			wantReplyFunc:  "on_get_invoke_response",
+			wantIndex:      9,
+			wantMethod:     "cloud_get_data",
+			wantDataChecks: []string{`"account_id":"10001"`},
+		},
+		{
 			name:           "agreement",
 			plainReq:       `{"f":"invoke","p":"{\"f\":\"launch_show_user_agreement_with_parameters\",\"p\":\"{}\"}","i":3}`,
 			wantReplyFunc:  "on_get_invoke_response",
 			wantIndex:      3,
 			wantMethod:     "launch_show_user_agreement_with_parameters",
-			wantDataChecks: []string{`"accepted":true`},
+			wantDataChecks: []string{`"ret":0`, `"is_show":false`},
 		},
 		{
 			name:           "cloud_keep_alive",
@@ -290,7 +435,7 @@ func TestSDKRPCResponder_AES256ECBAndEnvelopes(t *testing.T) {
 			wantReplyFunc:  "on_get_invoke_response",
 			wantIndex:      4,
 			wantMethod:     "cloud_keep_alive",
-			wantDataChecks: []string{`"alive":true`},
+			wantDataChecks: []string{`"ret":0`, `"alive":true`},
 		},
 	}
 
@@ -350,11 +495,89 @@ func TestSDKRPCResponder_AES256ECBAndEnvelopes(t *testing.T) {
 	}
 }
 
+func TestNormalizeSignalingWSURL(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "empty",
+			in:   "   ",
+			want: "",
+		},
+		{
+			name: "raw host no path",
+			in:   "wss://rtc.mihoyo.example:8443",
+			want: "wss://rtc.mihoyo.example:8443/rtc-sdk",
+		},
+		{
+			name: "raw host trailing slash",
+			in:   "wss://rtc.mihoyo.example:8443/",
+			want: "wss://rtc.mihoyo.example:8443/rtc-sdk",
+		},
+		{
+			name: "already suffixed",
+			in:   "wss://rtc.mihoyo.example:8443/rtc-sdk",
+			want: "wss://rtc.mihoyo.example:8443/rtc-sdk",
+		},
+		{
+			name: "already suffixed with trailing slash",
+			in:   "wss://rtc.mihoyo.example:8443/rtc-sdk/",
+			want: "wss://rtc.mihoyo.example:8443/rtc-sdk",
+		},
+		{
+			name: "raw with query string preserved",
+			in:   "wss://rtc.mihoyo.example:8443/ws/?token=abc&foo=1",
+			want: "wss://rtc.mihoyo.example:8443/ws/rtc-sdk?token=abc&foo=1",
+		},
+		{
+			name: "already suffixed with query string preserved",
+			in:   "wss://rtc.mihoyo.example:8443/rtc-sdk?token=abc",
+			want: "wss://rtc.mihoyo.example:8443/rtc-sdk?token=abc",
+		},
+		{
+			name: "https upgraded to wss",
+			in:   "https://rtc.mihoyo.example/base",
+			want: "wss://rtc.mihoyo.example/base/rtc-sdk",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := NormalizeSignalingWSURL(tc.in)
+			if got != tc.want {
+				t.Fatalf("NormalizeSignalingWSURL(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCandidateRewrite(t *testing.T) {
 	cand := "candidate:1 1 udp 2122260223 10.10.0.5 55555 typ host"
 	got := RewriteCandidate(cand, "198.51.100.7", 32000)
 	if !strings.Contains(got, "198.51.100.7 32000") {
 		t.Fatalf("RewriteCandidate failed: %q", got)
+	}
+
+	// Live miHoYo sdkParams.GameSvrAddr includes ":port" (e.g. "14.152.88.0:28902") while RtcUdpPort is 28903.
+	gotHostPort := RewriteCandidate(cand, "14.152.88.0:28902", 28903)
+	fields := strings.Fields(gotHostPort)
+	if len(fields) < 6 || fields[4] != "14.152.88.0" || fields[5] != "28903" {
+		t.Fatalf("RewriteCandidate(IP:PORT) failed: got=%q fields=%v", gotHostPort, fields)
+	}
+
+	// IPv6 bracketed host:port
+	if h := ExtractCandidateHost("[2001:db8::1]:12000"); h != "2001:db8::1" {
+		t.Fatalf("ExtractCandidateHost(IPv6) = %q, want 2001:db8::1", h)
+	}
+
+	// RewriteSDPCandidates strips ":port" on a=candidate lines too
+	offer := "v=0\r\na=candidate:1 1 udp 2122260223 10.10.0.5 55555 typ host\r\na=mid:video\r\n"
+	rewritten := RewriteSDPCandidates(offer, "14.152.88.0:28902", 28903)
+	if !strings.Contains(rewritten, "a=candidate:1 1 udp 2122260223 14.152.88.0 28903 typ host") ||
+		!strings.Contains(rewritten, "a=mid:video") {
+		t.Fatalf("RewriteSDPCandidates(IP:PORT) failed:\n%s", rewritten)
 	}
 }
 
@@ -424,6 +647,54 @@ func TestMiHoYo_StartGameRspErrorBlocksClientHello(t *testing.T) {
 	}
 }
 
+func TestMiHoYo_StopGameRspAbortsStart(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			msgType, payload, err := UnmarshalWSFrame(raw)
+			if err != nil || msgType != WSTypeProxy {
+				continue
+			}
+			pkt, err := UnmarshalPacket(payload)
+			if err == nil && pkt.CmdID == CmdStartGameReq {
+				rsp := &StopGameRsp{Event: 12, Msg: "terminal_type rejected"}
+				_ = conn.WriteMessage(websocket.BinaryMessage, MarshalWSFrame(WSTypeProxy, (&Packet{CmdID: CmdStopGameRsp, Msg: rsp.Marshal()}).Marshal()))
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	sess, err := NewSession("mhy-stop-rsp-1", session.CreateRequest{
+		GameID:   "bgi",
+		Protocol: "mihoyo",
+		MiHoYo: &session.MiHoYoConfig{
+			WSURL:     wsURL,
+			GameToken: "tok",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = sess.Start(ctx)
+	if err == nil || !strings.Contains(err.Error(), "StopGameRsp event=12 msg=terminal_type rejected") {
+		t.Fatalf("expected StopGameRsp error, got: %v", err)
+	}
+}
+
 func TestMiHoYo_RealPionWebRTCLoopback(t *testing.T) {
 	var (
 		mu                sync.Mutex
@@ -439,6 +710,9 @@ func TestMiHoYo_RealPionWebRTCLoopback(t *testing.T) {
 		gotDCInputs       []RtcDataChannel
 		gotStopReq        StopGameReq
 		gotStopWireLen    int
+		gotSigPath        string
+		gotSigOrigin      string
+		gotTrickledCands  int
 		serverPC          *webrtc.PeerConnection
 		stopMediaCh       = make(chan struct{})
 		keepPlayingCh     = make(chan struct{}, 1)
@@ -531,6 +805,10 @@ func TestMiHoYo_RealPionWebRTCLoopback(t *testing.T) {
 	// 3) Server replies session_id + SDP Offer + trickle ICE with sdp-mid/sdp-mline-index
 	// 4) RMQ 1900 encrypted SDK loginByCloudGame -> verifies RMQ ACK (msg_type=4) + encrypted on_get_invoke_response!
 	sigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotSigPath = r.URL.Path
+		gotSigOrigin = r.Header.Get("Origin")
+		mu.Unlock()
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -686,9 +964,9 @@ func TestMiHoYo_RealPionWebRTCLoopback(t *testing.T) {
 					gotStartReq = req
 					mu.Unlock()
 
-					// Reply StartGameRsp (20002) with CaGameConfig{WebControlChannelType: 1}
+					// Reply StartGameRsp (20002) with ResultCode.RtcSucc=1 and CaGameConfig{WebControlChannelType: 1}
 					rsp := &StartGameRsp{
-						Retcode:    0,
+						Retcode:    ResultCodeRtcSucc,
 						GameAppID:  4,
 						GameConfig: &CaGameConfig{WebControlChannelType: 1},
 					}
@@ -710,6 +988,9 @@ func TestMiHoYo_RealPionWebRTCLoopback(t *testing.T) {
 						continue
 					}
 					if rmq.MsgType == RMQMsgTypeAck {
+						if rmq.MsgID != 1 || rmq.SeqID != 1 || rmq.SeqCnt != 1 {
+							t.Errorf("RMQ ACK envelope mismatch: msg_id=%d seq_id=%d seq_cnt=%d (want 1/1/1)", rmq.MsgID, rmq.SeqID, rmq.SeqCnt)
+						}
 						ack, err := UnmarshalRMQAck(rmq.Data)
 						if err == nil {
 							mu.Lock()
@@ -721,6 +1002,9 @@ func TestMiHoYo_RealPionWebRTCLoopback(t *testing.T) {
 							}
 						}
 					} else if rmq.MsgType == RMQMsgTypeNormal {
+						if rmq.SeqID != 1 || rmq.SeqCnt != 1 {
+							t.Errorf("RMQ Normal send envelope mismatch: seq_id=%d seq_cnt=%d (want 1/1)", rmq.SeqID, rmq.SeqCnt)
+						}
 						sdk, err := UnmarshalSdkGameData(rmq.Data)
 						if err == nil && sdk.Name == "SDK" {
 							plain, derr := DecryptSDKPayload(sdk.Data)
@@ -750,13 +1034,22 @@ func TestMiHoYo_RealPionWebRTCLoopback(t *testing.T) {
 
 			case WSTypeWebRTC:
 				var m map[string]any
-				if json.Unmarshal(payload, &m) == nil && m["type"] == "answer" {
-					sdpStr, _ := m["sdp"].(string)
-					if err := pc.SetRemoteDescription(webrtc.SessionDescription{
-						Type: webrtc.SDPTypeAnswer,
-						SDP:  sdpStr,
-					}); err != nil {
-						t.Errorf("server SetRemoteDescription(answer): %v", err)
+				if json.Unmarshal(payload, &m) == nil {
+					switch m["type"] {
+					case "answer":
+						sdpStr, _ := m["sdp"].(string)
+						if err := pc.SetRemoteDescription(webrtc.SessionDescription{
+							Type: webrtc.SDPTypeAnswer,
+							SDP:  sdpStr,
+						}); err != nil {
+							t.Errorf("server SetRemoteDescription(answer): %v", err)
+						}
+					case "candidates":
+						if cand, _ := m["candidate"].(string); cand != "" {
+							mu.Lock()
+							gotTrickledCands++
+							mu.Unlock()
+						}
 					}
 				}
 			}
@@ -873,6 +1166,15 @@ func TestMiHoYo_RealPionWebRTCLoopback(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
+	if gotSigPath != "/rtc-sdk" {
+		t.Fatalf("signaling WS path = %q, want %q", gotSigPath, "/rtc-sdk")
+	}
+	if gotSigOrigin != "https://ys.mihoyo.com" {
+		t.Fatalf("signaling WS Origin = %q, want %q", gotSigOrigin, "https://ys.mihoyo.com")
+	}
+	if gotTrickledCands == 0 {
+		t.Fatal("expected local ICE candidates to be trickled over WSTypeWebRTC after answer")
+	}
 	if len(msgOrder) < 2 || msgOrder[0] != "start_game_req" || msgOrder[1] != "client_hello" {
 		t.Fatalf("signaling startup order WRONG: got %v, want [start_game_req, client_hello]", msgOrder)
 	}
@@ -1084,7 +1386,7 @@ func TestMiHoYoSession_MultiCodecOfferSelectsH264OpusOnly(t *testing.T) {
 			case WSTypeProxy:
 				pkt, err := UnmarshalPacket(payload)
 				if err == nil && pkt.CmdID == CmdStartGameReq {
-					rsp := &StartGameRsp{Retcode: 0, GameAppID: 4}
+					rsp := &StartGameRsp{Retcode: ResultCodeRtcSucc, GameAppID: 4}
 					sendWS(WSTypeProxy, (&Packet{CmdID: CmdStartGameRsp, Msg: rsp.Marshal()}).Marshal())
 				}
 
@@ -1235,5 +1537,183 @@ func TestMiHoYoSession_MultiCodecOfferSelectsH264OpusOnly(t *testing.T) {
 	}
 	if !strings.Contains(answerSDP, "stereo=1") {
 		t.Fatalf("miHoYo client answer missing stereo=1 on Opus fmtp:\n%s", answerSDP)
+	}
+}
+
+func TestMiHoYoSession_MultiSSRCAndFECFROfferNormalizedToUnifiedPlan(t *testing.T) {
+	// Live miHoYo offers can contain extra SSRCs (e.g. FEC-FR or secondary streams) inside one mid
+	// alongside FID RTX, which triggers Pion v4.0.10's Plan-B multi-track RTPReceiver nil panic.
+	// Verify NormalizeOfferSDPForUnifiedPlan strips non-FID ssrc-groups and extra SSRCs while
+	// preserving primary + FID RTX SSRCs, so UnifiedPlan SetRemoteDescription/CreateAnswer/SetLocalDescription
+	// succeeds and negotiates a=recvonly with H.264/Opus.
+	var (
+		mu           sync.Mutex
+		gotAnswerSDP string
+		answerDoneCh = make(chan struct{}, 1)
+	)
+
+	multiSSRCOfferSDP := strings.Join([]string{
+		"v=0",
+		"o=- 4611731400430051336 2 IN IP4 127.0.0.1",
+		"s=-",
+		"t=0 0",
+		"a=group:BUNDLE audio video data",
+		"a=msid-semantic: WMS stream0",
+		"m=audio 9 UDP/TLS/RTP/SAVPF 111",
+		"c=IN IP4 0.0.0.0",
+		"a=rtcp:9 IN IP4 0.0.0.0",
+		"a=ice-ufrag:planbufrag1234",
+		"a=ice-pwd:planbpwd1234567890123456",
+		"a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF",
+		"a=setup:actpass",
+		"a=mid:audio",
+		"a=sendonly",
+		"a=rtcp-mux",
+		"a=rtpmap:111 opus/48000/2",
+		"a=fmtp:111 minptime=10;useinbandfec=1",
+		"a=ssrc:1001 cname:audio1",
+		"a=ssrc:1001 msid:stream0 audio1",
+		"a=ssrc:1002 cname:audio2",
+		"a=ssrc:1002 msid:stream0 audio2",
+		"m=video 9 UDP/TLS/RTP/SAVPF 106 107",
+		"c=IN IP4 0.0.0.0",
+		"a=rtcp:9 IN IP4 0.0.0.0",
+		"a=ice-ufrag:planbufrag1234",
+		"a=ice-pwd:planbpwd1234567890123456",
+		"a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF",
+		"a=setup:actpass",
+		"a=mid:video",
+		"a=sendonly",
+		"a=rtcp-mux",
+		"a=rtpmap:106 H264/90000",
+		"a=fmtp:106 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+		"a=rtpmap:107 rtx/90000",
+		"a=fmtp:107 apt=106",
+		"a=ssrc-group:FID 2001 2002",
+		"a=ssrc-group:FEC-FR 2001 2003",
+		"a=ssrc:2001 cname:video1",
+		"a=ssrc:2001 msid:stream0 video1",
+		"a=ssrc:2002 cname:video1",
+		"a=ssrc:2002 msid:stream0 video1",
+		"a=ssrc:2003 cname:video1",
+		"a=ssrc:2003 msid:stream0 video1",
+		"a=ssrc:2004 cname:video_extra",
+		"a=ssrc:2004 msid:stream0 video_extra",
+		"m=application 9 UDP/DTLS/SCTP webrtc-datachannel",
+		"c=IN IP4 0.0.0.0",
+		"a=ice-ufrag:planbufrag1234",
+		"a=ice-pwd:planbpwd1234567890123456",
+		"a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF",
+		"a=setup:actpass",
+		"a=mid:data",
+		"a=sctp-port:5000",
+		"",
+	}, "\r\n")
+
+	normalized := NormalizeOfferSDPForUnifiedPlan(multiSSRCOfferSDP)
+	if !strings.Contains(normalized, "a=ssrc-group:FID 2001 2002") {
+		t.Fatalf("expected FID group preserved:\n%s", normalized)
+	}
+	if strings.Contains(normalized, "FEC-FR") || strings.Contains(normalized, "a=ssrc:2003") ||
+		strings.Contains(normalized, "a=ssrc:2004") || strings.Contains(normalized, "a=ssrc:1002") {
+		t.Fatalf("expected FEC-FR and secondary SSRCs stripped:\n%s", normalized)
+	}
+	if !strings.Contains(normalized, "a=ssrc:1001") || !strings.Contains(normalized, "a=ssrc:2001") || !strings.Contains(normalized, "a=ssrc:2002") {
+		t.Fatalf("expected primary + FID RTX SSRCs preserved:\n%s", normalized)
+	}
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	sigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var writeMu sync.Mutex
+		sendWS := func(msgType uint32, payload []byte) {
+			writeMu.Lock()
+			_ = conn.WriteMessage(websocket.BinaryMessage, MarshalWSFrame(msgType, payload))
+			writeMu.Unlock()
+		}
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			msgType, payload, err := UnmarshalWSFrame(raw)
+			if err != nil {
+				continue
+			}
+			switch msgType {
+			case WSTypeProxy:
+				pkt, err := UnmarshalPacket(payload)
+				if err == nil && pkt.CmdID == CmdStartGameReq {
+					rsp := &StartGameRsp{Retcode: ResultCodeRtcSucc, GameAppID: 100001}
+					sendWS(WSTypeProxy, (&Packet{CmdID: CmdStartGameRsp, Msg: rsp.Marshal()}).Marshal())
+				}
+			case WSTypeHandshake:
+				sendWS(WSTypeHandshake, []byte(`{"session_id":54321}`))
+				offerJSON, _ := json.Marshal(map[string]any{"type": "offer", "sdp": multiSSRCOfferSDP})
+				sendWS(WSTypeWebRTC, offerJSON)
+			case WSTypeWebRTC:
+				var m map[string]any
+				if json.Unmarshal(payload, &m) == nil && m["type"] == "answer" {
+					sdpStr, _ := m["sdp"].(string)
+					mu.Lock()
+					gotAnswerSDP = sdpStr
+					mu.Unlock()
+					select {
+					case answerDoneCh <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}
+	}))
+	defer sigSrv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(sigSrv.URL, "http")
+	sess, err := NewSession("mhy-unified-norm-1", session.CreateRequest{
+		GameID:   "bgi",
+		Protocol: "mihoyo",
+		MiHoYo: &session.MiHoYoConfig{
+			WSURL:     wsURL,
+			GameToken: "tok-unified",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := sess.Start(ctx); err != nil {
+		t.Fatalf("sess.Start: %v", err)
+	}
+
+	select {
+	case <-answerDoneCh:
+	case <-ctx.Done():
+		st := sess.Status()
+		t.Fatalf("timed out waiting for UnifiedPlan SDP answer (state=%s lastError=%q)", st.State, st.LastError)
+	}
+
+	if st := sess.Status(); st.LastError != "" {
+		t.Fatalf("unexpected LastError: %q", st.LastError)
+	}
+
+	mu.Lock()
+	ans := gotAnswerSDP
+	mu.Unlock()
+
+	if strings.Contains(ans, "a=inactive") {
+		t.Fatalf("answer must NOT negotiate a=inactive:\n%s", ans)
+	}
+	if strings.Count(ans, "a=recvonly") < 2 {
+		t.Fatalf("answer must negotiate a=recvonly for audio & video:\n%s", ans)
+	}
+	if !strings.Contains(ans, "H264/90000") || !strings.Contains(ans, "opus/48000/2") {
+		t.Fatalf("answer missing H264/Opus:\n%s", ans)
 	}
 }

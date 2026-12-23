@@ -187,22 +187,41 @@ import (
 
 var annexBStartCode = []byte{0x00, 0x00, 0x00, 0x01}
 
+const maxAwaitingIDRDrops = 90
+
 // VideoDecoder depacketizes RTP H.264 packets and decodes them into a FrameBuffer as BGR24.
 type VideoDecoder struct {
-	mu          sync.Mutex
-	dec         *C.cgm_h264_dec
-	closed      bool
-	frames      *FrameBuffer
-	depack      codecs.H264Packet
-	hasLastTS   bool
-	lastTS      uint32
-	auBuf       []byte
-	sps         []byte
-	pps         []byte
-	auHasSPS    bool
-	auHasPPS    bool
-	auHasIDR    bool
-	gotKeyFrame bool
+	mu               sync.Mutex
+	dec              *C.cgm_h264_dec
+	closed           bool
+	frames           *FrameBuffer
+	depack           codecs.H264Packet
+	hasLastTS        bool
+	lastTS           uint32
+	hasLastSeq       bool
+	lastSeq          uint16
+	auBuf            []byte
+	sps              []byte
+	pps              []byte
+	auHasSPS         bool
+	auHasPPS         bool
+	auHasIDR         bool
+	auHasVCL         bool
+	auCorrupted      bool
+	awaitingIDR      bool
+	awaitingIDRDrops int
+	gotKeyFrame      bool
+	needPLI          bool
+}
+
+// ConsumeNeedPLI returns true (and clears the flag) if packet loss or a decode error
+// occurred since the last check, indicating the caller should send an RTCP PLI.
+func (v *VideoDecoder) ConsumeNeedPLI() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	need := v.needPLI
+	v.needPLI = false
+	return need
 }
 
 // NewVideoDecoder creates a CGO FFmpeg H.264 decoder bound to frames.
@@ -232,7 +251,7 @@ func (v *VideoDecoder) FrameBuffer() *FrameBuffer {
 
 // ProcessRTP depacketizes an RTP H.264 packet (single NALU, STAP-A, FU-A) and decodes complete access units.
 func (v *VideoDecoder) ProcessRTP(pkt *rtp.Packet) (int, error) {
-	if pkt == nil || len(pkt.Payload) == 0 {
+	if pkt == nil {
 		return 0, nil
 	}
 
@@ -242,14 +261,49 @@ func (v *VideoDecoder) ProcessRTP(pkt *rtp.Packet) (int, error) {
 		return 0, ErrBufferClosed
 	}
 
+	if len(pkt.Payload) == 0 {
+		// Advance sequence tracking on consecutive padding-only RTP packets so WebRTC
+		// bandwidth probing does not trigger false sequence gaps on the next video packet.
+		if v.hasLastSeq && pkt.SequenceNumber-v.lastSeq == 1 {
+			v.lastSeq = pkt.SequenceNumber
+		}
+		return 0, nil
+	}
+
 	decodedTotal := 0
 
-	// If RTP timestamp changed while previous access unit was buffered (lost marker packet), flush previous AU.
+	// Detect RTP sequence gaps, duplicates, and out-of-order packets so missing
+	// fragments do not poison FFmpeg's H.264 reference picture buffer.
+	seqGap := false
+	if v.hasLastSeq {
+		delta := pkt.SequenceNumber - v.lastSeq
+		if delta == 0 || delta > 0x8000 {
+			// Duplicate or late out-of-order packet: skip without corrupting active AU.
+			return 0, nil
+		}
+		if delta > 1 {
+			seqGap = true
+			v.needPLI = true
+			v.awaitingIDR = true
+			v.awaitingIDRDrops = 0
+			if v.hasLastTS && pkt.Timestamp == v.lastTS && len(v.auBuf) > 0 {
+				v.auCorrupted = true
+			}
+		}
+	}
+	v.hasLastSeq = true
+	v.lastSeq = pkt.SequenceNumber
+
+	// If RTP timestamp changed while previous access unit was buffered (lost marker packet),
+	// drop the incomplete previous AU and request a keyframe instead of decoding garbage.
 	if v.hasLastTS && pkt.Timestamp != v.lastTS && len(v.auBuf) > 0 {
+		v.auCorrupted = true
+		v.awaitingIDR = true
+		v.awaitingIDRDrops = 0
+		v.needPLI = true
 		n, err := v.flushAULocked()
 		decodedTotal += n
 		if err != nil {
-			// Continue processing new access unit even if old incomplete AU errored.
 			_ = err
 		}
 	}
@@ -260,19 +314,37 @@ func (v *VideoDecoder) ProcessRTP(pkt *rtp.Packet) (int, error) {
 	naluType := pkt.Payload[0] & 0x1F
 	if naluType == 28 && len(pkt.Payload) >= 2 && (pkt.Payload[1]&0x80) != 0 {
 		v.depack = codecs.H264Packet{}
+	} else if naluType == 28 && seqGap {
+		// Continuation fragment arrived after a sequence gap: this AU is missing FU-A start/middle packets.
+		v.depack = codecs.H264Packet{}
+		v.auCorrupted = true
+		v.awaitingIDR = true
+		v.awaitingIDRDrops = 0
+		v.needPLI = true
+		if pkt.Marker {
+			_, _ = v.flushAULocked()
+		}
+		return decodedTotal, nil
 	} else if naluType != 28 {
 		v.depack = codecs.H264Packet{}
 	}
 
 	annexB, err := v.depack.Unmarshal(pkt.Payload)
 	if err != nil {
+		v.auCorrupted = true
+		v.awaitingIDR = true
+		v.awaitingIDRDrops = 0
+		v.needPLI = true
+		if pkt.Marker {
+			_, _ = v.flushAULocked()
+		}
 		return decodedTotal, err
 	}
 	if len(annexB) > 0 {
 		v.appendNALUsLocked(annexB)
 	}
 
-	if pkt.Marker && len(v.auBuf) > 0 {
+	if pkt.Marker && (len(v.auBuf) > 0 || v.auCorrupted) {
 		n, err := v.flushAULocked()
 		decodedTotal += n
 		return decodedTotal, err
@@ -309,6 +381,9 @@ func (v *VideoDecoder) appendNALUsLocked(annexB []byte) {
 			v.auHasPPS = true
 		case 5: // IDR slice
 			v.auHasIDR = true
+			v.auHasVCL = true
+		case 1, 2, 3, 4: // Non-IDR VCL slice
+			v.auHasVCL = true
 		}
 		v.auBuf = append(v.auBuf, annexBStartCode...)
 		v.auBuf = append(v.auBuf, nalu...)
@@ -321,9 +396,32 @@ func (v *VideoDecoder) flushAULocked() (int, error) {
 		v.auHasSPS = false
 		v.auHasPPS = false
 		v.auHasIDR = false
+		v.auHasVCL = false
+		v.auCorrupted = false
 	}()
+	if v.auCorrupted {
+		v.awaitingIDR = true
+		v.awaitingIDRDrops = 0
+		v.needPLI = true
+		return 0, nil
+	}
 	if len(v.auBuf) == 0 {
 		return 0, nil
+	}
+
+	if v.awaitingIDR && !v.auHasIDR {
+		if !v.auHasVCL {
+			// SPS/PPS/SEI only: keep cached parameter sets cleanly without decoding VCL.
+			return 0, nil
+		}
+		if v.awaitingIDRDrops < maxAwaitingIDRDrops {
+			v.awaitingIDRDrops++
+			v.needPLI = true
+			return 0, nil
+		}
+		// 3s safety valve for intra-refresh streams without IDR: resume decoding.
+		v.awaitingIDR = false
+		v.awaitingIDRDrops = 0
 	}
 
 	payload := v.auBuf
@@ -343,10 +441,22 @@ func (v *VideoDecoder) flushAULocked() (int, error) {
 	}
 
 	if v.auHasIDR {
+		v.awaitingIDR = false
+		v.awaitingIDRDrops = 0
 		v.gotKeyFrame = true
 	}
 
-	return v.decodePacketLocked(payload)
+	n, err := v.decodePacketLocked(payload)
+	if err != nil {
+		v.awaitingIDR = true
+		v.awaitingIDRDrops = 0
+		v.needPLI = true
+	} else if v.auHasVCL && n == 0 {
+		v.needPLI = true
+	} else if v.auHasIDR && n > 0 {
+		v.needPLI = false
+	}
+	return n, err
 }
 
 func (v *VideoDecoder) decodePacketLocked(data []byte) (int, error) {
