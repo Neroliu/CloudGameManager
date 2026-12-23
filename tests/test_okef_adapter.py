@@ -254,3 +254,111 @@ async def test_installer_git_lfs_root_and_submodule_and_opt_in_submodules(tmp_pa
     assert str(repo_dir) in lfs_cmds[0] and lfs_cmds[0][-2:] == ["lfs", "pull"]
     assert str(sub_dir) in lfs_cmds[1] and lfs_cmds[1][-2:] == ["lfs", "pull"]
     assert any("insteadOf=https://github.com/" in arg for arg in lfs_cmds[0])
+
+
+@pytest.mark.asyncio
+async def test_installer_git_lfs_mirror_fast_path_sha256_and_fallback(tmp_path: Path):
+    import hashlib
+    from unittest.mock import patch
+    from cloudgame_manager.installer import (
+        _is_git_smudge_skip_command,
+        build_github_lfs_media_url,
+        parse_git_lfs_ls_files,
+        parse_git_lfs_pointer,
+        parse_github_owner_repo,
+    )
+
+    # 1. Pure helper checks: smudge-skip detection & URL/pointer parsing
+    assert _is_git_smudge_skip_command(["git", "clone", "--depth", "1", "https://example.com/a.git", "dir"]) is True
+    assert _is_git_smudge_skip_command(["git", "-C", "/tmp/r", "checkout", "-B", "main", "FETCH_HEAD"]) is True
+    assert _is_git_smudge_skip_command(["git", "-C", "/tmp/r", "-c", "a=b", "submodule", "update"]) is True
+    assert _is_git_smudge_skip_command(["git", "-C", "/tmp/r", "lfs", "pull"]) is False
+    assert _is_git_smudge_skip_command(["git", "-C", "/tmp/r", "lfs", "checkout"]) is False
+    assert _is_git_smudge_skip_command(["python", "-m", "pip", "install", "foo"]) is False
+
+    assert parse_github_owner_repo("https://gh-proxy.com/https://github.com/Neroliu/ok-end-field.git", "https://gh-proxy.com/") == ("Neroliu", "ok-end-field")
+    assert parse_github_owner_repo("https://github.com/Neroliu/ok-end-field", "https://gh-proxy.com") == ("Neroliu", "ok-end-field")
+    assert parse_github_owner_repo("https://gitee.com/foo/bar.git", "https://gh-proxy.com/") is None
+
+    blob = b"fake-onnx-model-binary-content-1234567890"
+    oid = hashlib.sha256(blob).hexdigest()
+    ptr_text = f"version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {len(blob)}\n"
+    assert parse_git_lfs_pointer(ptr_text) == (oid, len(blob))
+    assert parse_git_lfs_ls_files(f"{oid} - assets/best.onnx\n") == [(oid, False, "assets/best.onnx")]
+    assert build_github_lfs_media_url("Neroliu", "ok-end-field", "a" * 40, "assets/best model.onnx", "https://gh-proxy.com") == (
+        f"https://gh-proxy.com/https://media.githubusercontent.com/media/Neroliu/ok-end-field/{'a' * 40}/assets/best%20model.onnx"
+    )
+
+    # 2. Mirror fast-path populates <git_dir>/lfs/objects/<oid[:2]>/<oid[2:4]>/<oid> & runs local `git lfs checkout`
+    cfg = ManagerConfig(data_dir=tmp_path / "data")
+    cfg.ensure_dirs()
+    installer = GameInstaller(cfg, GameCatalog(), SettingsStore(cfg), InstanceStore(cfg), LogManager(cfg))
+
+    repo_dir = tmp_path / "repo"
+    git_dir = repo_dir / ".git"
+    (repo_dir / "assets").mkdir(parents=True)
+    git_dir.mkdir(parents=True)
+    (repo_dir / ".gitattributes").write_text("*.onnx filter=lfs diff=lfs merge=lfs -text\n", encoding="utf-8")
+    (repo_dir / "assets" / "best.onnx").write_text(ptr_text, encoding="utf-8")
+
+    job = JobRecord(job_id="j_lfs", game_id="okef", action="install", log_file=str(cfg.job_logs_dir / "j_lfs.log"))
+    run_cmds: list[list[str]] = []
+    downloaded_urls: list[str] = []
+
+    async def fake_git_capture(git_bin, rdir, args):
+        if args == ["remote", "get-url", "origin"]:
+            return 0, "https://gh-proxy.com/https://github.com/Neroliu/ok-end-field.git"
+        if args == ["rev-parse", "HEAD"]:
+            return 0, "b" * 40
+        if args == ["rev-parse", "--git-dir"]:
+            return 0, ".git"
+        if args == ["lfs", "ls-files", "--long"]:
+            return 0, f"{oid} - assets/best.onnx"
+        return 1, ""
+
+    async def fake_download(url, tmp_path_arg, expected_oid, expected_size):
+        downloaded_urls.append(url)
+        assert expected_oid == oid
+        assert expected_size == len(blob)
+        tmp_path_arg.write_bytes(blob)
+        return len(blob), 0.01
+
+    async def fake_run(j, cmd, cwd=None):
+        run_cmds.append(cmd)
+        return 0, "ok"
+
+    installer._git_capture_stdout = fake_git_capture  # type: ignore[method-assign]
+    installer._download_lfs_object_to_file = fake_download  # type: ignore[method-assign]
+    installer._run_command = fake_run  # type: ignore[method-assign]
+
+    with patch("cloudgame_manager.installer.shutil.which", return_value="/usr/bin/git-lfs"):
+        await installer._sync_git_lfs(job, "git", repo_dir, mirror_prefix="https://gh-proxy.com/")
+
+    obj_path = git_dir / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
+    assert obj_path.is_file() and obj_path.read_bytes() == blob
+    assert downloaded_urls == [
+        f"https://gh-proxy.com/https://media.githubusercontent.com/media/Neroliu/ok-end-field/{'b' * 40}/assets/best.onnx"
+    ]
+    assert len(run_cmds) == 1 and run_cmds[0][-2:] == ["lfs", "checkout"]
+
+    # 3. Second sync reuses verified local cache with ZERO HTTP download
+    run_cmds.clear()
+    downloaded_urls.clear()
+    with patch("cloudgame_manager.installer.shutil.which", return_value="/usr/bin/git-lfs"):
+        await installer._sync_git_lfs(job, "git", repo_dir, mirror_prefix="https://gh-proxy.com/")
+    assert downloaded_urls == []
+    assert len(run_cmds) == 1 and run_cmds[0][-2:] == ["lfs", "checkout"]
+
+    # 4. Mirror failure cleans up and falls back cleanly to native `git lfs pull`
+    obj_path.unlink()
+    run_cmds.clear()
+
+    async def failing_download(url, tmp_path_arg, expected_oid, expected_size):
+        tmp_path_arg.write_bytes(b"corrupted-html-502")
+        raise InstallerError("SHA256 校验不匹配")
+
+    installer._download_lfs_object_to_file = failing_download  # type: ignore[method-assign]
+    with patch("cloudgame_manager.installer.shutil.which", return_value="/usr/bin/git-lfs"):
+        await installer._sync_git_lfs(job, "git", repo_dir, mirror_prefix="https://gh-proxy.com/")
+    assert not obj_path.exists()
+    assert len(run_cmds) == 1 and run_cmds[0][-2:] == ["lfs", "pull"]

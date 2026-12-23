@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
+import re
 import secrets
 import shutil
 import sys
+import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+
+import httpx
 
 from cloudgame_manager.catalog import GameCatalog
 from cloudgame_manager.config import ManagerConfig, sanitize_account_tag
@@ -57,6 +63,100 @@ def _dir_uses_git_lfs(target_dir: Path) -> bool:
         return "filter=lfs" in gitattributes.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return False
+
+
+_GITHUB_HTTPS_RE = re.compile(r"https://github\.com/([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", re.IGNORECASE)
+_LFS_LS_FILES_RE = re.compile(r"^([0-9a-fA-F]{64})\s+([*-])\s+(.+)$")
+_LFS_OID_RE = re.compile(r"^oid\s+sha256:([0-9a-fA-F]{64})\s*$", re.MULTILINE)
+_LFS_SIZE_RE = re.compile(r"^size\s+(\d+)\s*$", re.MULTILINE)
+_GIT_SMUDGE_SKIP_SUBCOMMANDS = frozenset({"clone", "fetch", "checkout", "reset", "submodule"})
+
+
+def _is_git_smudge_skip_command(cmd: list[str]) -> bool:
+    """Return True for git clone/fetch/checkout/reset/submodule so LFS smudge never blocks before _sync_git_lfs()."""
+    if not cmd:
+        return False
+    exe = Path(cmd[0]).name.lower()
+    if exe not in ("git", "git.exe"):
+        return False
+    i = 1
+    while i < len(cmd):
+        arg = cmd[i]
+        if arg in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
+            i += 2
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        return arg in _GIT_SMUDGE_SKIP_SUBCOMMANDS
+    return False
+
+
+def parse_github_owner_repo(remote_url: str, mirror_prefix: str = "") -> tuple[str, str] | None:
+    """Extract (owner, repo) from a GitHub HTTPS URL, stripping any configured or embedded mirror prefix."""
+    raw = (remote_url or "").strip()
+    if not raw:
+        return None
+    prefix = (mirror_prefix or "").strip()
+    if prefix:
+        norm_prefix = prefix if prefix.endswith("/") else (prefix + "/")
+        if raw.startswith(norm_prefix):
+            raw = raw[len(norm_prefix) :]
+        elif raw.startswith(prefix):
+            raw = raw[len(prefix) :].lstrip("/")
+    m = _GITHUB_HTTPS_RE.search(raw)
+    if not m:
+        return None
+    owner, repo = m.group(1).strip(), m.group(2).strip()
+    if not owner or not repo:
+        return None
+    return owner, repo
+
+
+def parse_git_lfs_pointer(text: str) -> tuple[str, int] | None:
+    """Parse a Git LFS v1 pointer file into (sha256_oid, size_bytes)."""
+    if not text or "https://git-lfs.github.com/spec/v1" not in text:
+        return None
+    oid_m = _LFS_OID_RE.search(text)
+    size_m = _LFS_SIZE_RE.search(text)
+    if not oid_m or not size_m:
+        return None
+    return oid_m.group(1).lower(), int(size_m.group(1))
+
+
+def parse_git_lfs_ls_files(output: str) -> list[tuple[str, bool, str]]:
+    """Parse `git lfs ls-files --long` lines into [(oid, is_checked_out, rel_path), ...]."""
+    entries: list[tuple[str, bool, str]] = []
+    for raw_line in (output or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _LFS_LS_FILES_RE.match(line)
+        if m:
+            entries.append((m.group(1).lower(), m.group(2) == "*", m.group(3)))
+    return entries
+
+
+def build_github_lfs_media_url(owner: str, repo: str, ref: str, rel_path: str, mirror_prefix: str) -> str:
+    """Build mirror-accelerated GitHub LFS media URL for direct download."""
+    prefix = (mirror_prefix or "").strip()
+    if prefix and not prefix.endswith("/"):
+        prefix += "/"
+    clean_path = rel_path.replace("\\", "/").lstrip("/")
+    encoded_path = urllib.parse.quote(clean_path, safe="/")
+    media_url = f"https://media.githubusercontent.com/media/{owner}/{repo}/{ref}/{encoded_path}"
+    return f"{prefix}{media_url}" if prefix else media_url
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest().lower()
 
 
 class GameInstaller:
@@ -151,7 +251,7 @@ class GameInstaller:
             file_path=log_path,
         )
 
-    def _build_cmd_env(self) -> dict[str, str]:
+    def _build_cmd_env(self, *, extra_env: dict[str, str] | None = None) -> dict[str, str]:
         env = dict(os.environ)
         settings = self.settings_store.get()
         if settings.http_proxy:
@@ -161,6 +261,8 @@ class GameInstaller:
             env["HTTPS_PROXY"] = settings.https_proxy
             env["https_proxy"] = settings.https_proxy
         env["PYTHONUNBUFFERED"] = "1"
+        if extra_env:
+            env.update(extra_env)
         return env
 
     async def _run_command(
@@ -169,12 +271,16 @@ class GameInstaller:
         cmd: list[str],
         *,
         cwd: Path | None = None,
+        extra_env: dict[str, str] | None = None,
     ) -> tuple[int, str]:
+        eff_extra = dict(extra_env or {})
+        if _is_git_smudge_skip_command(cmd) and "GIT_LFS_SKIP_SMUDGE" not in eff_extra:
+            eff_extra["GIT_LFS_SKIP_SMUDGE"] = "1"
         self._emit_job_log(job, f"$ {' '.join(cmd)}")
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(cwd) if cwd else None,
-            env=self._build_cmd_env(),
+            env=self._build_cmd_env(extra_env=eff_extra or None),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             limit=1024 * 1024,
@@ -208,6 +314,174 @@ class GameInstaller:
         if rc != 0:
             self._emit_job_log(job, f"更新 origin 远程地址失败（继续使用现有 remote）: {tail}", level="WARNING")
 
+    async def _git_capture_stdout(self, git_bin: str, repo_dir: Path, args: list[str]) -> tuple[int, str]:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                git_bin,
+                "-C",
+                str(repo_dir),
+                *args,
+                env=self._build_cmd_env(),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out, _ = await proc.communicate()
+            return proc.returncode or 0, out.decode("utf-8", errors="replace").strip()
+        except Exception:
+            return -1, ""
+
+    async def _download_lfs_object_to_file(self, url: str, tmp_path: Path, expected_oid: str, expected_size: int | None) -> tuple[int, float]:
+        """Stream an LFS object from mirror URL to tmp_path while verifying SHA-256 and optional size."""
+        settings = self.settings_store.get()
+        proxy_url = settings.https_proxy or settings.http_proxy or None
+        timeout = httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)
+        client_kwargs: dict[str, Any] = {"follow_redirects": True, "timeout": timeout}
+        if proxy_url:
+            client_kwargs["proxy"] = proxy_url
+
+        started = time.monotonic()
+        digest = hashlib.sha256()
+        total_bytes = 0
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            async with client.stream("GET", url) as resp:
+                if resp.status_code != 200:
+                    raise InstallerError(f"HTTP {resp.status_code}")
+                with tmp_path.open("wb") as fh:
+                    async for chunk in resp.aiter_bytes(chunk_size=256 * 1024):
+                        if not chunk:
+                            continue
+                        fh.write(chunk)
+                        digest.update(chunk)
+                        total_bytes += len(chunk)
+
+        actual_oid = digest.hexdigest().lower()
+        if actual_oid != expected_oid.lower():
+            raise InstallerError(
+                f"SHA256 校验不匹配 (expected={expected_oid[:12]}, got={actual_oid[:12]}, bytes={total_bytes})"
+            )
+        if expected_size is not None and expected_size > 0 and total_bytes != expected_size:
+            raise InstallerError(f"文件大小不匹配 (expected={expected_size}, got={total_bytes})")
+        elapsed = max(0.001, time.monotonic() - started)
+        return total_bytes, elapsed
+
+    async def _try_sync_git_lfs_via_mirror(
+        self,
+        job: JobRecord,
+        git_bin: str,
+        lfs_dir: Path,
+        *,
+        mirror_prefix: str,
+    ) -> bool:
+        """Download Git LFS objects through git_mirror_prefix via media.githubusercontent.com + local checkout.
+
+        Git LFS is two-stage: batch metadata hits github.com (covered by insteadOf), but the actual
+        object download redirects to objects/media.githubusercontent.com which bypasses github.com insteadOf.
+        Populating <git_dir>/lfs/objects/<oid[:2]>/<oid[2:4]>/<oid> directly via mirror + SHA256 check
+        and then running `git lfs checkout` keeps downloads fast and falls back cleanly on any error.
+        """
+        prefix = (mirror_prefix or "").strip()
+        if not prefix or not (lfs_dir / ".git").exists():
+            return False
+
+        rc_url, origin_url = await self._git_capture_stdout(git_bin, lfs_dir, ["remote", "get-url", "origin"])
+        if rc_url != 0 or not origin_url:
+            return False
+        parsed_repo = parse_github_owner_repo(origin_url, prefix)
+        if parsed_repo is None:
+            return False
+        owner, repo = parsed_repo
+
+        rc_sha, commit_sha = await self._git_capture_stdout(git_bin, lfs_dir, ["rev-parse", "HEAD"])
+        if rc_sha != 0 or not commit_sha:
+            return False
+
+        rc_gd, git_dir_raw = await self._git_capture_stdout(git_bin, lfs_dir, ["rev-parse", "--git-dir"])
+        if rc_gd != 0 or not git_dir_raw:
+            return False
+        git_dir = Path(git_dir_raw)
+        if not git_dir.is_absolute():
+            git_dir = (lfs_dir / git_dir).resolve()
+
+        rc_ls, ls_out = await self._git_capture_stdout(git_bin, lfs_dir, ["lfs", "ls-files", "--long"])
+        if rc_ls != 0:
+            return False
+        entries = parse_git_lfs_ls_files(ls_out)
+        if not entries:
+            return True
+
+        tmp_dir = git_dir / "lfs" / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        downloaded_count = 0
+        cached_count = 0
+        for oid, is_checked_out, rel_path in entries:
+            obj_path = git_dir / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
+            if obj_path.is_file() and obj_path.stat().st_size > 0:
+                try:
+                    if await asyncio.to_thread(_sha256_file, obj_path) == oid:
+                        cached_count += 1
+                        continue
+                    obj_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+            # Inspect pointer size if working-tree file is still a small pointer file
+            expected_size: int | None = None
+            wt_file = lfs_dir / rel_path
+            if wt_file.is_file():
+                try:
+                    if wt_file.stat().st_size <= 2048:
+                        ptr = parse_git_lfs_pointer(wt_file.read_text(encoding="utf-8", errors="ignore"))
+                        if ptr and ptr[0] == oid:
+                            expected_size = ptr[1]
+                    elif is_checked_out and await asyncio.to_thread(_sha256_file, wt_file) == oid:
+                        # Already checked out and matches SHA256; seed cache locally without network
+                        obj_path.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_copy = tmp_dir / f"{oid}.{uuid.uuid4().hex[:8]}.tmp"
+                        shutil.copy2(wt_file, tmp_copy)
+                        os.replace(tmp_copy, obj_path)
+                        cached_count += 1
+                        continue
+                except OSError:
+                    pass
+
+            media_url = build_github_lfs_media_url(owner, repo, commit_sha, rel_path, prefix)
+            tmp_file = tmp_dir / f"{oid}.{uuid.uuid4().hex[:8]}.tmp"
+            self._emit_job_log(job, f"通过镜像拉取 Git LFS 文件 ({lfs_dir.name}): {rel_path}")
+            try:
+                size_bytes, elapsed = await self._download_lfs_object_to_file(media_url, tmp_file, oid, expected_size)
+                obj_path.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(tmp_file, obj_path)
+                downloaded_count += 1
+                mb = size_bytes / (1024 * 1024)
+                speed_mb = mb / elapsed
+                self._emit_job_log(
+                    job,
+                    f"镜像 LFS 下载并校验成功: {rel_path} ({mb:.2f} MB, {speed_mb:.2f} MB/s, sha256={oid[:12]})",
+                )
+            except Exception as err:
+                tmp_file.unlink(missing_ok=True)
+                self._emit_job_log(
+                    job,
+                    f"通过镜像下载 LFS 文件失败 ({rel_path}: {err})，将回退原生 git lfs pull",
+                    level="WARNING",
+                )
+                return False
+
+        self._emit_job_log(
+            job,
+            f"Git LFS 镜像缓存就绪 ({lfs_dir.name}: 新下载 {downloaded_count} 个，复用缓存 {cached_count} 个)，执行本地 git lfs checkout...",
+        )
+        rc_co, tail_co = await self._run_command(job, [git_bin, "-C", str(lfs_dir), "lfs", "checkout"])
+        if rc_co != 0:
+            self._emit_job_log(
+                job,
+                f"git lfs checkout 失败 ({lfs_dir.name}: {tail_co})，将回退原生 git lfs pull",
+                level="WARNING",
+            )
+            return False
+        return True
+
     async def _sync_git_lfs(
         self,
         job: JobRecord,
@@ -234,6 +508,9 @@ class GameInstaller:
         mirror_args = _git_mirror_config_args(mirror_prefix)
         for lfs_dir in lfs_dirs:
             self._emit_job_log(job, f"拉取 Git LFS 资源 ({lfs_dir.name})...")
+            if mirror_prefix.strip():
+                if await self._try_sync_git_lfs_via_mirror(job, git_bin, lfs_dir, mirror_prefix=mirror_prefix):
+                    continue
             rc, tail = await self._run_command(
                 job,
                 [git_bin, "-C", str(lfs_dir), *mirror_args, "lfs", "pull"],
