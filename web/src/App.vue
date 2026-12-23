@@ -13,8 +13,17 @@ import {
   KeyRound,
   Cloud,
   ArrowUpCircle,
+  X,
 } from 'lucide-vue-next'
-import { applyTheme, refreshAll, refreshOverview, store, verifyAndSaveToken, type NavTab } from './stores/manager'
+import {
+  applyTheme,
+  dismissUpdateBanner,
+  refreshAll,
+  refreshOverview,
+  store,
+  verifyAndSaveToken,
+  type NavTab,
+} from './stores/manager'
 import DashboardView from './views/DashboardView.vue'
 import CatalogView from './views/CatalogView.vue'
 import QueueView from './views/QueueView.vue'
@@ -163,6 +172,49 @@ onBeforeUnmount(() => {
       </div>
 
       <main class="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6">
+        <!-- First-entry / available self-update reminder banner -->
+        <div
+          v-if="
+            store.authenticated &&
+            store.updateStatus?.update_available &&
+            store.updateBannerDismissedSha !== (store.updateStatus.remote_sha || 'dismissed') &&
+            !['pending', 'running'].includes(store.updateStatus.active_job?.status || '')
+          "
+          class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/40 bg-amber-500/12 px-4 py-3 text-xs text-amber-200"
+        >
+          <div class="flex items-start gap-2.5 min-w-0">
+            <ArrowUpCircle class="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+            <div class="min-w-0">
+              <div class="font-semibold text-amber-200">
+                发现 CloudGameManager 新版本
+                <span class="ml-1 font-mono text-[11px] text-amber-300/90">
+                  ({{ (store.updateStatus.current_sha || '?').slice(0, 8) }} → {{ (store.updateStatus.remote_sha || 'latest').slice(0, 8) }})
+                </span>
+              </div>
+              <div v-if="store.updateStatus.commits?.[0]?.message" class="mt-0.5 truncate text-[11px] text-amber-100/80">
+                最新提交：{{ store.updateStatus.commits[0].message }}
+              </div>
+            </div>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              class="rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-300"
+              @click="store.activeTab = 'settings'"
+            >
+              前往更新
+            </button>
+            <button
+              type="button"
+              class="rounded-lg border border-amber-300/30 p-1.5 text-amber-200/80 hover:bg-amber-500/20 hover:text-amber-100"
+              title="稍后提醒"
+              @click="dismissUpdateBanner"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
         <DashboardView v-if="store.activeTab === 'dashboard'" />
         <CatalogView v-else-if="store.activeTab === 'catalog'" />
         <QueueView v-else-if="store.activeTab === 'queue'" />
@@ -224,7 +276,9 @@ onBeforeUnmount(() => {
             ? 'border-emerald-500/40 bg-emerald-950/90 text-emerald-200'
             : t.kind === 'error'
               ? 'border-rose-500/40 bg-rose-950/90 text-rose-200'
-              : 'border-sky-500/40 bg-slate-900/95 text-sky-200'
+              : t.kind === 'warn'
+                ? 'border-amber-400/50 bg-amber-950/95 text-amber-200'
+                : 'border-sky-500/40 bg-slate-900/95 text-sky-200'
         "
       >
         {{ t.text }}

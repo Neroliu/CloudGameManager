@@ -16,7 +16,7 @@ export type NavTab = 'dashboard' | 'catalog' | 'queue' | 'browser' | 'logs' | 's
 
 export interface ToastItem {
   id: number
-  kind: 'success' | 'error' | 'info'
+  kind: 'success' | 'error' | 'info' | 'warn'
   text: string
 }
 
@@ -43,6 +43,10 @@ export const store = reactive({
   } as QueueSnapshot,
   settings: null as ManagerSettings | null,
   updateStatus: null as SelfUpdateStatus | null,
+  autoUpdateChecked: false,
+  autoUpdateChecking: false,
+  updateBannerDismissedSha: '',
+  lastNotifiedUpdateSha: '',
 
   activeJobDrawer: null as JobRecord | null,
   toasts: [] as ToastItem[],
@@ -54,13 +58,13 @@ export function applyTheme(theme: 'dark' | 'light') {
   document.documentElement.classList.toggle('light', theme === 'light')
 }
 
-export function notify(text: string, kind: 'success' | 'error' | 'info' = 'info') {
+export function notify(text: string, kind: 'success' | 'error' | 'info' | 'warn' = 'info', durationMs = 4000) {
   const id = toastSeq++
   store.toasts.push({ id, kind, text })
   setTimeout(() => {
     const idx = store.toasts.findIndex((t) => t.id === id)
     if (idx !== -1) store.toasts.splice(idx, 1)
-  }, 4000)
+  }, durationMs)
 }
 
 function handleErr(err: unknown, silent = false) {
@@ -139,6 +143,50 @@ export async function refreshUpdateStatus(silent = true) {
   }
 }
 
+export function dismissUpdateBanner() {
+  const sha = String(store.updateStatus?.remote_sha || '').trim() || 'dismissed'
+  store.updateBannerDismissedSha = sha
+}
+
+function notifyIfUpdateAvailable(status: SelfUpdateStatus | null) {
+  if (!status || !status.update_available) return
+  const remoteKey = String(status.remote_sha || '').trim() || 'latest'
+  if (store.lastNotifiedUpdateSha === remoteKey) return
+  store.lastNotifiedUpdateSha = remoteKey
+  const shortSha = remoteKey === 'latest' ? 'latest' : remoteKey.slice(0, 12)
+  notify(`发现 CloudGameManager 新版本 (${shortSha})，可点击顶部提示前往更新`, 'warn', 6500)
+}
+
+export async function autoCheckUpdateOnEntry() {
+  if (!store.authenticated || store.autoUpdateChecked || store.autoUpdateChecking) return
+  const activeStatus = store.updateStatus?.active_job?.status
+  if (activeStatus === 'pending' || activeStatus === 'running') {
+    store.autoUpdateChecked = true
+    return
+  }
+  store.autoUpdateChecked = true
+  store.autoUpdateChecking = true
+  try {
+    const res = await apiRequest<SelfUpdateStatus>('/api/manager/update/check', {
+      method: 'POST',
+      body: {},
+    })
+    store.updateStatus = res.data
+    notifyIfUpdateAvailable(res.data)
+  } catch (err) {
+    if (err instanceof UnauthorizedError) {
+      store.autoUpdateChecked = false
+      handleErr(err, true)
+      return
+    }
+    // Silent on background network/git failures during first-entry auto-check;
+    // still surface cached update notice if already known.
+    notifyIfUpdateAvailable(store.updateStatus)
+  } finally {
+    store.autoUpdateChecking = false
+  }
+}
+
 export async function refreshAll() {
   store.loading = true
   try {
@@ -150,6 +198,9 @@ export async function refreshAll() {
     ])
   } finally {
     store.loading = false
+  }
+  if (store.authenticated) {
+    void autoCheckUpdateOnEntry()
   }
 }
 
