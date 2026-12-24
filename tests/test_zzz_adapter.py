@@ -112,6 +112,10 @@ async def test_zzz_execute_queued_task_and_abort():
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers.get("authorization") == "Bearer tok-zzz"
         if request.url.path == "/api/task/run":
+            import json as _json
+
+            sent = _json.loads(request.content.decode("utf-8"))
+            assert sent["max_queue_time"] == 2400
             return httpx.Response(
                 200,
                 json={"success": True, "message": "started", "data": {"running": True, "run_id": "zzz-1"}},
@@ -145,6 +149,7 @@ async def test_zzz_execute_queued_task_and_abort():
             game_id="zzz",
             kind="run_tasks",
             account_tag="acc1",
+            timeout_sec=2400,
             payload={"poll_interval": 0.01},
         )
         res = await adapter.execute_queued_task(

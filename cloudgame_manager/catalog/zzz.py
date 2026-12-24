@@ -186,6 +186,9 @@ class ZzzAdapter(GameAdapter):
                 payload=payload,
             )
 
+        raw_q_timeout = payload.get("max_queue_time")
+        eff_q_timeout = int(raw_q_timeout) if raw_q_timeout is not None else int(task.timeout_sec or 0)
+
         if task.kind == "single_task":
             task_name = payload.get("task") or (payload.get("tasks") or ["one_dragon"])[0]
             body: dict[str, Any] = {
@@ -194,6 +197,8 @@ class ZzzAdapter(GameAdapter):
                 "exit_browser_after": bool(payload.get("exit_browser_after", True)),
                 "notify": bool(payload.get("notify", False)),
             }
+            if eff_q_timeout > 0:
+                body["max_queue_time"] = eff_q_timeout
             start_path = "/api/task/single"
         else:
             body = {
@@ -202,6 +207,8 @@ class ZzzAdapter(GameAdapter):
                 "exit_browser_after": bool(payload.get("exit_browser_after", True)),
                 "notify": bool(payload.get("notify", False)),
             }
+            if eff_q_timeout > 0:
+                body["max_queue_time"] = eff_q_timeout
             start_path = "/api/task/run"
 
         return await self._dispatch_and_poll_http_task(
