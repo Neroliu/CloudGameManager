@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Download, RefreshCw, FileText } from 'lucide-vue-next'
+import { Download, RefreshCw, FileText, Trash2 } from 'lucide-vue-next'
 import { apiRequest, withTokenQuery } from '../api/client'
 import { notify, store } from '../stores/manager'
 import type { LogFileItem } from '../types'
@@ -8,6 +8,7 @@ import LogTerminal from '../components/LogTerminal.vue'
 
 const selectedChannel = ref('manager')
 const logFiles = ref<LogFileItem[]>([])
+const cleaning = ref(false)
 
 const channels = computed(() => {
   const base = [
@@ -31,6 +32,22 @@ async function loadFiles() {
     logFiles.value = res.data
   } catch (err) {
     notify(err instanceof Error ? err.message : String(err), 'error')
+  }
+}
+
+async function cleanupExpiredLogs() {
+  cleaning.value = true
+  try {
+    const res = await apiRequest<{ deleted_files: number; freed_bytes: number; retention_days: number }>(
+      '/api/logs/cleanup',
+      { method: 'POST', body: {} },
+    )
+    notify(res.message || '过期日志清理完成', 'success')
+    await loadFiles()
+  } catch (err) {
+    notify(err instanceof Error ? err.message : String(err), 'error')
+  } finally {
+    cleaning.value = false
   }
 }
 
@@ -85,15 +102,25 @@ onMounted(loadFiles)
       <div class="flex items-center justify-between">
         <div class="flex items-center gap-2">
           <FileText class="h-4 w-4 text-sky-400" />
-          <h3 class="text-sm font-semibold">磁盘落盘日志文件（自动轮转）</h3>
+          <h3 class="text-sm font-semibold">磁盘落盘日志文件（自动轮转 · 默认保留 7 天）</h3>
         </div>
-        <button
-          type="button"
-          class="elevated-card inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs hover:border-sky-400/60"
-          @click="loadFiles"
-        >
-          <RefreshCw class="h-3 w-3" /> 刷新列表
-        </button>
+        <div class="flex items-center gap-2">
+          <button
+            type="button"
+            :disabled="cleaning"
+            class="elevated-card inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs hover:border-amber-400/60 disabled:opacity-50"
+            @click="cleanupExpiredLogs"
+          >
+            <Trash2 class="h-3.5 w-3.5 text-amber-300" /> {{ cleaning ? '清理中...' : '清理过期日志' }}
+          </button>
+          <button
+            type="button"
+            class="elevated-card inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs hover:border-sky-400/60"
+            @click="loadFiles"
+          >
+            <RefreshCw class="h-3 w-3" /> 刷新列表
+          </button>
+        </div>
       </div>
 
       <div v-if="logFiles.length === 0" class="mt-3 text-xs text-muted">暂无日志文件。</div>

@@ -152,3 +152,77 @@ def test_stores_persist_atomically(tmp_path: Path):
         h_store.append(QueuedTask(task_id=f"t{idx}", game_id="okww", kind="run_tasks", status="completed"))
     recent = QueueHistoryStore(cfg, max_items=3).list_recent(limit=10)
     assert [t.task_id for t in recent] == ["t4", "t3", "t2"]
+
+
+def test_cleanup_expired_logs_prunes_old_files_and_protects_active_and_compat(tmp_path: Path):
+    import os
+    import time
+
+    cfg = ManagerConfig.from_env(data_dir=tmp_path, log_retention_days=7)
+    lm = LogManager(cfg)
+    lm.setup()
+    try:
+        now_ts = time.time()
+        old_ts = now_ts - 10 * 86400
+        fresh_ts = now_ts - 2 * 86400
+
+        def _touch(path: Path, mtime: float, content: str = "x" * 64) -> Path:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+            os.utime(path, (mtime, mtime))
+            return path
+
+        # Active manager.log even if old mtime must be protected
+        mgr_log = _touch(cfg.logs_dir / "manager.log", old_ts)
+        # Expired rotated backup & old job log should be deleted
+        old_backup = _touch(cfg.logs_dir / "manager.log.1", old_ts)
+        old_job = _touch(cfg.job_logs_dir / "job123.log", old_ts)
+        fresh_job = _touch(cfg.job_logs_dir / "job456.log", fresh_ts)
+
+        # Game logs: active process.log / headless_server.log protected, old debug/runs/backups deleted
+        okww_proc = _touch(cfg.game_dir("okww") / "logs" / "process.log", old_ts)
+        okww_llm_old = _touch(cfg.game_dir("okww") / "logs" / "llm_vision" / "old.jpg", old_ts)
+        okww_compat_old = _touch(cfg.game_dir("okww") / "logs" / ".compat" / "runtime.bin", old_ts)
+        m7a_run_old = _touch(cfg.game_dir("m7a") / "logs" / "runs" / "run_old.json", old_ts)
+        m7a_run_new = _touch(cfg.game_dir("m7a") / "logs" / "runs" / "run_new.json", fresh_ts)
+        zzz_live = _touch(cfg.game_dir("zzz") / "logs" / "headless_server.log", old_ts)
+        zzz_rot_old = _touch(cfg.game_dir("zzz") / "logs" / "headless_server.log.1", old_ts)
+
+        # Symlink outside logs dir must never be unlinked or followed
+        outside = _touch(tmp_path / "outside_secret.txt", old_ts)
+        sym = cfg.logs_dir / "link.log"
+        sym.symlink_to(outside)
+
+        # retention_days=0 disables cleanup completely
+        noop = lm.cleanup_expired_logs(retention_days=0, now=now_ts)
+        assert noop["enabled"] is False
+        assert noop["deleted_files"] == 0
+        assert old_job.is_file()
+
+        res = lm.cleanup_expired_logs(retention_days=7, now=now_ts)
+        assert res["enabled"] is True
+        assert res["retention_days"] == 7
+        assert res["deleted_files"] == 5
+        assert res["freed_bytes"] >= 5 * 64
+
+        # Deleted
+        assert not old_backup.exists()
+        assert not old_job.exists()
+        assert not okww_llm_old.exists()
+        assert not m7a_run_old.exists()
+        assert not zzz_rot_old.exists()
+        # Empty nested llm_vision dir pruned, while jobs/ root kept
+        assert not (cfg.game_dir("okww") / "logs" / "llm_vision").exists()
+        assert cfg.job_logs_dir.is_dir()
+
+        # Preserved
+        assert mgr_log.is_file()
+        assert fresh_job.is_file()
+        assert okww_proc.is_file()
+        assert okww_compat_old.is_file()
+        assert m7a_run_new.is_file()
+        assert zzz_live.is_file()
+        assert outside.is_file()
+        assert sym.is_symlink()
+    finally:
+        lm.shutdown()

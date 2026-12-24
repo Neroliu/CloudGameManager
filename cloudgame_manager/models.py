@@ -45,6 +45,7 @@ class ManagerSettings:
     browser_extra_args: list[str] = field(default_factory=list)
     default_task_timeout_sec: int = 1800
     default_login_ttl_sec: int = 300
+    log_retention_days: int = 7
     auto_wake_on_proxy: bool = False
     self_update_repo_url: str = "https://github.com/Neroliu/CloudGameManager.git"
     self_update_branch: str = "main"

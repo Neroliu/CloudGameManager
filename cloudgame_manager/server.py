@@ -189,10 +189,12 @@ class ManagerRuntime:
         self.process_manager.start_background_monitor()
         self.queue_manager.start()
         self.self_updater.start_scheduler()
+        self.log_manager.start_background_cleanup(lambda: self.settings_store.get().log_retention_days)
         await self.process_manager.start_auto_start_games()
 
     async def shutdown(self) -> None:
         logger.info("CloudGameManager shutting down...")
+        await self.log_manager.stop_background_cleanup()
         await self.self_updater.stop_scheduler()
         await self.queue_manager.shutdown()
         await self.process_manager.shutdown_all()
@@ -699,6 +701,11 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
                 if idle_min < 0:
                     raise ValueError("原生侧车空闲超时分钟数不能小于 0")
                 body["native_sidecar_idle_timeout_minutes"] = idle_min
+            if body.get("log_retention_days") is not None:
+                retention_days = int(body["log_retention_days"])
+                if retention_days < 0:
+                    raise ValueError("日志保留天数不能小于 0")
+                body["log_retention_days"] = retention_days
             if "self_update_check_time" in body and body["self_update_check_time"] is not None:
                 body["self_update_check_time"] = validate_hhmm(str(body["self_update_check_time"]))
             updated = runtime.settings_store.update(body)
@@ -1037,6 +1044,32 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
             return unauthorized()
         return JSONResponse(envelope(True, "ok", runtime.log_manager.list_log_files()))
 
+    async def log_cleanup(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        try:
+            body = await _read_json_body(request)
+        except ValueError as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
+        raw_days = body.get("retention_days")
+        if raw_days is not None:
+            try:
+                days = int(raw_days)
+                if days < 0:
+                    raise ValueError("retention_days 不能小于 0")
+            except (TypeError, ValueError) as err:
+                return JSONResponse(envelope(False, str(err)), status_code=400)
+        else:
+            days = runtime.settings_store.get().log_retention_days
+        res = await asyncio.to_thread(runtime.log_manager.cleanup_expired_logs, days)
+        freed_mb = res["freed_bytes"] / (1024.0 * 1024.0)
+        msg = (
+            f"已清理 {res['deleted_files']} 个过期日志文件（释放 {freed_mb:.2f} MB，保留 {res['retention_days']} 天）"
+            if res["enabled"]
+            else "日志过期清理已关闭（保留天数为 0）"
+        )
+        return JSONResponse(envelope(True, msg, res))
+
     async def log_file_download(request: Request) -> Response:
         if not is_authorized(request):
             return unauthorized()
@@ -1209,6 +1242,7 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
         Route("/api/queue/events/stream", queue_events_stream, methods=["GET"]),
         Route("/api/logs/channels", log_channels, methods=["GET"]),
         Route("/api/logs/files", log_files, methods=["GET"]),
+        Route("/api/logs/cleanup", log_cleanup, methods=["POST"]),
         Route("/api/logs/files/{file_path:path}", log_file_download, methods=["GET"]),
         Route("/api/logs/{channel}/stream", log_stream, methods=["GET"]),
         Route("/api/logs/{channel}", log_recent, methods=["GET"]),

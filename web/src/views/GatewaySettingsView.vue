@@ -35,6 +35,7 @@ const form = reactive<ManagerSettings>({
   browser_extra_args: [],
   default_task_timeout_sec: 1800,
   default_login_ttl_sec: 300,
+  log_retention_days: 7,
   auto_wake_on_proxy: false,
   self_update_repo_url: 'https://github.com/Neroliu/CloudGameManager.git',
   self_update_branch: 'main',
@@ -412,6 +413,10 @@ onMounted(async () => {
           <div>
             <label class="mb-1 block text-xs text-muted">登录会话默认 TTL（秒）</label>
             <input v-model.number="form.default_login_ttl_sec" type="number" class="input-field" />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs text-muted">日志保留天数（天，0 表示不自动清理）</label>
+            <input v-model.number="form.log_retention_days" type="number" min="0" class="input-field" />
           </div>
           <div>
             <label class="mb-1 block text-xs text-muted">默认窗口宽度（px）</label>

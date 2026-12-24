@@ -275,6 +275,7 @@ export interface ManagerSettings {
   browser_extra_args: string[]
   default_task_timeout_sec: number
   default_login_ttl_sec: number
+  log_retention_days?: number
   auto_wake_on_proxy: boolean
   self_update_repo_url: string
   self_update_branch: string

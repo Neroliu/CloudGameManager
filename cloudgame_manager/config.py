@@ -104,6 +104,7 @@ class ManagerConfig:
     log_level: str = "INFO"
     log_max_mb: int = 10
     log_backups: int = 10
+    log_retention_days: int = 7
     browser_cdp_port: int = 9222
     login_browser_cdp_port: int = 9223
     native_sidecar_port: int = 9225
@@ -131,6 +132,7 @@ class ManagerConfig:
 
         explicit: set[str] = set()
         for env_key, setting_key in (
+            ("CGM_LOG_RETENTION_DAYS", "log_retention_days"),
             ("CGM_BROWSER_PATH", "browser_path"),
             ("CGM_BROWSER_HEADLESS", "browser_headless"),
             ("CGM_BROWSER_CDP_PORT", "browser_cdp_port"),
@@ -164,6 +166,7 @@ class ManagerConfig:
             log_level=os.environ.get("CGM_LOG_LEVEL", "INFO").strip().upper() or "INFO",
             log_max_mb=max(1, _env_int("CGM_LOG_MAX_MB", 10)),
             log_backups=max(1, _env_int("CGM_LOG_BACKUPS", 10)),
+            log_retention_days=max(0, _env_int("CGM_LOG_RETENTION_DAYS", 7)),
             browser_cdp_port=_env_int("CGM_BROWSER_CDP_PORT", 9222),
             login_browser_cdp_port=_env_int("CGM_LOGIN_BROWSER_CDP_PORT", 9223),
             native_sidecar_port=_env_int("CGM_NATIVE_SIDECAR_PORT", 9225),

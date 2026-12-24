@@ -4,15 +4,40 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import threading
+import time
 from collections import deque
+from collections.abc import Callable
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
 from cloudgame_manager.config import ManagerConfig
+
+_PROTECTED_ACTIVE_LOG_NAMES = frozenset(
+    {
+        "manager.log",
+        "browser.log",
+        "native_sidecar.log",
+        "queue.log",
+        "process.log",
+        "headless_server.log",
+        "ok-ww.log",
+        "ok-ww_error.log",
+        "ok-ef.log",
+        "ok-ef_error.log",
+        "ok-nte.log",
+        "ok-nte_error.log",
+        "launcher.log",
+        "launcher_error.log",
+        "one_dragon.log",
+    }
+)
+_PROTECTED_SUBDIR_NAMES = frozenset({".compat"})
+_DEFAULT_CLEANUP_INTERVAL_SEC = 6 * 3600.0
 
 _SECRET_PATTERNS = [
     re.compile(r"(Bearer\s+)[A-Za-z0-9._\-~+/=]{4,}", re.IGNORECASE),
@@ -169,6 +194,8 @@ class LogManager:
         self._buffers: dict[str, LogRingBuffer] = {}
         self._file_handlers: dict[str, RotatingFileHandler] = {}
         self._configured = False
+        self._cleanup_task: asyncio.Task[None] | None = None
+        self._cleanup_stopping = False
 
     def register_secret(self, value: str) -> None:
         if value and len(value.strip()) >= 4:
@@ -388,6 +415,164 @@ class LogManager:
         if not candidate.is_file():
             return None
         return candidate
+
+    def cleanup_expired_logs(
+        self,
+        retention_days: int | None = None,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Delete expired log files & debug artifacts under data/logs and data/games/*/logs.
+
+        Protects active file handles, live main log files, symlinks, and runtime `.compat` dirs.
+        A retention_days value of 0 disables automatic deletion.
+        """
+        days = int(self.config.log_retention_days if retention_days is None else retention_days)
+        if days <= 0:
+            return {
+                "enabled": False,
+                "retention_days": 0,
+                "deleted_files": 0,
+                "deleted_dirs": 0,
+                "freed_bytes": 0,
+                "skipped_active": 0,
+            }
+
+        now_ts = time.time() if now is None else float(now)
+        cutoff_ts = now_ts - float(days) * 86400.0
+
+        with self._lock:
+            active_paths = {
+                Path(h.baseFilename).resolve()
+                for h in self._file_handlers.values()
+                if getattr(h, "baseFilename", "")
+            }
+
+        scan_roots: list[Path] = []
+        if self.config.logs_dir.is_dir():
+            scan_roots.append(self.config.logs_dir.resolve())
+        if self.config.games_dir.is_dir():
+            for child in sorted(self.config.games_dir.iterdir()):
+                if child.is_symlink() or not child.is_dir():
+                    continue
+                glog = child / "logs"
+                if glog.is_dir() and not glog.is_symlink():
+                    scan_roots.append(glog.resolve())
+
+        protected_roots = set(scan_roots) | {self.config.job_logs_dir.resolve()}
+        deleted_files = 0
+        deleted_dirs = 0
+        freed_bytes = 0
+        skipped_active = 0
+
+        for root in scan_roots:
+            # Walk bottom-up so empty subdirectories can be pruned cleanly after removing old files
+            for dirpath, dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
+                cur_dir = Path(dirpath)
+                try:
+                    rel_parts = cur_dir.relative_to(root).parts
+                except ValueError:
+                    continue
+                if any(part in _PROTECTED_SUBDIR_NAMES for part in rel_parts):
+                    continue
+
+                for fname in filenames:
+                    p = cur_dir / fname
+                    if p.is_symlink():
+                        continue
+                    try:
+                        resolved = p.resolve()
+                    except OSError:
+                        continue
+                    if resolved in active_paths:
+                        skipped_active += 1
+                        continue
+                    # Protect live top-level main log files (rotated backups like *.log.1 or *.log.2026-* are cleaned)
+                    if cur_dir == root and fname in _PROTECTED_ACTIVE_LOG_NAMES:
+                        skipped_active += 1
+                        continue
+                    try:
+                        st = p.stat()
+                    except OSError:
+                        continue
+                    if st.st_mtime < cutoff_ts:
+                        try:
+                            p.unlink()
+                            deleted_files += 1
+                            freed_bytes += max(0, int(st.st_size))
+                        except OSError:
+                            pass
+
+                # Prune now-empty nested directories (never remove root log dirs or jobs/)
+                if cur_dir.resolve() not in protected_roots:
+                    try:
+                        if not any(cur_dir.iterdir()):
+                            cur_dir.rmdir()
+                            deleted_dirs += 1
+                    except OSError:
+                        pass
+
+        result = {
+            "enabled": True,
+            "retention_days": days,
+            "deleted_files": deleted_files,
+            "deleted_dirs": deleted_dirs,
+            "freed_bytes": freed_bytes,
+            "skipped_active": skipped_active,
+        }
+        if deleted_files > 0:
+            logging.getLogger("cloudgame_manager.logs").info(
+                "Expired log cleanup finished (retention=%dd): deleted=%d files, freed=%.2f MB",
+                days,
+                deleted_files,
+                freed_bytes / (1024.0 * 1024.0),
+            )
+        return result
+
+    def start_background_cleanup(
+        self,
+        retention_days_provider: Callable[[], int] | None = None,
+        *,
+        interval_sec: float = _DEFAULT_CLEANUP_INTERVAL_SEC,
+    ) -> None:
+        """Start periodic background log retention cleanup task."""
+        if self._cleanup_task is not None and not self._cleanup_task.done():
+            return
+        self._cleanup_stopping = False
+        interval = max(60.0, float(interval_sec))
+
+        async def _loop() -> None:
+            while not self._cleanup_stopping:
+                try:
+                    days = (
+                        int(retention_days_provider())
+                        if retention_days_provider is not None
+                        else int(self.config.log_retention_days)
+                    )
+                    await asyncio.to_thread(self.cleanup_expired_logs, days)
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:
+                    logging.getLogger("cloudgame_manager.logs").warning(
+                        "Periodic expired log cleanup failed: %s", exc
+                    )
+                try:
+                    await asyncio.sleep(interval)
+                except asyncio.CancelledError:
+                    break
+
+        self._cleanup_task = asyncio.create_task(_loop(), name="LogRetentionCleanup")
+
+    async def stop_background_cleanup(self) -> None:
+        self._cleanup_stopping = True
+        task = self._cleanup_task
+        self._cleanup_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     def shutdown(self) -> None:
         with self._lock:

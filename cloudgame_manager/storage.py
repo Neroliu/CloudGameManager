@@ -47,6 +47,7 @@ class SettingsStore:
             native_sidecar_port=self._config.native_sidecar_port,
             native_sidecar_idle_timeout_minutes=self._config.native_sidecar_idle_timeout_minutes,
             browser_idle_timeout_sec=self._config.browser_idle_timeout_sec,
+            log_retention_days=self._config.log_retention_days,
             self_update_repo_url=self._config.self_update_repo_url,
             self_update_branch=self._config.self_update_branch,
             self_update_auto_check=self._config.self_update_auto_check,
