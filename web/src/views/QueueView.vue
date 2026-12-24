@@ -16,6 +16,7 @@ const DEFAULT_TASK_BY_GAME: Record<string, string> = {
   okef: 'DailyTask',
   oknte: 'DailyRoutineTask',
   bgi: 'one_dragon',
+  zzz: 'one_dragon',
 }
 
 const enqueueForm = reactive({

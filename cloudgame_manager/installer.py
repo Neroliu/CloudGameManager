@@ -824,7 +824,7 @@ class GameInstaller:
         auto_restart: bool = False,
         auto_wake: bool = True,
         browser_mode: str = "cdp",
-        transport_mode: str = "browser",
+        transport_mode: str | None = None,
         skip_deps: bool = False,
         reinstall: bool = False,
     ) -> JobRecord:
@@ -835,8 +835,13 @@ class GameInstaller:
         if active is not None:
             raise InstallerError(f"游戏 {game_id} 正在执行 {active.action} 任务 ({active.job_id})，请稍候")
 
+        raw_transport = (
+            transport_mode
+            if (transport_mode is not None and str(transport_mode).strip())
+            else adapter.spec.default_transport_mode
+        )
         try:
-            normalized_transport_mode = validate_transport_mode(transport_mode)
+            normalized_transport_mode = validate_transport_mode(str(raw_transport))
         except ValueError as err:
             raise InstallerError(str(err)) from err
 
@@ -1118,7 +1123,7 @@ class GameInstaller:
                     auto_wake=auto_wake if existing is None else existing.auto_wake,
                     browser_mode=browser_mode or (existing.browser_mode if existing else "cdp"),
                     transport_mode=validate_transport_mode(
-                        transport_mode or (existing.transport_mode if existing else "browser")
+                        transport_mode or (existing.transport_mode if existing else adapter.spec.default_transport_mode)
                     ),
                     extra_env=dict(existing.extra_env) if existing else {},
                     installed_at=existing.installed_at if existing else now,

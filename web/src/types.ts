@@ -22,6 +22,7 @@ export interface GameSpec {
   sync_submodules?: boolean
   runtime_type?: 'python' | 'dotnet' | 'binary' | string
   preferred_viewport?: [number, number] | null
+  default_transport_mode?: 'browser' | 'native'
   docs_url: string
 }
 

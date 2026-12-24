@@ -23,6 +23,7 @@ import (
 	"github.com/neroliu/cloudgame-manager/native-webrtc/internal/session"
 	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -56,6 +57,12 @@ type Session struct {
 	dc                    *webrtc.DataChannel
 	ws                    *websocket.Conn
 	ctlWS                 *websocket.Conn
+	udpBridge             *nativeUDPBridge
+	isNativeTerminal      bool
+	plainFirstFrameLogged atomic.Bool
+	plainDecodeErrs       atomic.Int32
+	plainLastKeyReqNano   atomic.Int64
+	plainLastDecodedNano  atomic.Int64
 	ctlReady              bool
 	ctlLastPong           time.Time
 	sessionIDStr          string
@@ -204,18 +211,60 @@ func (s *Session) Start(ctx context.Context) error {
 		return errors.New("mihoyo: ws_url is required")
 	}
 
+	terminalType := s.cfg.TerminalType
+	if terminalType == 0 {
+		terminalType = DefaultTerminalType
+	}
+	isNativeTerminal := terminalType > 0 && terminalType <= 4
+	s.mu.Lock()
+	s.isNativeTerminal = isNativeTerminal
+	s.mu.Unlock()
+
+	var udpBridge *nativeUDPBridge
+	if isNativeTerminal && strings.TrimSpace(s.cfg.GameSvrAddr) != "" && s.cfg.RTCUDPPort > 0 {
+		host := ExtractCandidateHost(s.cfg.GameSvrAddr)
+		bridge, bridgeErr := newNativeUDPBridge(
+			s.id,
+			host,
+			s.cfg.RTCUDPPort,
+			s.handlePlaintextVideoRTP,
+			s.handlePlaintextAudioRTP,
+		)
+		if bridgeErr != nil {
+			s.setError(fmt.Sprintf("native udp bridge failed: %v", bridgeErr))
+			return bridgeErr
+		}
+		udpBridge = bridge
+		s.mu.Lock()
+		s.udpBridge = bridge
+		s.mu.Unlock()
+		log.Printf("[mihoyo:%s] native UDP bridge active 127.0.0.1:%d <-> %s:%d (terminal=%d)",
+			s.id, bridge.LocalPort(), host, s.cfg.RTCUDPPort, terminalType)
+	}
+
 	// Configure pion MediaEngine with ONLY the codecs cgm-webrtc can decode (H.264 + Opus),
 	// and register default RTCP interceptors (NACK + Receiver Reports) so UDP packet loss
 	// triggers retransmission instead of corrupting the H.264 reference picture buffer.
 	me := &webrtc.MediaEngine{}
 	if err := media.RegisterSupportedCodecs(me); err != nil {
+		if udpBridge != nil {
+			udpBridge.Close()
+		}
 		return fmt.Errorf("mihoyo: register codecs: %w", err)
 	}
 	ir := &interceptor.Registry{}
 	if err := webrtc.RegisterDefaultInterceptors(me, ir); err != nil {
+		if udpBridge != nil {
+			udpBridge.Close()
+		}
 		return fmt.Errorf("mihoyo: register interceptors: %w", err)
 	}
+	se := webrtc.SettingEngine{}
+	if udpBridge != nil {
+		se.SetIncludeLoopbackCandidate(true)
+	}
 	api := webrtc.NewAPI(
+		webrtc.WithSettingEngine(se),
 		webrtc.WithMediaEngine(me),
 		webrtc.WithInterceptorRegistry(ir),
 	)
@@ -223,6 +272,9 @@ func (s *Session) Start(ctx context.Context) error {
 		SDPSemantics: webrtc.SDPSemanticsUnifiedPlan,
 	})
 	if err != nil {
+		if udpBridge != nil {
+			udpBridge.Close()
+		}
 		return fmt.Errorf("mihoyo: NewPeerConnection: %w", err)
 	}
 
@@ -251,10 +303,6 @@ func (s *Session) Start(ctx context.Context) error {
 	sdkVersion := strings.TrimSpace(s.cfg.SDKVersion)
 	if sdkVersion == "" {
 		sdkVersion = DefaultSDKVersion
-	}
-	terminalType := s.cfg.TerminalType
-	if terminalType == 0 {
-		terminalType = DefaultTerminalType
 	}
 	linkMs := uint32(time.Since(startBegin).Milliseconds())
 	if linkMs == 0 {
@@ -626,7 +674,12 @@ func (s *Session) handleWebRTCSignaling(pc *webrtc.PeerConnection, payload []byt
 		sdpStr = NormalizeOfferSDPForUnifiedPlan(sdpStr)
 		normSummary := SummarizeOfferSDP(sdpStr)
 		log.Printf("[mihoyo:%s] offer sdp raw=[%s] normalized=[%s]", s.id, rawSummary, normSummary)
-		if s.cfg.GameSvrAddr != "" && s.cfg.RTCUDPPort > 0 {
+		s.mu.Lock()
+		bridge := s.udpBridge
+		s.mu.Unlock()
+		if bridge != nil {
+			sdpStr = RewriteSDPCandidates(sdpStr, bridge.LocalHost(), bridge.LocalPort())
+		} else if s.cfg.GameSvrAddr != "" && s.cfg.RTCUDPPort > 0 {
 			sdpStr = RewriteSDPCandidates(sdpStr, s.cfg.GameSvrAddr, s.cfg.RTCUDPPort)
 		}
 		if err := pc.SetRemoteDescription(webrtc.SessionDescription{
@@ -660,6 +713,9 @@ func (s *Session) handleWebRTCSignaling(pc *webrtc.PeerConnection, payload []byt
 		local := pc.LocalDescription()
 		if local == nil {
 			local = &ans
+		}
+		if bridge != nil {
+			bridge.ConfigureFromAnswerSDP(local.SDP)
 		}
 		ansBytes, _ := json.Marshal(map[string]any{
 			"type": "answer",
@@ -723,7 +779,15 @@ func (s *Session) handleWebRTCSignaling(pc *webrtc.PeerConnection, payload []byt
 			return
 		}
 		init.Candidate = strings.TrimPrefix(init.Candidate, "a=")
-		if s.cfg.GameSvrAddr != "" && s.cfg.RTCUDPPort > 0 {
+		s.mu.Lock()
+		bridge := s.udpBridge
+		s.mu.Unlock()
+		if bridge != nil {
+			if strings.Contains(strings.ToLower(init.Candidate), " tcp ") {
+				return
+			}
+			init.Candidate = RewriteCandidate(init.Candidate, bridge.LocalHost(), bridge.LocalPort())
+		} else if s.cfg.GameSvrAddr != "" && s.cfg.RTCUDPPort > 0 {
 			init.Candidate = RewriteCandidate(init.Candidate, s.cfg.GameSvrAddr, s.cfg.RTCUDPPort)
 		}
 		if err := pc.AddICECandidate(init); err != nil {
@@ -818,8 +882,14 @@ func (s *Session) handleProxyPacket(pkt Packet) {
 		})
 
 		if !already {
-			// ONLY AFTER StartGameRsp(retcode==0) send "client hello" (WSTypeHandshake=3) to start RTC stream!
+			// ONLY AFTER StartGameRsp(retcode==1) send "client hello" (WSTypeHandshake=3) to start RTC stream!
+			s.mu.Lock()
+			nativeTerm := s.isNativeTerminal
+			s.mu.Unlock()
 			hello := []byte(`{"client_type":"web","type":"client hello"}`)
+			if nativeTerm {
+				hello = []byte(`{"type":"client hello"}`)
+			}
 			if err := s.writeWSFrame(WSTypeHandshake, hello); err != nil {
 				s.signalStartRsp(fmt.Errorf("write client hello failed: %w", err))
 				return
@@ -1467,6 +1537,53 @@ func (s *Session) readVideoTrack(pc *webrtc.PeerConnection, track *webrtc.TrackR
 	}
 }
 
+func (s *Session) handlePlaintextVideoRTP(pkt *rtp.Packet) {
+	if s.videoDec == nil || pkt == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	reqKeyFrame := func() {
+		prev := s.plainLastKeyReqNano.Load()
+		if prev != 0 && time.Duration(now-prev) < time.Second {
+			return
+		}
+		if s.plainLastKeyReqNano.CompareAndSwap(prev, now) {
+			s.sendKeyFrameReq()
+		}
+	}
+	n, err := s.videoDec.ProcessRTP(pkt)
+	if err != nil {
+		if c := s.plainDecodeErrs.Add(1); c <= 3 {
+			log.Printf("[mihoyo:%s] native plaintext video decode error (%d/3): %v", s.id, c, err)
+		}
+		reqKeyFrame()
+		return
+	}
+	if n > 0 {
+		s.plainLastDecodedNano.Store(now)
+		if s.plainFirstFrameLogged.CompareAndSwap(false, true) {
+			fw, fh, _, cs, _ := s.frames.Stats()
+			log.Printf("[mihoyo:%s] first video frame decoded (native plaintext RTP) %dx%d color_space=%s", s.id, fw, fh, cs)
+		}
+		s.mu.Lock()
+		if s.state == session.StateConnecting {
+			s.state = session.StateStreaming
+		}
+		s.mu.Unlock()
+	}
+	lastDec := s.plainLastDecodedNano.Load()
+	if s.videoDec.ConsumeNeedPLI() || (lastDec > 0 && time.Duration(now-lastDec) >= 2*time.Second) {
+		reqKeyFrame()
+	}
+}
+
+func (s *Session) handlePlaintextAudioRTP(pkt *rtp.Packet) {
+	if s.audioDec == nil || pkt == nil {
+		return
+	}
+	_ = s.audioDec.ProcessRTP(pkt)
+}
+
 func (s *Session) readAudioTrack(track *webrtc.TrackRemote) {
 	defer s.wg.Done()
 	for {
@@ -1961,6 +2078,7 @@ func (s *Session) Close() error {
 	}
 	ws := s.ws
 	ctlWS := s.ctlWS
+	udpBridge := s.udpBridge
 	dc := s.dc
 	pc := s.pc
 	gameToken := s.cfg.GameToken
@@ -1999,6 +2117,9 @@ func (s *Session) Close() error {
 	}
 	if pc != nil {
 		_ = pc.Close()
+	}
+	if udpBridge != nil {
+		udpBridge.Close()
 	}
 
 	s.wg.Wait()

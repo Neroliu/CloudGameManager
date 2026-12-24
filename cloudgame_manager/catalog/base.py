@@ -218,6 +218,7 @@ class GameSpec:
     sync_submodules: bool = False
     runtime_type: str = "python"  # "python" | "dotnet" | "binary"
     preferred_viewport: tuple[int, int] | None = None
+    default_transport_mode: str = "browser"
     docs_url: str = ""
 
     def to_dict(self) -> dict[str, Any]:

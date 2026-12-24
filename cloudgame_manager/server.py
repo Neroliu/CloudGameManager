@@ -475,7 +475,7 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
                 auto_restart=bool(body.get("auto_restart", False)),
                 auto_wake=bool(body.get("auto_wake", True)),
                 browser_mode=str(body.get("browser_mode", "cdp")),
-                transport_mode=str(body.get("transport_mode", "browser")),
+                transport_mode=str(body["transport_mode"]) if body.get("transport_mode") else None,
                 skip_deps=bool(body.get("skip_deps", False)),
                 reinstall=reinstall,
             )
