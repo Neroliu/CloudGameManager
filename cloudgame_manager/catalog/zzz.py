@@ -199,6 +199,8 @@ class ZzzAdapter(GameAdapter):
             }
             if eff_q_timeout > 0:
                 body["max_queue_time"] = eff_q_timeout
+            if "use_paid_time" in payload and payload.get("use_paid_time") is not None:
+                body["use_paid_time"] = bool(payload["use_paid_time"])
             start_path = "/api/task/single"
         else:
             body = {
@@ -209,6 +211,8 @@ class ZzzAdapter(GameAdapter):
             }
             if eff_q_timeout > 0:
                 body["max_queue_time"] = eff_q_timeout
+            if "use_paid_time" in payload and payload.get("use_paid_time") is not None:
+                body["use_paid_time"] = bool(payload["use_paid_time"])
             start_path = "/api/task/run"
 
         return await self._dispatch_and_poll_http_task(

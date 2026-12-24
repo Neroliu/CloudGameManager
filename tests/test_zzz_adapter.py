@@ -116,6 +116,7 @@ async def test_zzz_execute_queued_task_and_abort():
 
             sent = _json.loads(request.content.decode("utf-8"))
             assert sent["max_queue_time"] == 2400
+            assert sent["use_paid_time"] is True
             return httpx.Response(
                 200,
                 json={"success": True, "message": "started", "data": {"running": True, "run_id": "zzz-1"}},
@@ -150,7 +151,7 @@ async def test_zzz_execute_queued_task_and_abort():
             kind="run_tasks",
             account_tag="acc1",
             timeout_sec=2400,
-            payload={"poll_interval": 0.01},
+            payload={"poll_interval": 0.01, "use_paid_time": True},
         )
         res = await adapter.execute_queued_task(
             client=client,
