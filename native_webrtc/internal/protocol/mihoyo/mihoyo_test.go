@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -1837,5 +1838,30 @@ func TestStartupConfigPacketsAndModifiers(t *testing.T) {
 	}
 	if got := (&SdkDeviceInfo{GameToken: "tok", SDKVersion: "6.2.0.25", TerminalType: 5, TransportProtocol: "udp"}).Marshal(); len(got) == 0 {
 		t.Fatalf("SdkDeviceInfo.Marshal empty")
+	}
+}
+
+func TestControlChannelExpiryFallbackHelpers(t *testing.T) {
+	if !isMiHoYoControlHost("cg-gz26-wss-telecom-cg_cn_mix1.mhystatic.com") {
+		t.Fatalf("expected *.mhystatic.com to match miHoYo control host")
+	}
+	if !isMiHoYoControlHost("rtc.mihoyo.com") || !isMiHoYoControlHost("rtc.hoyoverse.com") {
+		t.Fatalf("expected mihoyo/hoyoverse hosts to match")
+	}
+	if isMiHoYoControlHost("evil.example.com") {
+		t.Fatalf("unexpected non-miHoYo host matched")
+	}
+	if !isExpiredCertErr(errors.New("x509: certificate has expired or is not yet valid")) {
+		t.Fatalf("expected expired cert error string to match")
+	}
+	if isExpiredCertErr(errors.New("x509: certificate signed by unknown authority")) {
+		t.Fatalf("non-expiry cert error must not match isExpiredCertErr")
+	}
+	tlsCfg := makeExpiryTolerantTLSConfig("cg-gz26-wss-telecom-cg_cn_mix1.mhystatic.com")
+	if tlsCfg == nil || tlsCfg.VerifyPeerCertificate == nil {
+		t.Fatalf("expected VerifyPeerCertificate callback")
+	}
+	if err := tlsCfg.VerifyPeerCertificate(nil, nil); err == nil {
+		t.Fatalf("expected error on empty peer certificates")
 	}
 }

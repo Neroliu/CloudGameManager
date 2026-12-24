@@ -2,6 +2,8 @@ package mihoyo
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -465,6 +467,7 @@ func (s *Session) wirePeerCallbacks(pc *webrtc.PeerConnection) {
 
 		dc.OnOpen(func() {
 			s.dcOpen.Store(true)
+			log.Printf("[mihoyo:%s] rtcDataChannel open label=%q", s.id, dc.Label())
 			s.events.Publish(session.Event{Type: "datachannel_open", Payload: dc.Label()})
 			s.sendStartupConfigOnce("datachannel open")
 		})
@@ -1129,6 +1132,7 @@ func (s *Session) dialControlChannel(sessionIDStr string, sessionIDNum uint32) {
 	)
 	for _, rawURL := range candidates {
 		target := rawURL
+		var targetHost string
 		if u, parseErr := url.Parse(rawURL); parseErr == nil {
 			switch strings.ToLower(u.Scheme) {
 			case "https":
@@ -1136,6 +1140,7 @@ func (s *Session) dialControlChannel(sessionIDStr string, sessionIDNum uint32) {
 			case "http":
 				u.Scheme = "ws"
 			}
+			targetHost = u.Hostname()
 			if sessionIDStr != "" {
 				q := u.Query()
 				if q.Get("sessionId") == "" {
@@ -1148,6 +1153,18 @@ func (s *Session) dialControlChannel(sessionIDStr string, sessionIDNum uint32) {
 		conn, _, err = dialer.Dial(target, s.wsDialHeaders())
 		if err == nil && conn != nil {
 			break
+		}
+		// Some miHoYo GameControlChannel (:5443) edge nodes carry an expired *.mhystatic.com
+		// certificate while port 443 is renewed. Retry with full CA-chain + hostname verification
+		// anchored within the cert's validity window if strict TLS failed solely due to expiry.
+		if isExpiredCertErr(err) && isMiHoYoControlHost(targetHost) {
+			log.Printf("[mihoyo:%s] GameControlChannel strict TLS expired (%s), retrying with CA+hostname verification ignoring expiry", s.id, redactURL(target))
+			fallbackDialer := dialer
+			fallbackDialer.TLSClientConfig = makeExpiryTolerantTLSConfig(targetHost)
+			conn, _, err = fallbackDialer.Dial(target, s.wsDialHeaders())
+			if err == nil && conn != nil {
+				break
+			}
 		}
 		log.Printf("[mihoyo:%s] GameControlChannel dial failed (%s): %v", s.id, redactURL(target), err)
 	}
@@ -2133,4 +2150,58 @@ func (s *Session) Close() error {
 		_ = s.audioDec.Close()
 	}
 	return nil
+}
+
+func isExpiredCertErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var certErr x509.CertificateInvalidError
+	if errors.As(err, &certErr) && certErr.Reason == x509.Expired {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "certificate has expired")
+}
+
+func isMiHoYoControlHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return strings.HasSuffix(h, ".mhystatic.com") ||
+		strings.HasSuffix(h, ".mihoyo.com") ||
+		strings.HasSuffix(h, ".hoyoverse.com")
+}
+
+func makeExpiryTolerantTLSConfig(serverName string) *tls.Config {
+	return &tls.Config{
+		ServerName:         serverName,
+		InsecureSkipVerify: true, // Manual CA-chain + hostname verification below, tolerating expired notAfter only.
+		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if len(rawCerts) == 0 {
+				return errors.New("mihoyo control channel: no peer certificates")
+			}
+			certs := make([]*x509.Certificate, 0, len(rawCerts))
+			for _, raw := range rawCerts {
+				c, err := x509.ParseCertificate(raw)
+				if err != nil {
+					return err
+				}
+				certs = append(certs, c)
+			}
+			leaf := certs[0]
+			inters := x509.NewCertPool()
+			for _, c := range certs[1:] {
+				inters.AddCert(c)
+			}
+			verifyTime := leaf.NotBefore.Add(24 * time.Hour)
+			if !verifyTime.Before(leaf.NotAfter) {
+				verifyTime = leaf.NotBefore
+			}
+			_, err := leaf.Verify(x509.VerifyOptions{
+				DNSName:       serverName,
+				Intermediates: inters,
+				CurrentTime:   verifyTime,
+				KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			})
+			return err
+		},
+	}
 }
