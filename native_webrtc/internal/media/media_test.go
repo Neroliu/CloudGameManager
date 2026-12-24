@@ -372,6 +372,7 @@ func TestVideoDecoder_DropsCorruptedAUAndRequestsPLI(t *testing.T) {
 		t.Fatalf("NewVideoDecoder: %v", err)
 	}
 	defer dec.Close()
+	dec.SetReorderMaxHold(0)
 
 	annexB := BuildTestH264IPCMFrame(64, 64, 40, 180, 60, 1, false, 0)
 	var payloader codecs.H264Payloader
@@ -450,6 +451,7 @@ func TestVideoDecoder_AwaitingIDRGate_DropsNonIDRsUntilCleanIDR(t *testing.T) {
 		t.Fatalf("NewVideoDecoder: %v", err)
 	}
 	defer dec.Close()
+	dec.SetReorderMaxHold(0)
 
 	const w, h = 64, 64
 	redIDR := BuildTestH264IPCMFrame(w, h, 220, 40, 40, 1, false, 0)
@@ -600,5 +602,171 @@ func TestVideoDecoder_AwaitingIDRGate_DropsNonIDRsUntilCleanIDR(t *testing.T) {
 	}
 	if dec.awaitingIDR {
 		t.Fatal("expected awaitingIDR == false after safety valve triggered")
+	}
+}
+
+func TestVideoDecoder_ReordersOutOfOrderUDPPacketsAndWraparound(t *testing.T) {
+	fb := NewFrameBuffer()
+	defer fb.Close()
+
+	dec, err := NewVideoDecoder(fb)
+	if err != nil {
+		t.Fatalf("NewVideoDecoder: %v", err)
+	}
+	defer dec.Close()
+
+	const w, h = 64, 64
+	redIDR := BuildTestH264IPCMFrame(w, h, 220, 40, 40, 1, false, 0)
+	greenNonIDR := BuildTestH264NonIDRSlice(w, h, 40, 220, 40, 1, false, 1)
+	blueIDR := BuildTestH264IPCMFrame(w, h, 40, 40, 220, 1, false, 1)
+
+	var payloader codecs.H264Payloader
+	// Start right before uint16 wraparound (65534 -> 65535 -> 0 -> 1...) to test modular sequence order too.
+	seq := uint16(65534)
+	ts := uint32(90000)
+
+	makePkts := func(annexB []byte) []*rtp.Packet {
+		pls := payloader.Payload(400, annexB)
+		out := make([]*rtp.Packet, len(pls))
+		for i, pl := range pls {
+			out[i] = &rtp.Packet{
+				Header: rtp.Header{
+					Version:        2,
+					PayloadType:    96,
+					SequenceNumber: seq,
+					Timestamp:      ts,
+					SSRC:           0x44556677,
+					Marker:         i == len(pls)-1,
+				},
+				Payload: pl,
+			}
+			seq++
+		}
+		ts += 3000
+		return out
+	}
+
+	// Build 3 multi-packet AUs and scramble adjacent pairs + delayed NACK retransmits.
+	allPkts := append(makePkts(redIDR), makePkts(greenNonIDR)...)
+	allPkts = append(allPkts, makePkts(blueIDR)...)
+	if len(allPkts) < 12 {
+		t.Fatalf("expected >=12 RTP packets across 3 frames, got %d", len(allPkts))
+	}
+
+	// Keep packet 0 first so reorderInit anchors on 65534, then scramble the rest heavily
+	// (adjacent swaps + reversing a 4-packet burst + injecting duplicate packets).
+	scrambled := []*rtp.Packet{allPkts[0]}
+	rest := append([]*rtp.Packet(nil), allPkts[1:]...)
+	for i := 0; i+1 < len(rest); i += 2 {
+		rest[i], rest[i+1] = rest[i+1], rest[i]
+	}
+	if len(rest) >= 6 {
+		rest[2], rest[5] = rest[5], rest[2]
+	}
+	scrambled = append(scrambled, rest...)
+	// Also append duplicate of an earlier packet to verify safe dedup.
+	scrambled = append(scrambled, allPkts[2])
+
+	totalDecoded := 0
+	for _, pkt := range scrambled {
+		n, err := dec.ProcessRTP(pkt)
+		if err != nil {
+			t.Fatalf("ProcessRTP(seq=%d): %v", pkt.SequenceNumber, err)
+		}
+		totalDecoded += n
+	}
+
+	if totalDecoded != 3 {
+		t.Fatalf("expected all 3 scrambled frames to decode cleanly, got %d", totalDecoded)
+	}
+	if dec.ConsumeNeedPLI() {
+		t.Fatal("expected ConsumeNeedPLI() == false when all out-of-order packets arrived within hold window")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	snap, err := fb.WaitFrame(ctx, 0, true)
+	if err != nil {
+		t.Fatalf("WaitFrame: %v", err)
+	}
+	idx := ((h/2)*w + (w / 2)) * 3
+	gotB, gotG, gotR := int(snap.Data[idx+0]), int(snap.Data[idx+1]), int(snap.Data[idx+2])
+	if snap.Seq != 3 || absInt(gotR-40) > 3 || absInt(gotG-40) > 3 || absInt(gotB-220) > 3 {
+		t.Fatalf("unexpected final blue frame after reordering: seq=%d rgb=(%d,%d,%d)", snap.Seq, gotR, gotG, gotB)
+	}
+}
+
+func TestVideoDecoder_SafetyValveDoesNotResetOnRepeatedLoss(t *testing.T) {
+	fb := NewFrameBuffer()
+	defer fb.Close()
+
+	dec, err := NewVideoDecoder(fb)
+	if err != nil {
+		t.Fatalf("NewVideoDecoder: %v", err)
+	}
+	defer dec.Close()
+	dec.SetReorderMaxHold(0)
+
+	const w, h = 64, 64
+	redIDR := BuildTestH264IPCMFrame(w, h, 220, 40, 40, 1, false, 0)
+	blueNonIDR := BuildTestH264NonIDRSlice(w, h, 40, 40, 220, 1, false, 1)
+
+	var payloader codecs.H264Payloader
+	seq := uint16(100)
+	ts := uint32(90000)
+	sendAU := func(annexB []byte, dropIdx int) int {
+		pls := payloader.Payload(400, annexB)
+		decoded := 0
+		for i, pl := range pls {
+			s := seq
+			seq++
+			if i == dropIdx {
+				continue
+			}
+			n, err := dec.ProcessRTP(&rtp.Packet{
+				Header: rtp.Header{
+					Version:        2,
+					PayloadType:    96,
+					SequenceNumber: s,
+					Timestamp:      ts,
+					SSRC:           0x55667788,
+					Marker:         i == len(pls)-1,
+				},
+				Payload: pl,
+			})
+			if err != nil {
+				t.Fatalf("ProcessRTP: %v", err)
+			}
+			decoded += n
+		}
+		ts += 3000
+		return decoded
+	}
+
+	if n := sendAU(redIDR, -1); n != 1 {
+		t.Fatalf("initial IDR decoded=%d, want 1", n)
+	}
+	// First loss arms awaitingIDR.
+	if n := sendAU(blueNonIDR, 1); n != 0 {
+		t.Fatalf("first corrupted AU decoded=%d, want 0", n)
+	}
+	// Drop 50 clean non-IDR frames, then hit ANOTHER corrupted AU:
+	// awaitingIDRDrops must NOT reset to 0!
+	for i := 0; i < 50; i++ {
+		if n := sendAU(blueNonIDR, -1); n != 0 {
+			t.Fatalf("drop[%d] decoded=%d, want 0", i, n)
+		}
+	}
+	if n := sendAU(blueNonIDR, 1); n != 0 {
+		t.Fatalf("second corrupted AU decoded=%d, want 0", n)
+	}
+	if dec.awaitingIDRDrops < 50 {
+		t.Fatalf("repeated loss reset awaitingIDRDrops to %d (want >=50)", dec.awaitingIDRDrops)
+	}
+	// Remaining 40 drops + 1 clean frame must trigger safety valve and resume decoding!
+	for i := 0; i < maxAwaitingIDRDrops-50; i++ {
+		_ = sendAU(blueNonIDR, -1)
+	}
+	if n := sendAU(blueNonIDR, -1); n != 1 {
+		t.Fatalf("expected safety valve to resume decoding despite intermittent loss, got decoded=%d", n)
 	}
 }

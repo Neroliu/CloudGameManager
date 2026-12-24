@@ -187,6 +187,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/pion/rtp"
@@ -195,7 +196,38 @@ import (
 
 var annexBStartCode = []byte{0x00, 0x00, 0x00, 0x01}
 
-const maxAwaitingIDRDrops = 90
+const (
+	maxAwaitingIDRDrops = 90
+	maxAwaitingIDRWait  = 2 * time.Second
+	reorderBufSize      = 256
+	reorderBufMask      = reorderBufSize - 1
+	reorderDefaultHold  = 80 * time.Millisecond
+	reorderMaxSpan      = 128
+	reorderResetJump    = 1000
+)
+
+type rtpReorderSlot struct {
+	pkt      *rtp.Packet
+	seq      uint16
+	arrived  time.Time
+	occupied bool
+}
+
+func seqLess(a, b uint16) bool {
+	return int16(a-b) < 0
+}
+
+func cloneRTPPacket(pkt *rtp.Packet) *rtp.Packet {
+	cp := *pkt
+	if len(pkt.Payload) > 0 {
+		buf := make([]byte, len(pkt.Payload))
+		copy(buf, pkt.Payload)
+		cp.Payload = buf
+	} else {
+		cp.Payload = nil
+	}
+	return &cp
+}
 
 // VideoDecoder depacketizes RTP H.264 packets and decodes them into a FrameBuffer as BGR24.
 type VideoDecoder struct {
@@ -218,8 +250,29 @@ type VideoDecoder struct {
 	auCorrupted      bool
 	awaitingIDR      bool
 	awaitingIDRDrops int
+	awaitingIDRSince time.Time
 	gotKeyFrame      bool
 	needPLI          bool
+
+	// Sequence-ordered RTP jitter/reorder buffer so UDP packet reordering and
+	// RTCP NACK retransmissions are reassembled cleanly before H.264 depacketization.
+	reorderInit    bool
+	reorderNextSeq uint16
+	reorderCount   int
+	reorderGapAt   time.Time
+	reorderMaxHold time.Duration
+	reorderSlots   [reorderBufSize]rtpReorderSlot
+}
+
+// SetReorderMaxHold overrides the maximum time an out-of-order RTP gap is held
+// waiting for late or NACK-retransmitted packets (0 disables hold delay).
+func (v *VideoDecoder) SetReorderMaxHold(d time.Duration) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if d < 0 {
+		d = 0
+	}
+	v.reorderMaxHold = d
 }
 
 // ConsumeNeedPLI returns true (and clears the flag) if packet loss or a decode error
@@ -246,9 +299,10 @@ func NewVideoDecoder(frames *FrameBuffer) (*VideoDecoder, error) {
 		return nil, fmt.Errorf("video decoder: avcodec H.264 init failed (code=%d)", int(rc))
 	}
 	return &VideoDecoder{
-		dec:    dec,
-		frames: frames,
-		auBuf:  make([]byte, 0, 64*1024),
+		dec:            dec,
+		frames:         frames,
+		auBuf:          make([]byte, 0, 64*1024),
+		reorderMaxHold: reorderDefaultHold,
 	}, nil
 }
 
@@ -257,7 +311,8 @@ func (v *VideoDecoder) FrameBuffer() *FrameBuffer {
 	return v.frames
 }
 
-// ProcessRTP depacketizes an RTP H.264 packet (single NALU, STAP-A, FU-A) and decodes complete access units.
+// ProcessRTP buffers out-of-order RTP H.264 packets into sequence order,
+// depacketizes them (single NALU, STAP-A, FU-A), and decodes complete access units.
 func (v *VideoDecoder) ProcessRTP(pkt *rtp.Packet) (int, error) {
 	if pkt == nil {
 		return 0, nil
@@ -269,6 +324,253 @@ func (v *VideoDecoder) ProcessRTP(pkt *rtp.Packet) (int, error) {
 		return 0, ErrBufferClosed
 	}
 
+	now := time.Now()
+	seq := pkt.SequenceNumber
+
+	// First packet initializes sequence tracking and processes immediately.
+	if !v.reorderInit {
+		v.reorderInit = true
+		v.reorderNextSeq = seq + 1
+		return v.processOrderedPacketLocked(pkt, now)
+	}
+
+	// Fast path: exact in-order packet with empty reorder buffer (zero copy, zero delay).
+	if seq == v.reorderNextSeq && v.reorderCount == 0 {
+		v.reorderNextSeq = seq + 1
+		return v.processOrderedPacketLocked(pkt, now)
+	}
+
+	// Handle old/duplicate packets or large stream sequence resets.
+	if seqLess(seq, v.reorderNextSeq) {
+		behind := uint16(v.reorderNextSeq - seq)
+		if behind < reorderResetJump {
+			// Duplicate or genuinely too-late packet already skipped past.
+			return 0, nil
+		}
+		// Large backward jump -> treat as RTP stream restart.
+		decoded, _ := v.drainAllReorderLocked(now)
+		v.reorderNextSeq = seq + 1
+		n, err := v.processOrderedPacketLocked(pkt, now)
+		return decoded + n, err
+	}
+
+	ahead := uint16(seq - v.reorderNextSeq)
+	if ahead >= reorderResetJump {
+		// Large forward jump -> treat as RTP stream restart.
+		decoded, _ := v.drainAllReorderLocked(now)
+		v.reorderNextSeq = seq + 1
+		n, err := v.processOrderedPacketLocked(pkt, now)
+		return decoded + n, err
+	}
+
+	decodedTotal := 0
+	var lastErr error
+
+	// If exact expected packet arrived while later packets are buffered, process it and drain.
+	if seq == v.reorderNextSeq {
+		v.reorderNextSeq = seq + 1
+		if n, err := v.processOrderedPacketLocked(pkt, now); err != nil {
+			lastErr = err
+		} else {
+			decodedTotal += n
+		}
+		n, err := v.drainContiguousReorderLocked(now)
+		decodedTotal += n
+		if err != nil {
+			lastErr = err
+		}
+		v.refreshReorderGapTimerLocked()
+	} else {
+		// Out-of-order future packet (seq > reorderNextSeq).
+		// If hold delay is 0, skip missing packets immediately (synchronous test/low-latency mode).
+		if v.reorderMaxHold <= 0 {
+			n, err := v.skipReorderGapAndDrainLocked(seq, now)
+			decodedTotal += n
+			if err != nil {
+				lastErr = err
+			}
+			v.reorderNextSeq = seq + 1
+			n2, err2 := v.processOrderedPacketLocked(pkt, now)
+			decodedTotal += n2
+			if err2 != nil {
+				lastErr = err2
+			}
+			n3, err3 := v.drainContiguousReorderLocked(now)
+			decodedTotal += n3
+			if err3 != nil {
+				lastErr = err3
+			}
+			v.refreshReorderGapTimerLocked()
+			return decodedTotal, lastErr
+		}
+
+		// Force-advance if buffered sequence span would exceed reorderMaxSpan.
+		for v.reorderCount > 0 && uint16(seq-v.reorderNextSeq) >= reorderMaxSpan {
+			n, err := v.advancePastSingleGapLocked(now)
+			decodedTotal += n
+			if err != nil {
+				lastErr = err
+			}
+		}
+		if uint16(seq-v.reorderNextSeq) >= reorderMaxSpan {
+			v.reorderNextSeq = seq - reorderMaxSpan + 1
+		}
+
+		// Insert into ring buffer slot if not already present.
+		idx := seq & reorderBufMask
+		slot := &v.reorderSlots[idx]
+		if !slot.occupied || slot.seq != seq {
+			if slot.occupied {
+				// Evict colliding stale slot (should not happen with reorderMaxSpan < reorderBufSize).
+				v.reorderCount--
+			}
+			*slot = rtpReorderSlot{
+				pkt:      cloneRTPPacket(pkt),
+				seq:      seq,
+				arrived:  now,
+				occupied: true,
+			}
+			v.reorderCount++
+		}
+		if v.reorderGapAt.IsZero() {
+			v.reorderGapAt = now
+		}
+	}
+
+	// Expire any gap that has waited longer than reorderMaxHold (genuine unrecovered packet loss).
+	for v.reorderCount > 0 && !v.reorderGapAt.IsZero() && now.Sub(v.reorderGapAt) >= v.reorderMaxHold {
+		n, err := v.advancePastSingleGapLocked(now)
+		decodedTotal += n
+		if err != nil {
+			lastErr = err
+		}
+	}
+
+	return decodedTotal, lastErr
+}
+
+func (v *VideoDecoder) drainContiguousReorderLocked(now time.Time) (int, error) {
+	decoded := 0
+	var lastErr error
+	for v.reorderCount > 0 {
+		idx := v.reorderNextSeq & reorderBufMask
+		slot := &v.reorderSlots[idx]
+		if !slot.occupied || slot.seq != v.reorderNextSeq {
+			break
+		}
+		p := slot.pkt
+		*slot = rtpReorderSlot{}
+		v.reorderCount--
+		v.reorderNextSeq++
+		n, err := v.processOrderedPacketLocked(p, now)
+		decoded += n
+		if err != nil {
+			lastErr = err
+		}
+	}
+	return decoded, lastErr
+}
+
+func (v *VideoDecoder) advancePastSingleGapLocked(now time.Time) (int, error) {
+	if v.reorderCount == 0 {
+		v.reorderGapAt = time.Time{}
+		return 0, nil
+	}
+	// Find the smallest buffered sequence number >= reorderNextSeq.
+	found := false
+	var minSeq uint16
+	for i := 0; i < reorderBufSize; i++ {
+		s := &v.reorderSlots[i]
+		if !s.occupied {
+			continue
+		}
+		if !found || seqLess(s.seq, minSeq) {
+			minSeq = s.seq
+			found = true
+		}
+	}
+	if !found {
+		v.reorderCount = 0
+		v.reorderGapAt = time.Time{}
+		return 0, nil
+	}
+	v.reorderNextSeq = minSeq
+	n, err := v.drainContiguousReorderLocked(now)
+	v.refreshReorderGapTimerLocked()
+	return n, err
+}
+
+func (v *VideoDecoder) skipReorderGapAndDrainLocked(targetSeq uint16, now time.Time) (int, error) {
+	decoded := 0
+	var lastErr error
+	for v.reorderCount > 0 {
+		found := false
+		var minSeq uint16
+		for i := 0; i < reorderBufSize; i++ {
+			s := &v.reorderSlots[i]
+			if !s.occupied || !seqLess(s.seq, targetSeq) {
+				continue
+			}
+			if !found || seqLess(s.seq, minSeq) {
+				minSeq = s.seq
+				found = true
+			}
+		}
+		if !found {
+			break
+		}
+		v.reorderNextSeq = minSeq
+		n, err := v.drainContiguousReorderLocked(now)
+		decoded += n
+		if err != nil {
+			lastErr = err
+		}
+	}
+	return decoded, lastErr
+}
+
+func (v *VideoDecoder) drainAllReorderLocked(now time.Time) (int, error) {
+	decoded := 0
+	var lastErr error
+	for v.reorderCount > 0 {
+		n, err := v.advancePastSingleGapLocked(now)
+		decoded += n
+		if err != nil {
+			lastErr = err
+		}
+	}
+	v.reorderGapAt = time.Time{}
+	return decoded, lastErr
+}
+
+func (v *VideoDecoder) refreshReorderGapTimerLocked() {
+	if v.reorderCount == 0 {
+		v.reorderGapAt = time.Time{}
+		return
+	}
+	var earliest time.Time
+	for i := 0; i < reorderBufSize; i++ {
+		s := &v.reorderSlots[i]
+		if !s.occupied {
+			continue
+		}
+		if earliest.IsZero() || s.arrived.Before(earliest) {
+			earliest = s.arrived
+		}
+	}
+	v.reorderGapAt = earliest
+}
+
+func (v *VideoDecoder) armAwaitingIDRLocked(now time.Time) {
+	v.needPLI = true
+	if !v.awaitingIDR {
+		v.awaitingIDR = true
+		v.awaitingIDRDrops = 0
+		v.awaitingIDRSince = now
+	}
+}
+
+func (v *VideoDecoder) processOrderedPacketLocked(pkt *rtp.Packet, now time.Time) (int, error) {
 	if len(pkt.Payload) == 0 {
 		// Advance sequence tracking on consecutive padding-only RTP packets so WebRTC
 		// bandwidth probing does not trigger false sequence gaps on the next video packet.
@@ -280,20 +582,16 @@ func (v *VideoDecoder) ProcessRTP(pkt *rtp.Packet) (int, error) {
 
 	decodedTotal := 0
 
-	// Detect RTP sequence gaps, duplicates, and out-of-order packets so missing
-	// fragments do not poison FFmpeg's H.264 reference picture buffer.
+	// Detect genuine unrecovered RTP sequence gaps after the reorder buffer.
 	seqGap := false
 	if v.hasLastSeq {
 		delta := pkt.SequenceNumber - v.lastSeq
 		if delta == 0 || delta > 0x8000 {
-			// Duplicate or late out-of-order packet: skip without corrupting active AU.
 			return 0, nil
 		}
 		if delta > 1 {
 			seqGap = true
-			v.needPLI = true
-			v.awaitingIDR = true
-			v.awaitingIDRDrops = 0
+			v.armAwaitingIDRLocked(now)
 			if v.hasLastTS && pkt.Timestamp == v.lastTS && len(v.auBuf) > 0 {
 				v.auCorrupted = true
 			}
@@ -306,10 +604,8 @@ func (v *VideoDecoder) ProcessRTP(pkt *rtp.Packet) (int, error) {
 	// drop the incomplete previous AU and request a keyframe instead of decoding garbage.
 	if v.hasLastTS && pkt.Timestamp != v.lastTS && len(v.auBuf) > 0 {
 		v.auCorrupted = true
-		v.awaitingIDR = true
-		v.awaitingIDRDrops = 0
-		v.needPLI = true
-		n, err := v.flushAULocked()
+		v.armAwaitingIDRLocked(now)
+		n, err := v.flushAULocked(now)
 		decodedTotal += n
 		if err != nil {
 			_ = err
@@ -326,11 +622,9 @@ func (v *VideoDecoder) ProcessRTP(pkt *rtp.Packet) (int, error) {
 		// Continuation fragment arrived after a sequence gap: this AU is missing FU-A start/middle packets.
 		v.depack = codecs.H264Packet{}
 		v.auCorrupted = true
-		v.awaitingIDR = true
-		v.awaitingIDRDrops = 0
-		v.needPLI = true
+		v.armAwaitingIDRLocked(now)
 		if pkt.Marker {
-			_, _ = v.flushAULocked()
+			_, _ = v.flushAULocked(now)
 		}
 		return decodedTotal, nil
 	} else if naluType != 28 {
@@ -340,11 +634,9 @@ func (v *VideoDecoder) ProcessRTP(pkt *rtp.Packet) (int, error) {
 	annexB, err := v.depack.Unmarshal(pkt.Payload)
 	if err != nil {
 		v.auCorrupted = true
-		v.awaitingIDR = true
-		v.awaitingIDRDrops = 0
-		v.needPLI = true
+		v.armAwaitingIDRLocked(now)
 		if pkt.Marker {
-			_, _ = v.flushAULocked()
+			_, _ = v.flushAULocked(now)
 		}
 		return decodedTotal, err
 	}
@@ -353,7 +645,7 @@ func (v *VideoDecoder) ProcessRTP(pkt *rtp.Packet) (int, error) {
 	}
 
 	if pkt.Marker && (len(v.auBuf) > 0 || v.auCorrupted) {
-		n, err := v.flushAULocked()
+		n, err := v.flushAULocked(now)
 		decodedTotal += n
 		return decodedTotal, err
 	}
@@ -371,7 +663,7 @@ func (v *VideoDecoder) DecodeAnnexB(annexB []byte) (int, error) {
 		return 0, ErrBufferClosed
 	}
 	v.appendNALUsLocked(annexB)
-	return v.flushAULocked()
+	return v.flushAULocked(time.Now())
 }
 
 func (v *VideoDecoder) appendNALUsLocked(annexB []byte) {
@@ -398,7 +690,7 @@ func (v *VideoDecoder) appendNALUsLocked(annexB []byte) {
 	})
 }
 
-func (v *VideoDecoder) flushAULocked() (int, error) {
+func (v *VideoDecoder) flushAULocked(now time.Time) (int, error) {
 	defer func() {
 		v.auBuf = v.auBuf[:0]
 		v.auHasSPS = false
@@ -408,9 +700,7 @@ func (v *VideoDecoder) flushAULocked() (int, error) {
 		v.auCorrupted = false
 	}()
 	if v.auCorrupted {
-		v.awaitingIDR = true
-		v.awaitingIDRDrops = 0
-		v.needPLI = true
+		v.armAwaitingIDRLocked(now)
 		return 0, nil
 	}
 	if len(v.auBuf) == 0 {
@@ -422,14 +712,16 @@ func (v *VideoDecoder) flushAULocked() (int, error) {
 			// SPS/PPS/SEI only: keep cached parameter sets cleanly without decoding VCL.
 			return 0, nil
 		}
-		if v.awaitingIDRDrops < maxAwaitingIDRDrops {
+		timedOut := !v.awaitingIDRSince.IsZero() && now.Sub(v.awaitingIDRSince) >= maxAwaitingIDRWait
+		if v.awaitingIDRDrops < maxAwaitingIDRDrops && !timedOut {
 			v.awaitingIDRDrops++
 			v.needPLI = true
 			return 0, nil
 		}
-		// 3s safety valve for intra-refresh streams without IDR: resume decoding.
+		// Safety valve for intra-refresh streams or servers ignoring PLI: resume decoding.
 		v.awaitingIDR = false
 		v.awaitingIDRDrops = 0
+		v.awaitingIDRSince = time.Time{}
 	}
 
 	payload := v.auBuf
@@ -451,14 +743,13 @@ func (v *VideoDecoder) flushAULocked() (int, error) {
 	if v.auHasIDR {
 		v.awaitingIDR = false
 		v.awaitingIDRDrops = 0
+		v.awaitingIDRSince = time.Time{}
 		v.gotKeyFrame = true
 	}
 
 	n, err := v.decodePacketLocked(payload)
 	if err != nil {
-		v.awaitingIDR = true
-		v.awaitingIDRDrops = 0
-		v.needPLI = true
+		v.armAwaitingIDRLocked(now)
 	} else if v.auHasVCL && n == 0 {
 		v.needPLI = true
 	} else if v.auHasIDR && n > 0 {
