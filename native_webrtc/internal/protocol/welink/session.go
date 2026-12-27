@@ -433,6 +433,13 @@ func (s *Session) Start(ctx context.Context) error {
 	if wsURL == "" {
 		return errors.New("welink: ws_url or gs_url is required")
 	}
+	if gsURL == "" {
+		if u, err := url.Parse(wsURL); err == nil && strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/ws-proxy") {
+			err := errors.New("welink: ws-proxy requires non-empty gs_url or gs_ip+port")
+			s.setError(err.Error())
+			return err
+		}
+	}
 
 	s.mu.Lock()
 	s.resolvedGSIP = gsIP

@@ -1322,3 +1322,26 @@ func TestWeLink_ServerExitCommandNames(t *testing.T) {
 		})
 	}
 }
+
+func TestWeLink_WSProxyRejectsEmptyGSURL(t *testing.T) {
+	sess, err := NewSession("wl-empty-gs", session.CreateRequest{
+		GameID:   "okef",
+		Protocol: "welink",
+		WeLink: &session.WeLinkConfig{
+			WSURL: "wss://webrtc-signaling.vlinkcloud.cn/ws-proxy",
+			GSURL: "",
+			GSIP:  "",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err = sess.Start(ctx)
+	if err == nil || !strings.Contains(err.Error(), "ws-proxy requires non-empty gs_url") {
+		t.Fatalf("expected fast ws-proxy empty gs_url error, got: %v", err)
+	}
+}
