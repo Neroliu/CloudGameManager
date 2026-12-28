@@ -80,7 +80,7 @@ static int cgm_h264_send(cgm_h264_dec *d, const uint8_t *data, int size) {
     return avcodec_send_packet(d->ctx, NULL);
 }
 
-static int cgm_h264_receive(cgm_h264_dec *d, int *out_w, int *out_h, int *out_cs, int *out_range) {
+static int cgm_h264_receive(cgm_h264_dec *d, int *out_w, int *out_h, int *out_cs, int *out_range, int *out_corrupt) {
     int ret = avcodec_receive_frame(d->ctx, d->frame);
     if (ret < 0) {
         return ret;
@@ -89,6 +89,7 @@ static int cgm_h264_receive(cgm_h264_dec *d, int *out_w, int *out_h, int *out_cs
     *out_h = d->frame->height;
     *out_cs = (int)d->frame->colorspace;
     *out_range = (int)d->frame->color_range;
+    *out_corrupt = ((d->frame->flags & AV_FRAME_FLAG_CORRUPT) != 0 || d->frame->decode_error_flags != 0) ? 1 : 0;
     return 0;
 }
 
@@ -197,7 +198,8 @@ import (
 var annexBStartCode = []byte{0x00, 0x00, 0x00, 0x01}
 
 const (
-	maxAwaitingIDRDrops = 90
+	maxAwaitingIDRDrops  = 90
+	maxCorruptFrameDrops = 60
 	maxAwaitingIDRWait  = 2 * time.Second
 	reorderBufSize      = 256
 	reorderBufMask      = reorderBufSize - 1
@@ -248,11 +250,12 @@ type VideoDecoder struct {
 	auHasIDR         bool
 	auHasVCL         bool
 	auCorrupted      bool
-	awaitingIDR      bool
-	awaitingIDRDrops int
-	awaitingIDRSince time.Time
-	gotKeyFrame      bool
-	needPLI          bool
+	awaitingIDR        bool
+	awaitingIDRDrops   int
+	awaitingIDRSince   time.Time
+	consecutiveCorrupt int
+	gotKeyFrame        bool
+	needPLI            bool
 
 	// Sequence-ordered RTP jitter/reorder buffer so UDP packet reordering and
 	// RTCP NACK retransmissions are reassembled cleanly before H.264 depacketization.
@@ -744,12 +747,18 @@ func (v *VideoDecoder) flushAULocked(now time.Time) (int, error) {
 		v.awaitingIDR = false
 		v.awaitingIDRDrops = 0
 		v.awaitingIDRSince = time.Time{}
+		v.consecutiveCorrupt = 0
 		v.gotKeyFrame = true
 	}
 
-	n, err := v.decodePacketLocked(payload)
+	n, corrupt, err := v.decodePacketLocked(payload)
 	if err != nil {
 		v.armAwaitingIDRLocked(now)
+	} else if corrupt {
+		v.needPLI = true
+		if n == 0 {
+			v.armAwaitingIDRLocked(now)
+		}
 	} else if v.auHasVCL && n == 0 {
 		v.needPLI = true
 	} else if v.auHasIDR && n > 0 {
@@ -758,21 +767,33 @@ func (v *VideoDecoder) flushAULocked(now time.Time) (int, error) {
 	return n, err
 }
 
-func (v *VideoDecoder) decodePacketLocked(data []byte) (int, error) {
+func (v *VideoDecoder) decodePacketLocked(data []byte) (int, bool, error) {
 	if len(data) == 0 {
-		return 0, nil
+		return 0, false, nil
 	}
 	rc := C.cgm_h264_send(v.dec, (*C.uint8_t)(unsafe.Pointer(&data[0])), C.int(len(data)))
 	if rc < 0 {
-		return 0, fmt.Errorf("avcodec_send_packet failed: %d", int(rc))
+		return 0, false, fmt.Errorf("avcodec_send_packet failed: %d", int(rc))
 	}
 
 	decoded := 0
+	sawCorrupt := false
 	for {
-		var cw, ch, ccs, crange C.int
-		r := C.cgm_h264_receive(v.dec, &cw, &ch, &ccs, &crange)
+		var cw, ch, ccs, crange, ccorrupt C.int
+		r := C.cgm_h264_receive(v.dec, &cw, &ch, &ccs, &crange, &ccorrupt)
 		if r < 0 {
 			break
+		}
+		if ccorrupt != 0 {
+			sawCorrupt = true
+			v.needPLI = true
+			v.consecutiveCorrupt++
+			_, _, seq, _, _ := v.frames.Stats()
+			if seq > 0 && v.consecutiveCorrupt <= maxCorruptFrameDrops {
+				continue
+			}
+		} else {
+			v.consecutiveCorrupt = 0
 		}
 		w := int(cw)
 		h := int(ch)
@@ -784,13 +805,13 @@ func (v *VideoDecoder) decodePacketLocked(data []byte) (int, error) {
 			continue
 		}
 		if sr := C.cgm_h264_scale_bgr24(v.dec, (*C.uint8_t)(unsafe.Pointer(&dst[0])), C.int(w*3)); sr != 0 {
-			return decoded, fmt.Errorf("sws_scale failed: %d", int(sr))
+			return decoded, sawCorrupt, fmt.Errorf("sws_scale failed: %d", int(sr))
 		}
 		csName := colorSpaceName(int(ccs), int(crange), w, h)
 		v.frames.CommitWriteBuffer(w, h, csName)
 		decoded++
 	}
-	return decoded, nil
+	return decoded, sawCorrupt, nil
 }
 
 func colorSpaceName(avColorSpace int, avColorRange int, w int, h int) string {

@@ -256,52 +256,386 @@ class ManagerRuntime:
 
 
 def build_openapi_spec() -> dict[str, Any]:
+    """Build complete OpenAPI 3.0.3 schema covering all CloudGameManager HTTP endpoints."""
+    sec = [{"BearerAuth": []}, {"HeaderToken": []}, {"QueryToken": []}]
+    env_ref = {"$ref": "#/components/schemas/ApiEnvelope"}
+
+    def _op(
+        tag: str,
+        summary: str,
+        *,
+        auth: bool = True,
+        params: list[dict[str, Any]] | None = None,
+        body_props: dict[str, Any] | None = None,
+        body_required: list[str] | None = None,
+        status: str = "200",
+        content_type: str = "application/json",
+    ) -> dict[str, Any]:
+        op: dict[str, Any] = {
+            "tags": [tag],
+            "summary": summary,
+            "responses": {
+                status: {
+                    "description": "Success",
+                    "content": (
+                        {content_type: {"schema": env_ref}}
+                        if content_type == "application/json"
+                        else {content_type: {"schema": {"type": "string"}}}
+                    ),
+                }
+            },
+        }
+        if auth:
+            op["security"] = sec
+        if params:
+            op["parameters"] = params
+        if body_props is not None:
+            schema: dict[str, Any] = {"type": "object", "properties": body_props}
+            if body_required:
+                schema["required"] = body_required
+            op["requestBody"] = {"content": {"application/json": {"schema": schema}}}
+        return op
+
+    def _path_param(name: str, desc: str) -> dict[str, Any]:
+        return {"name": name, "in": "path", "required": True, "description": desc, "schema": {"type": "string"}}
+
+    def _query_param(name: str, desc: str, typ: str = "string") -> dict[str, Any]:
+        return {"name": name, "in": "query", "required": False, "description": desc, "schema": {"type": typ}}
+
     return {
         "openapi": "3.0.3",
         "info": {
             "title": "CloudGameManager API",
             "version": __version__,
-            "description": "Unified cloud-game backend manager, shared Chromium BrowserHub, task queue, and HTTP gateway.",
+            "description": (
+                "云游戏自动化后端统一管理器 API：覆盖游戏目录安装/更新/配置/进程管理、"
+                "共享无头浏览器中心（BrowserHub）、原生协议流媒体中心（NativeStreamHub）、"
+                "双串行全局队列（TaskQueueManager）、实时与落盘日志中心、全局系统设置与自更新、"
+                "以及统一 HTTP/WebSocket/UI 转发网关。"
+            ),
+        },
+        "components": {
+            "securitySchemes": {
+                "BearerAuth": {"type": "http", "scheme": "bearer"},
+                "HeaderToken": {"type": "apiKey", "in": "header", "name": "X-Access-Token"},
+                "QueryToken": {"type": "apiKey", "in": "query", "name": "token"},
+            },
+            "schemas": {
+                "ApiEnvelope": {
+                    "type": "object",
+                    "properties": {
+                        "success": {"type": "boolean"},
+                        "message": {"type": "string"},
+                        "data": {},
+                        "code": {"type": "string"},
+                    },
+                    "required": ["success", "message"],
+                }
+            },
         },
         "paths": {
-            "/api/health": {"get": {"summary": "Unauthenticated health check"}},
-            "/api/auth": {"post": {"summary": "Verify manager access token"}},
-            "/api/manager/system-info": {"get": {"summary": "Host/container info and tool availability"}},
-            "/api/manager/catalog": {"get": {"summary": "List supported cloud-game projects and install status"}},
-            "/api/manager/games": {"get": {"summary": "List installed cloud-game instances"}},
-            "/api/manager/games/{game_id}/install": {"post": {"summary": "Install a supported game asynchronously"}},
-            "/api/manager/games/{game_id}/update": {"post": {"summary": "Update an installed game asynchronously"}},
-            "/api/manager/games/{game_id}/start": {"post": {"summary": "Start game subprocess"}},
-            "/api/manager/games/{game_id}/stop": {"post": {"summary": "Stop game subprocess"}},
-            "/api/manager/games/{game_id}/restart": {"post": {"summary": "Restart game subprocess"}},
-            "/api/manager/games/{game_id}/config": {"get": {"summary": "Read instance config"}, "put": {"summary": "Update instance config"}},
-            "/api/manager/update/status": {"get": {"summary": "Get CloudGameManager version and self-update status"}},
-            "/api/manager/update/check": {"post": {"summary": "Check remote repository for CloudGameManager updates"}},
-            "/api/manager/update/apply": {"post": {"summary": "Apply CloudGameManager self-update asynchronously"}},
-            "/api/manager/update/rollback": {"post": {"summary": "Rollback CloudGameManager self-update overlay or commit"}},
-            "/api/manager/restart": {"post": {"summary": "Gracefully restart CloudGameManager"}},
-            "/api/browser/status": {"get": {"summary": "Shared BrowserHub status, CDP info, and active lease"}},
-            "/api/browser/start": {"post": {"summary": "Start shared headless Chromium"}},
-            "/api/browser/stop": {"post": {"summary": "Stop shared headless Chromium"}},
-            "/api/browser/restart": {"post": {"summary": "Restart shared headless Chromium"}},
-            "/api/browser/screenshot": {"get": {"summary": "Capture CDP screenshot of shared Chromium"}},
-            "/api/browser/profiles": {"get": {"summary": "List persisted per-(game, account) browser profiles"}},
-            "/api/native/status": {"get": {"summary": "NativeStreamHub (cgm-webrtc sidecar) status, metrics, and active leases"}},
-            "/api/native/start": {"post": {"summary": "Start cgm-webrtc native streaming sidecar"}},
-            "/api/native/stop": {"post": {"summary": "Stop cgm-webrtc native streaming sidecar"}},
-            "/api/native/restart": {"post": {"summary": "Restart cgm-webrtc native streaming sidecar"}},
-            "/api/queue": {"get": {"summary": "Get global serialized task queue snapshot"}},
-            "/api/queue/tasks": {"post": {"summary": "Enqueue a task or exclusive login session"}},
-            "/api/queue/tasks/{task_id}/cancel": {"post": {"summary": "Cancel waiting or abort active task"}},
-            "/api/queue/events/stream": {"get": {"summary": "SSE stream of queue state transitions"}},
-            "/api/logs/{channel}": {"get": {"summary": "Fetch recent logs for manager/browser/queue/game:<id>/job:<id>"}},
-            "/api/logs/{channel}/stream": {"get": {"summary": "SSE real-time log stream"}},
-            "/api/logs/files": {"get": {"summary": "List rotating disk log files"}},
-            "/api/gateway/games": {"get": {"summary": "Unified game discovery list for CloudGameUID"}},
-            "/api/games/{game_id}/{subpath}": {"get": {"summary": "Transparent HTTP/binary/SSE proxy to managed game backend"}},
-            "/ui/{game_id}/": {"get": {"summary": "Reverse proxy for child game native Web Console"}},
+            "/api/health": {"get": _op("Health & Auth", "免鉴权健康检查（版本与容器状态）", auth=False)},
+            "/openapi.json": {"get": _op("Health & Auth", "获取 OpenAPI 3.0.3 规范 JSON", auth=False)},
+            "/api/docs": {"get": _op("Health & Auth", "内置交互式 API 文档页面（HTML）", auth=False, content_type="text/html")},
+            "/api/auth": {"post": _op("Health & Auth", "校验访问令牌", auth=False, body_props={"token": {"type": "string"}})},
+            "/api/manager/system-info": {"get": _op("Manager & Settings", "宿主机/容器资源、工具链检测与已安装/运行中游戏计数")},
+            "/api/manager/settings": {
+                "get": _op("Manager & Settings", "读取全局系统设置（镜像、代理、浏览器池、原生侧车、队列、日志保留与自更新策略）"),
+                "put": _op("Manager & Settings", "更新全局系统设置", body_props={
+                    "pypi_index_url": {"type": "string"},
+                    "git_mirror_prefix": {"type": "string"},
+                    "http_proxy": {"type": "string"},
+                    "https_proxy": {"type": "string"},
+                    "browser_path": {"type": "string"},
+                    "browser_headless": {"type": "boolean"},
+                    "browser_mute_audio": {"type": "boolean"},
+                    "browser_cdp_port": {"type": "integer"},
+                    "login_browser_cdp_port": {"type": "integer"},
+                    "native_sidecar_port": {"type": "integer"},
+                    "native_sidecar_idle_timeout_minutes": {"type": "integer"},
+                    "browser_idle_timeout_sec": {"type": "integer"},
+                    "browser_window_width": {"type": "integer"},
+                    "browser_window_height": {"type": "integer"},
+                    "default_task_timeout_sec": {"type": "integer"},
+                    "default_login_ttl_sec": {"type": "integer"},
+                    "log_retention_days": {"type": "integer"},
+                    "auto_wake_on_proxy": {"type": "boolean"},
+                    "self_update_repo_url": {"type": "string"},
+                    "self_update_branch": {"type": "string"},
+                    "self_update_auto_check": {"type": "boolean"},
+                    "self_update_check_time": {"type": "string"},
+                    "self_update_auto_apply": {"type": "boolean"},
+                    "self_update_webui_url": {"type": "string"},
+                }),
+            },
+            "/api/manager/update/status": {"get": _op("Self-Update", "获取 CloudGameManager 版本与自更新状态")},
+            "/api/manager/update/check": {"post": _op("Self-Update", "检查 CloudGameManager 远程仓库更新", body_props={})},
+            "/api/manager/update/apply": {
+                "post": _op("Self-Update", "异步应用 CloudGameManager 自更新（含 WebUI）", status="202", body_props={
+                    "restart": {"type": "boolean"},
+                    "force": {"type": "boolean"},
+                    "update_webui": {"type": "boolean"},
+                })
+            },
+            "/api/manager/update/rollback": {
+                "post": _op("Self-Update", "回滚 CloudGameManager 自更新层或提交并重启", body_props={
+                    "restart": {"type": "boolean"},
+                    "force": {"type": "boolean"},
+                })
+            },
+            "/api/manager/restart": {
+                "post": _op("Self-Update", "优雅重启 CloudGameManager 服务", body_props={"force": {"type": "boolean"}})
+            },
+            "/api/manager/catalog": {"get": _op("Games & Lifecycle", "列出所有支持的云游戏目录、安装状态与运行信息")},
+            "/api/manager/games": {"get": _op("Games & Lifecycle", "列出已安装的云游戏实例")},
+            "/api/manager/games/{game_id}": {
+                "get": _op("Games & Lifecycle", "获取单个游戏详情", params=[_path_param("game_id", "游戏 ID，如 okww/m7a/okef/oknte/bgi/zzz")]),
+                "delete": _op(
+                    "Games & Lifecycle",
+                    "异步卸载已安装游戏",
+                    status="202",
+                    params=[
+                        _path_param("game_id", "游戏 ID"),
+                        _query_param("keep_data", "是否保留 configs/logs/Browser Profile（默认 true）", "boolean"),
+                    ],
+                ),
+            },
+            "/api/manager/games/{game_id}/install": {
+                "post": _op("Games & Lifecycle", "异步安装云游戏", status="202", params=[_path_param("game_id", "游戏 ID")], body_props={
+                    "install_mode": {"type": "string", "enum": ["git", "local"]},
+                    "repo_url": {"type": "string"},
+                    "branch": {"type": "string"},
+                    "local_source_path": {"type": "string"},
+                    "port": {"type": "integer"},
+                    "browser_mode": {"type": "string", "enum": ["cdp", "exclusive"]},
+                    "transport_mode": {"type": "string", "enum": ["browser", "native"]},
+                    "auto_start": {"type": "boolean"},
+                    "auto_restart": {"type": "boolean"},
+                    "auto_wake": {"type": "boolean"},
+                    "skip_deps": {"type": "boolean"},
+                    "reinstall": {"type": "boolean"},
+                })
+            },
+            "/api/manager/games/{game_id}/reinstall": {
+                "post": _op("Games & Lifecycle", "异步强制重新安装云游戏", status="202", params=[_path_param("game_id", "游戏 ID")], body_props={
+                    "branch": {"type": "string"},
+                    "transport_mode": {"type": "string", "enum": ["browser", "native"]},
+                    "skip_deps": {"type": "boolean"},
+                })
+            },
+            "/api/manager/games/{game_id}/check-update": {
+                "get": _op("Games & Lifecycle", "检查已安装游戏的远程 Git 更新（走 Manager 镜像/代理）", params=[_path_param("game_id", "游戏 ID")]),
+                "post": _op("Games & Lifecycle", "检查已安装游戏的远程 Git 更新（走 Manager 镜像/代理）", params=[_path_param("game_id", "游戏 ID")]),
+            },
+            "/api/manager/games/{game_id}/update": {
+                "post": _op("Games & Lifecycle", "异步更新已安装游戏", status="202", params=[_path_param("game_id", "游戏 ID")], body_props={
+                    "skip_deps": {"type": "boolean"},
+                })
+            },
+            "/api/manager/games/{game_id}/start": {"post": _op("Games & Lifecycle", "启动游戏子服务进程", params=[_path_param("game_id", "游戏 ID")])},
+            "/api/manager/games/{game_id}/stop": {"post": _op("Games & Lifecycle", "停止游戏子服务进程", params=[_path_param("game_id", "游戏 ID")])},
+            "/api/manager/games/{game_id}/restart": {"post": _op("Games & Lifecycle", "重启游戏子服务进程", params=[_path_param("game_id", "游戏 ID")])},
+            "/api/manager/games/{game_id}/config": {
+                "get": _op("Games & Lifecycle", "读取游戏实例配置（端口、分支、传输模式、自启、环境变量等）", params=[_path_param("game_id", "游戏 ID")]),
+                "put": _op("Games & Lifecycle", "更新游戏实例配置", params=[_path_param("game_id", "游戏 ID")], body_props={
+                    "port": {"type": "integer"},
+                    "repo_url": {"type": "string"},
+                    "branch": {"type": "string"},
+                    "browser_mode": {"type": "string", "enum": ["cdp", "exclusive"]},
+                    "transport_mode": {"type": "string", "enum": ["browser", "native"]},
+                    "auto_start": {"type": "boolean"},
+                    "auto_restart": {"type": "boolean"},
+                    "auto_wake": {"type": "boolean"},
+                    "extra_env": {"type": "object"},
+                }),
+            },
+            "/api/manager/jobs": {"get": _op("Jobs", "列出安装/更新/卸载/自更新作业历史", params=[_query_param("limit", "返回条数上限", "integer")])},
+            "/api/manager/jobs/{job_id}": {"get": _op("Jobs", "查询单个作业状态与进度", params=[_path_param("job_id", "作业 ID")])},
+            "/api/manager/jobs/{job_id}/logs": {"get": _op("Jobs", "拉取作业日志列表", params=[_path_param("job_id", "作业 ID"), _query_param("limit", "条数上限", "integer")])},
+            "/api/manager/jobs/{job_id}/logs/stream": {"get": _op("Jobs", "SSE 实时订阅作业日志流", params=[_path_param("job_id", "作业 ID")], content_type="text/event-stream")},
+            "/api/browser/status": {"get": _op("BrowserHub", "查看双共享浏览器池（task / login）状态、CDP 端点、内存与租约")},
+            "/api/browser/start": {"post": _op("BrowserHub", "手动启动共享无头浏览器池", body_props={"pool": {"type": "string", "enum": ["task", "login", "all"]}, "game_id": {"type": "string"}, "account_tag": {"type": "string"}})},
+            "/api/browser/stop": {"post": _op("BrowserHub", "停止/强停共享无头浏览器池", body_props={"pool": {"type": "string", "enum": ["task", "login", "all"]}, "force": {"type": "boolean"}})},
+            "/api/browser/restart": {"post": _op("BrowserHub", "重启共享无头浏览器池", body_props={"pool": {"type": "string", "enum": ["task", "login", "all"]}, "force": {"type": "boolean"}})},
+            "/api/browser/screenshot": {"get": _op("BrowserHub", "抓取共享浏览器当前画面（PNG）", params=[_query_param("pool", "task 或 login")], content_type="image/png")},
+            "/api/browser/profiles": {"get": _op("BrowserHub", "列出所有按 (game_id, account_tag) 隔离的浏览器 Profile")},
+            "/api/browser/profiles/{game_id}/{account_tag}": {
+                "delete": _op("BrowserHub", "删除指定游戏账号的持久化浏览器 Profile", params=[
+                    _path_param("game_id", "游戏 ID"),
+                    _path_param("account_tag", "账号标识"),
+                ])
+            },
+            "/api/native/status": {"get": _op("NativeStreamHub", "查看 cgm-webrtc 原生协议侧车状态、可用性、内存与租约")},
+            "/api/native/start": {"post": _op("NativeStreamHub", "手动启动 cgm-webrtc 原生流媒体侧车", body_props={})},
+            "/api/native/stop": {"post": _op("NativeStreamHub", "停止/强停 cgm-webrtc 原生流媒体侧车", body_props={"force": {"type": "boolean"}})},
+            "/api/native/restart": {"post": _op("NativeStreamHub", "重启 cgm-webrtc 原生流媒体侧车", body_props={"force": {"type": "boolean"}})},
+            "/api/queue": {"get": _op("Queue", "获取任务队列与登录队列实时快照及历史记录", params=[_query_param("history_limit", "历史记录条数", "integer")])},
+            "/api/queue/tasks": {
+                "post": _op("Queue", "提交任务或登录会话到全局队列", status="202", body_props={
+                    "game_id": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["run_tasks", "single_task", "login_session", "custom"]},
+                    "account_tag": {"type": "string"},
+                    "payload": {"type": "object"},
+                    "source": {"type": "string"},
+                    "priority": {"type": "integer"},
+                    "timeout_sec": {"type": "integer"},
+                }, body_required=["game_id"])
+            },
+            "/api/queue/tasks/{task_id}": {"get": _op("Queue", "查询单个队列任务详情", params=[_path_param("task_id", "任务 ID")])},
+            "/api/queue/tasks/{task_id}/cancel": {"post": _op("Queue", "取消等待中或中止运行中的队列任务", params=[_path_param("task_id", "任务 ID")], body_props={"reason": {"type": "string"}})},
+            "/api/queue/tasks/{task_id}/complete": {"post": _op("Queue", "标记登录会话已完成并释放登录租约", params=[_path_param("task_id", "任务 ID")], body_props={"result": {"type": "object"}})},
+            "/api/queue/stop-current": {"post": _op("Queue", "强停当前运行中的任务或登录会话", body_props={"pool": {"type": "string", "enum": ["task", "login", "all"]}, "reason": {"type": "string"}})},
+            "/api/queue/clear": {"post": _op("Queue", "清空等待中的任务队列或登录队列", body_props={"pool": {"type": "string", "enum": ["task", "login", "all"]}})},
+            "/api/queue/events/stream": {"get": _op("Queue", "SSE 实时订阅队列状态变更事件", content_type="text/event-stream")},
+            "/api/logs/channels": {"get": _op("Logs", "列出可用日志通道（manager/browser/native/queue/game:<id>/job:<id>）")},
+            "/api/logs/files": {"get": _op("Logs", "列出磁盘落盘的轮转日志文件")},
+            "/api/logs/cleanup": {"post": _op("Logs", "立即清理过期日志文件", body_props={"retention_days": {"type": "integer"}})},
+            "/api/logs/files/{file_path}": {"get": _op("Logs", "下载指定落盘日志文件", params=[_path_param("file_path", "相对路径")], content_type="text/plain")},
+            "/api/logs/{channel}": {"get": _op("Logs", "拉取指定通道最近日志", params=[
+                _path_param("channel", "通道名，如 manager/browser/native/queue/game:okww"),
+                _query_param("limit", "条数上限（1~5000）", "integer"),
+                _query_param("level", "日志级别过滤"),
+                _query_param("keyword", "关键字过滤"),
+            ])},
+            "/api/logs/{channel}/stream": {"get": _op("Logs", "SSE 实时订阅指定通道日志流", params=[_path_param("channel", "通道名")], content_type="text/event-stream")},
+            "/api/gateway/games": {"get": _op("Gateway & Proxy", "统一游戏发现清单（供 CloudGameUID 等客户端自动发现）")},
+            "/api/games/{game_id}/{subpath}": {
+                "get": _op("Gateway & Proxy", "透明代理子游戏任意 HTTP/SSE/二进制/WebSocket 接口（支持 ALL HTTP 方法及 WebSocket）", params=[
+                    _path_param("game_id", "游戏 ID"),
+                    _path_param("subpath", "子游戏接口路径"),
+                ]),
+                "post": _op("Gateway & Proxy", "透明转发 POST 请求到子游戏后端", params=[
+                    _path_param("game_id", "游戏 ID"),
+                    _path_param("subpath", "子游戏接口路径"),
+                ]),
+                "put": _op("Gateway & Proxy", "透明转发 PUT 请求到子游戏后端", params=[
+                    _path_param("game_id", "游戏 ID"),
+                    _path_param("subpath", "子游戏接口路径"),
+                ]),
+                "delete": _op("Gateway & Proxy", "透明转发 DELETE 请求到子游戏后端", params=[
+                    _path_param("game_id", "游戏 ID"),
+                    _path_param("subpath", "子游戏接口路径"),
+                ]),
+            },
+            "/ui/{game_id}/": {"get": _op("Gateway & Proxy", "反代访问子游戏原生 Web 控制台", params=[_path_param("game_id", "游戏 ID")], content_type="text/html")},
         },
     }
+
+
+def _render_api_docs_html() -> str:
+    return """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1.0" />
+<title>CloudGameManager API 文档</title>
+<style>
+  :root{--bg:#0b1120;--panel:#111827;--card:#1e293b;--border:#334155;--text:#e2e8f0;--muted:#94a3b8;--accent:#38bdf8;--ok:#34d399;--warn:#fbbf24;--err:#fb7185;}
+  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--text);font:14px/1.6 system-ui,-apple-system,sans-serif}
+  header{position:sticky;top:0;z-index:10;background:rgba(11,17,32,.92);backdrop-filter:blur(10px);border-bottom:1px solid var(--border);padding:14px 24px;display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between}
+  h1{margin:0;font-size:18px;display:flex;align-items:center;gap:10px}
+  .badge{font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(56,189,248,.16);color:var(--accent);font-family:monospace}
+  .controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  input{background:var(--panel);border:1px solid var(--border);color:var(--text);padding:6px 10px;border-radius:8px;font-size:12px;min-width:200px}
+  a.btn,button.btn{background:var(--card);border:1px solid var(--border);color:var(--text);padding:6px 12px;border-radius:8px;font-size:12px;cursor:pointer;text-decoration:none}
+  button.btn.primary{background:var(--accent);color:#0f172a;border-color:transparent;font-weight:600}
+  main{max-width:1120px;margin:20px auto;padding:0 20px 60px}
+  .desc{color:var(--muted);margin:0 0 18px;font-size:13px}
+  .tag-group{margin-bottom:24px}
+  .tag-title{font-size:14px;font-weight:700;color:var(--accent);margin:0 0 10px;padding-bottom:6px;border-bottom:1px solid var(--border)}
+  .ep{background:var(--panel);border:1px solid var(--border);border-radius:10px;margin-bottom:8px;overflow:hidden}
+  .ep-head{display:flex;align-items:center;gap:10px;padding:10px 14px;cursor:pointer;user-select:none}
+  .ep-head:hover{background:rgba(255,255,255,.03)}
+  .m{font-family:monospace;font-size:11px;font-weight:700;padding:2px 8px;border-radius:6px;min-width:56px;text-align:center}
+  .m-GET{background:rgba(52,211,153,.16);color:var(--ok)}
+  .m-POST{background:rgba(56,189,248,.16);color:var(--accent)}
+  .m-PUT{background:rgba(251,191,36,.16);color:var(--warn)}
+  .m-DELETE{background:rgba(251,113,133,.16);color:var(--err)}
+  .path{font-family:monospace;font-size:13px;font-weight:600}
+  .sum{color:var(--muted);font-size:12px;margin-left:auto}
+  .ep-body{display:none;border-top:1px solid var(--border);padding:12px 14px;background:rgba(0,0,0,.22);font-size:12px}
+  .ep.open .ep-body{display:block}
+  pre{margin:8px 0 0;padding:10px;border-radius:8px;background:#060911;border:1px solid var(--border);overflow:auto;font-family:monospace;font-size:12px;color:#cbd5e1}
+  .meta-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px}
+  .kv{color:var(--muted)} .kv code{color:var(--text)}
+</style>
+</head>
+<body>
+<header>
+  <h1>CloudGameManager API 文档 <span id="ver" class="badge">v-</span></h1>
+  <div class="controls">
+    <input id="filter" type="search" placeholder="搜索路径或说明..." />
+    <input id="tok" type="password" placeholder="Bearer Token（可选，用于复制 curl）" />
+    <a class="btn" href="/openapi.json" target="_blank">OpenAPI JSON</a>
+    <a class="btn" href="/">返回控制台</a>
+  </div>
+</header>
+<main>
+  <p id="desc" class="desc">正在加载 OpenAPI 规范...</p>
+  <div id="root"></div>
+</main>
+<script>
+const tokEl = document.getElementById('tok');
+try { tokEl.value = localStorage.getItem('cgm_token') || ''; } catch {}
+let SPEC = null;
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function buildCurl(method, path, op){
+  const origin = location.origin;
+  const tok = tokEl.value.trim() || '<YOUR_TOKEN>';
+  const auth = op.security ? ` -H "Authorization: Bearer ${tok}"` : '';
+  const hasBody = Boolean(op.requestBody);
+  const body = hasBody ? ` -H "Content-Type: application/json" -d '{}'` : '';
+  return `curl -X ${method}${auth}${body} "${origin}${path}"`;
+}
+function render(){
+  if (!SPEC) return;
+  const q = document.getElementById('filter').value.trim().toLowerCase();
+  const groups = {};
+  for (const [path, methods] of Object.entries(SPEC.paths || {})){
+    for (const [m, op] of Object.entries(methods)){
+      const M = m.toUpperCase();
+      const hay = `${M} ${path} ${op.summary||''} ${(op.tags||[]).join(' ')}`.toLowerCase();
+      if (q && !hay.includes(q)) continue;
+      const tag = (op.tags && op.tags[0]) || 'General';
+      (groups[tag] ||= []).push({method: M, path, op});
+    }
+  }
+  const root = document.getElementById('root');
+  root.innerHTML = Object.entries(groups).map(([tag, items]) => `
+    <section class="tag-group">
+      <div class="tag-title">${esc(tag)} (${items.length})</div>
+      ${items.map(it => {
+        const params = (it.op.parameters||[]).map(p=>`<span class="kv"><code>${esc(p.name)}</code> (${esc(p.in)}): ${esc(p.description||'')}</span>`).join(' · ');
+        const props = it.op.requestBody?.content?.['application/json']?.schema?.properties;
+        const bodyInfo = props ? `<div class="kv">JSON Body 字段: <code>${esc(Object.keys(props).join(', '))}</code></div>` : '';
+        return `<div class="ep">
+          <div class="ep-head" onclick="this.parentElement.classList.toggle('open')">
+            <span class="m m-${esc(it.method)}">${esc(it.method)}</span>
+            <span class="path">${esc(it.path)}</span>
+            <span class="sum">${esc(it.op.summary||'')}</span>
+          </div>
+          <div class="ep-body">
+            <div class="meta-row"><span class="kv">鉴权: <code>${it.op.security ? 'Bearer / X-Access-Token / ?token=' : '免鉴权'}</code></span></div>
+            ${params ? `<div class="meta-row">${params}</div>` : ''}
+            ${bodyInfo}
+            <pre>${esc(buildCurl(it.method, it.path, it.op))}</pre>
+          </div>
+        </div>`;
+      }).join('')}
+    </section>
+  `).join('') || '<p class="desc">未匹配到接口。</p>';
+}
+document.getElementById('filter').addEventListener('input', render);
+tokEl.addEventListener('input', render);
+fetch('/openapi.json').then(r=>r.json()).then(spec=>{
+  SPEC = spec;
+  document.getElementById('ver').textContent = 'v' + (spec.info?.version || '');
+  document.getElementById('desc').textContent = spec.info?.description || '';
+  render();
+});
+</script>
+</body>
+</html>"""
 
 
 def _extract_token(request: Request | WebSocket, body_token: str = "") -> str:
@@ -406,6 +740,9 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
     async def openapi(_request: Request) -> Response:
         return JSONResponse(build_openapi_spec())
 
+    async def api_docs(_request: Request) -> Response:
+        return HTMLResponse(_render_api_docs_html())
+
     async def auth_check(request: Request) -> Response:
         try:
             body = await _read_json_body(request)
@@ -483,6 +820,16 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
             )
             return JSONResponse(envelope(True, f"已创建 {job.action} 任务", job.to_dict()), status_code=202)
         except (InstallerError, ValueError) as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
+
+    async def check_game_update(request: Request) -> Response:
+        if not is_authorized(request):
+            return unauthorized()
+        game_id = request.path_params["game_id"]
+        try:
+            data = await runtime.installer.check_game_update(game_id)
+            return JSONResponse(envelope(True, str(data.get("message") or "ok"), data))
+        except InstallerError as err:
             return JSONResponse(envelope(False, str(err)), status_code=400)
 
     async def update_game(request: Request) -> Response:
@@ -1198,6 +1545,7 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
     routes = [
         Route("/api/health", health, methods=["GET"]),
         Route("/openapi.json", openapi, methods=["GET"]),
+        Route("/api/docs", api_docs, methods=["GET"]),
         Route("/api/auth", auth_check, methods=["POST"]),
         Route("/api/manager/system-info", system_info, methods=["GET"]),
         Route("/api/manager/catalog", list_catalog, methods=["GET"]),
@@ -1206,6 +1554,7 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
         Route("/api/manager/games/{game_id}", uninstall_game, methods=["DELETE"]),
         Route("/api/manager/games/{game_id}/install", install_game, methods=["POST"]),
         Route("/api/manager/games/{game_id}/reinstall", install_game, methods=["POST"]),
+        Route("/api/manager/games/{game_id}/check-update", check_game_update, methods=["GET", "POST"]),
         Route("/api/manager/games/{game_id}/update", update_game, methods=["POST"]),
         Route("/api/manager/games/{game_id}/start", start_game, methods=["POST"]),
         Route("/api/manager/games/{game_id}/stop", stop_game, methods=["POST"]),

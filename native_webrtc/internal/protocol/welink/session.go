@@ -813,6 +813,7 @@ func (s *Session) readVideoTrack(pc *webrtc.PeerConnection, track *webrtc.TrackR
 	defer s.wg.Done()
 	ssrc := uint32(track.SSRC())
 	var lastPLINano atomic.Int64
+	var firSeq atomic.Uint32
 	sendPLI := func(minInterval time.Duration) {
 		now := time.Now().UnixNano()
 		prev := lastPLINano.Load()
@@ -822,8 +823,13 @@ func (s *Session) readVideoTrack(pc *webrtc.PeerConnection, track *webrtc.TrackR
 		if !lastPLINano.CompareAndSwap(prev, now) {
 			return
 		}
+		seq := uint8(firSeq.Add(1))
 		_ = pc.WriteRTCP([]rtcp.Packet{
 			&rtcp.PictureLossIndication{MediaSSRC: ssrc},
+			&rtcp.FullIntraRequest{
+				MediaSSRC: ssrc,
+				FIR:       []rtcp.FIREntry{{SSRC: ssrc, SequenceNumber: seq}},
+			},
 		})
 	}
 

@@ -61,6 +61,14 @@ CGM_ACCESS_TOKEN="your-secret-token" .venv/bin/python main.py --host 0.0.0.0 --p
 | `CGM_SELF_UPDATE_CHECK_TIME` | `04:00` | 每日自动检查更新时间（本地 24 小时制 `HH:MM`） |
 | `CGM_SELF_UPDATE_AUTO_APPLY` | `false` | 发现新版本且任务队列空闲时是否自动应用更新并优雅重启 |
 
+## API 文档
+
+CloudGameManager Web 控制台的全部功能均已开放对应的 HTTP / SSE / WebSocket API：
+
+- 完整接口文档：[docs/API.md](docs/API.md)
+- 在线交互式文档：启动服务后访问 `http://<host>:<port>/api/docs`
+- OpenAPI 3.0.3 规范：`GET /openapi.json`
+
 ## 运行测试
 
 ```bash

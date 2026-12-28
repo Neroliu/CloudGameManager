@@ -14,6 +14,7 @@ const channels = computed(() => {
   const base = [
     { id: 'manager', label: 'Manager 主日志' },
     { id: 'browser', label: '共享浏览器' },
+    { id: 'native', label: '原生侧车' },
     { id: 'queue', label: '任务队列' },
   ]
   for (const g of store.catalog) {

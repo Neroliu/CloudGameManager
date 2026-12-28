@@ -1362,3 +1362,108 @@ class GameInstaller:
                 self._emit_job_log(job, f"卸载失败: {err}", level="ERROR")
             finally:
                 self._finalize_job_resources(job)
+
+    async def check_game_update(self, game_id: str) -> dict[str, Any]:
+        """Check remote Git HEAD commit for an installed game without modifying files."""
+        adapter = self.catalog.get(game_id)
+        if adapter is None:
+            raise InstallerError(f"不支持的游戏项目: {game_id}")
+        existing = self.instance_store.get(game_id)
+        if existing is None or not existing.installed:
+            raise InstallerError(f"游戏 {game_id} 尚未安装")
+
+        checked_at = utc_now_iso()
+        branch = (existing.branch or adapter.spec.default_branch or "main").strip()
+        repo_url = (existing.repo_url or adapter.spec.default_repo_url or "").strip()
+        current_sha = (existing.commit_sha or "").strip()
+
+        if existing.install_mode == "local":
+            return {
+                "game_id": game_id,
+                "install_mode": "local",
+                "repo_url": repo_url,
+                "branch": branch,
+                "current_sha": current_sha,
+                "remote_sha": "",
+                "update_available": False,
+                "checked_at": checked_at,
+                "message": "本地源码模式不支持远程更新检查",
+            }
+
+        git_bin = shutil.which("git")
+        if not git_bin:
+            raise InstallerError("未找到 git 命令，无法检查远程更新")
+
+        repo_dir = self.config.game_dir(game_id) / "repo"
+        if not current_sha and (repo_dir / ".git").exists():
+            rc_head, out_head = await self._git_capture_stdout(git_bin, repo_dir, ["rev-parse", "HEAD"])
+            if rc_head == 0 and out_head:
+                current_sha = out_head.strip()
+
+        mirror_prefix = self.settings_store.get().git_mirror_prefix
+        candidates: list[str] = []
+        if repo_url:
+            eff_url = apply_git_mirror(repo_url, mirror_prefix)
+            if eff_url:
+                candidates.append(eff_url)
+            if repo_url not in candidates:
+                candidates.append(repo_url)
+
+        remote_sha = ""
+        last_err = ""
+        ref = f"refs/heads/{branch}"
+        env = self._build_cmd_env()
+        env["GIT_TERMINAL_PROMPT"] = "0"
+
+        for url in candidates:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    git_bin,
+                    "ls-remote",
+                    url,
+                    ref,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                )
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+                if proc.returncode == 0:
+                    out_txt = stdout_b.decode("utf-8", errors="replace").strip()
+                    for line in out_txt.splitlines():
+                        parts = line.split()
+                        if parts and len(parts[0]) >= 7:
+                            remote_sha = parts[0].strip()
+                            break
+                    if remote_sha:
+                        break
+                    last_err = f"远程分支 {branch} 未找到提交记录"
+                else:
+                    last_err = stderr_b.decode("utf-8", errors="replace").strip() or f"git ls-remote exit={proc.returncode}"
+            except asyncio.TimeoutError:
+                last_err = f"连接远程仓库超时 ({url})"
+            except Exception as exc:
+                last_err = str(exc)
+
+        if not remote_sha:
+            raise InstallerError(f"检查 {game_id} 远程更新失败: {last_err or '未知错误'}")
+
+        cur_low = current_sha.lower()
+        rem_low = remote_sha.lower()
+        same = bool(cur_low and (cur_low == rem_low or rem_low.startswith(cur_low) or cur_low.startswith(rem_low)))
+        update_available = bool(rem_low) and not same
+        msg = (
+            f"发现新版本 ({current_sha[:7] or 'unknown'} -> {remote_sha[:7]})"
+            if update_available
+            else f"已是最新版本 ({remote_sha[:7]})"
+        )
+        return {
+            "game_id": game_id,
+            "install_mode": existing.install_mode,
+            "repo_url": repo_url,
+            "branch": branch,
+            "current_sha": current_sha,
+            "remote_sha": remote_sha,
+            "update_available": update_available,
+            "checked_at": checked_at,
+            "message": msg,
+        }
