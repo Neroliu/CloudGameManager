@@ -406,6 +406,9 @@ class GameProxy:
                     status_code=503,
                 )
 
+        touch_fn = getattr(self.process_manager, "touch_activity", None)
+        if callable(touch_fn):
+            touch_fn(game_id)
         base_url, uds_path = self.process_manager.get_upstream_endpoint(game_id)
         return adapter, instance, base_url, uds_path
 

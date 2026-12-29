@@ -228,6 +228,10 @@ class OkwwAdapter(GameAdapter):
             native_sidecar_url=native_sidecar_url,
             native_sidecar_token=native_sidecar_token,
         )
+        # In Native mode no shared CDP Chromium is touched by task execution, so running each
+        # task in an isolated worker subprocess lets the OS reclaim 100% of OpenVINO/OCR/YOLO RAM.
+        if env.get("CGM_TRANSPORT_MODE") == "native":
+            env["OKWW_ISOLATE_TASK_WORKER"] = "true"
 
         return apply_proxy_and_extra_env(
             env,

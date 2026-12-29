@@ -85,6 +85,7 @@
   "browser_window_height": 1080,
   "native_sidecar_port": 9225,
   "native_sidecar_idle_timeout_minutes": 10,
+  "game_idle_timeout_minutes": 15,
   "default_task_timeout_sec": 1800,
   "default_login_ttl_sec": 300,
   "log_retention_days": 7,

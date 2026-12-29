@@ -128,6 +128,29 @@ class ManagerRuntime:
         )
         self.browser_hub.set_lease_interrupted_callback(self._on_browser_lease_interrupted)
         self.native_hub.set_lease_interrupted_callback(self._on_native_lease_interrupted)
+        self.process_manager.set_game_busy_callback(self._is_game_busy_for_idle_stop)
+
+    def _is_game_busy_for_idle_stop(self, game_id: str) -> bool:
+        """Return True if *game_id* has any running/queued task, active lease, or installer job."""
+        snap = self.queue_manager.get_snapshot(history_limit=0)
+        for key in ("current", "login_current"):
+            item = snap.get(key)
+            if isinstance(item, dict) and item.get("game_id") == game_id:
+                return True
+        for key in ("waiting", "login_waiting"):
+            for item in snap.get(key) or ():
+                if isinstance(item, dict) and item.get("game_id") == game_id:
+                    return True
+        if self.installer.get_active_job_for_game(game_id) is not None:
+            return True
+        for pool in ("task", "login"):
+            lease = self.browser_hub.get_active_lease(pool=pool)
+            if lease is not None and lease.game_id == game_id:
+                return True
+        native_lease = self.native_hub.get_active_lease()
+        if native_lease is not None and native_lease.game_id == game_id:
+            return True
+        return False
 
     def attach_uvicorn_server(self, server: Any) -> None:
         self._uvicorn_server = server
@@ -353,6 +376,7 @@ def build_openapi_spec() -> dict[str, Any]:
                     "login_browser_cdp_port": {"type": "integer"},
                     "native_sidecar_port": {"type": "integer"},
                     "native_sidecar_idle_timeout_minutes": {"type": "integer"},
+                    "game_idle_timeout_minutes": {"type": "integer"},
                     "browser_idle_timeout_sec": {"type": "integer"},
                     "browser_window_width": {"type": "integer"},
                     "browser_window_height": {"type": "integer"},
@@ -1048,6 +1072,11 @@ def create_app(runtime: ManagerRuntime) -> Starlette:
                 if idle_min < 0:
                     raise ValueError("原生侧车空闲超时分钟数不能小于 0")
                 body["native_sidecar_idle_timeout_minutes"] = idle_min
+            if body.get("game_idle_timeout_minutes") is not None:
+                game_idle_min = int(body["game_idle_timeout_minutes"])
+                if game_idle_min < 0:
+                    raise ValueError("游戏后端空闲自动停止分钟数不能小于 0")
+                body["game_idle_timeout_minutes"] = game_idle_min
             if body.get("log_retention_days") is not None:
                 retention_days = int(body["log_retention_days"])
                 if retention_days < 0:

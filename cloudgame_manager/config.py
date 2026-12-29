@@ -109,6 +109,7 @@ class ManagerConfig:
     login_browser_cdp_port: int = 9223
     native_sidecar_port: int = 9225
     native_sidecar_idle_timeout_minutes: int = 10
+    game_idle_timeout_minutes: int = 15
     native_sidecar_bin: str = ""
     browser_path: str = ""
     browser_headless: bool = True
@@ -139,6 +140,7 @@ class ManagerConfig:
             ("CGM_LOGIN_BROWSER_CDP_PORT", "login_browser_cdp_port"),
             ("CGM_NATIVE_SIDECAR_PORT", "native_sidecar_port"),
             ("CGM_NATIVE_SIDECAR_IDLE_TIMEOUT_MINUTES", "native_sidecar_idle_timeout_minutes"),
+            ("CGM_GAME_IDLE_TIMEOUT_MINUTES", "game_idle_timeout_minutes"),
             ("CGM_NATIVE_SIDECAR_BIN", "native_sidecar_bin"),
             ("CGM_BROWSER_IDLE_TIMEOUT", "browser_idle_timeout_sec"),
             ("CGM_SELF_UPDATE_REPO_URL", "self_update_repo_url"),
@@ -171,6 +173,7 @@ class ManagerConfig:
             login_browser_cdp_port=_env_int("CGM_LOGIN_BROWSER_CDP_PORT", 9223),
             native_sidecar_port=_env_int("CGM_NATIVE_SIDECAR_PORT", 9225),
             native_sidecar_idle_timeout_minutes=max(0, _env_int("CGM_NATIVE_SIDECAR_IDLE_TIMEOUT_MINUTES", 10)),
+            game_idle_timeout_minutes=max(0, _env_int("CGM_GAME_IDLE_TIMEOUT_MINUTES", 15)),
             native_sidecar_bin=detect_native_sidecar_bin(),
             browser_path=detect_browser_path(),
             browser_headless=_env_bool("CGM_BROWSER_HEADLESS", True),
@@ -202,6 +205,7 @@ class ManagerConfig:
                     "login_browser_cdp_port",
                     "native_sidecar_port",
                     "native_sidecar_idle_timeout_minutes",
+                    "game_idle_timeout_minutes",
                     "native_sidecar_bin",
                     "browser_idle_timeout_sec",
                     "self_update_repo_url",

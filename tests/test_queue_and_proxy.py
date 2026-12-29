@@ -1271,3 +1271,119 @@ async def test_proxy_injects_login_purpose_and_annotates_stale_cdp_error(tmp_pat
     finally:
         await runtime.shutdown()
         be.stop()
+
+
+@pytest.mark.asyncio
+async def test_process_manager_idle_auto_stop_and_native_worker_isolation(tmp_path: Path):
+    """Verify idle game backends auto-stop when unbusy and okww/okef/oknte isolate workers in native mode."""
+    import time as _time
+    from types import SimpleNamespace
+    from cloudgame_manager.catalog.okww import OkwwAdapter
+    from cloudgame_manager.catalog.okef import OkefAdapter
+    from cloudgame_manager.catalog.oknte import OknteAdapter
+    from cloudgame_manager.models import ManagerSettings
+    from cloudgame_manager.process_manager import _ManagedProc
+
+    # 1. Native mode enables isolated worker subprocesses for okww / okef / oknte (100% OS RAM reclaim),
+    #    while browser+cdp keeps ISOLATE_TASK_WORKER=false.
+    settings = ManagerSettings(browser_path="/usr/bin/chromium")
+    for adapter_cls, gid, prefix in (
+        (OkwwAdapter, "okww", "OKWW"),
+        (OkefAdapter, "okef", "OKEF"),
+        (OknteAdapter, "oknte", "OKNTE"),
+    ):
+        adapter = adapter_cls()
+        inst = GameInstanceRecord(
+            game_id=gid,
+            port=15074,
+            internal_token="tok-123",
+            browser_mode="cdp",
+            transport_mode="native",
+        )
+        env_native = adapter.build_launch_env(
+            instance=inst,
+            game_dir=tmp_path / gid,
+            repo_dir=tmp_path / gid / "repo",
+            settings=settings,
+            browser_cdp_url="http://127.0.0.1:9222",
+            browser_profiles_dir=tmp_path / "profiles",
+            transport_mode="native",
+            native_sidecar_url="http://127.0.0.1:9225",
+            native_sidecar_token="sec",
+        )
+        assert env_native["CGM_TRANSPORT_MODE"] == "native"
+        assert env_native[f"{prefix}_ISOLATE_TASK_WORKER"] == "true"
+
+        env_browser = adapter.build_launch_env(
+            instance=inst,
+            game_dir=tmp_path / gid,
+            repo_dir=tmp_path / gid / "repo",
+            settings=settings,
+            browser_cdp_url="http://127.0.0.1:9222",
+            browser_profiles_dir=tmp_path / "profiles",
+            transport_mode="browser",
+        )
+        assert env_browser["CGM_TRANSPORT_MODE"] == "browser"
+        assert env_browser[f"{prefix}_ISOLATE_TASK_WORKER"] == "false"
+
+    # 2. ProcessManager idle auto-stop: does not stop while busy, stops once idle >= timeout, and respects settings API.
+    cfg = ManagerConfig(
+        host="127.0.0.1",
+        port=15098,
+        access_token="idle-tok",
+        data_dir=tmp_path / "data",
+        game_idle_timeout_minutes=5,
+    )
+    runtime = ManagerRuntime(cfg)
+    app = create_app(runtime)
+    try:
+        inst = GameInstanceRecord(game_id="okww", port=15074, installed=True, internal_token="tok")
+        runtime.instance_store.upsert(inst)
+
+        # Validate settings API accepts game_idle_timeout_minutes >= 0 and rejects < 0
+        headers = {"Authorization": "Bearer idle-tok"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            r_bad = await client.put("/api/manager/settings", headers=headers, json={"game_idle_timeout_minutes": -1})
+            assert r_bad.status_code == 400
+            r_ok = await client.put("/api/manager/settings", headers=headers, json={"game_idle_timeout_minutes": 1})
+            assert r_ok.status_code == 200
+            assert r_ok.json()["data"]["game_idle_timeout_minutes"] == 1
+
+        stopped_games: list[str] = []
+
+        async def _fake_probe(_inst):
+            return True
+
+        async def _fake_stop(gid: str, *, grace_sec: float = 10.0):
+            stopped_games.append(gid)
+            runtime.process_manager._procs.pop(gid, None)
+            return {}
+
+        runtime.process_manager._probe_health = _fake_probe  # type: ignore[method-assign]
+        runtime.process_manager.stop = _fake_stop  # type: ignore[method-assign]
+
+        fake_proc = SimpleNamespace(pid=42424, returncode=None)
+        mp = _ManagedProc(
+            game_id="okww",
+            process=fake_proc,  # type: ignore[arg-type]
+            started_at=_time.monotonic() - 120.0,
+            last_activity_at=_time.monotonic() - 120.0,
+            healthy=True,
+        )
+        runtime.process_manager._procs["okww"] = mp
+
+        # Busy game must NOT be stopped and its last_activity_at is refreshed
+        runtime.process_manager.set_game_busy_callback(lambda gid: gid == "okww")
+        await runtime.process_manager._check_auto_restart_tick()
+        assert stopped_games == []
+        assert "okww" in runtime.process_manager._procs
+
+        # Once unbusy and idle >= timeout (60s), ProcessManager stops it to reclaim RAM
+        runtime.process_manager.set_game_busy_callback(lambda _gid: False)
+        mp.last_activity_at = _time.monotonic() - 90.0
+        await runtime.process_manager._check_auto_restart_tick()
+        assert stopped_games == ["okww"]
+        assert "okww" not in runtime.process_manager._procs
+    finally:
+        await runtime.shutdown()
+

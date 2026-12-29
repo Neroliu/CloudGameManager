@@ -781,5 +781,8 @@ class TaskQueueManager:
             lane.current = None
             lane.current_stop_event = None
             lane.login_done_event = None
+            touch_fn = getattr(self.process_manager, "touch_activity", None)
+            if callable(touch_fn):
+                touch_fn(task.game_id)
             self._broadcast(f"task_{task.status}", task, {"pool": lane.name})
             self._wake_all_lanes()

@@ -39,6 +39,7 @@ class ManagerSettings:
     login_browser_cdp_port: int = 9223
     native_sidecar_port: int = 9225
     native_sidecar_idle_timeout_minutes: int = 10
+    game_idle_timeout_minutes: int = 15
     browser_idle_timeout_sec: int = 300
     browser_window_width: int = 1280
     browser_window_height: int = 720

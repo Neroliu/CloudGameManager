@@ -9,9 +9,9 @@ import os
 import signal
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 import psutil
@@ -37,6 +37,7 @@ class _ManagedProc:
     game_id: str
     process: asyncio.subprocess.Process
     started_at: float
+    last_activity_at: float = field(default_factory=time.monotonic)
     stdout_task: asyncio.Task[None] | None = None
     stderr_task: asyncio.Task[None] | None = None
     healthy: bool = False
@@ -72,6 +73,27 @@ class ProcessManager:
         self._restart_cap_warned: set[str] = set()
         self._monitor_task: asyncio.Task[None] | None = None
         self._stopping = False
+        self._game_busy_callback: Callable[[str], bool] | None = None
+
+    def set_game_busy_callback(self, callback: Callable[[str], bool] | None) -> None:
+        """Register a callback returning True when a game backend must not be idle-stopped."""
+        self._game_busy_callback = callback
+
+    def touch_activity(self, game_id: str) -> None:
+        """Refresh the last-activity timestamp for a running game backend."""
+        mp = self._procs.get(game_id)
+        if mp is not None:
+            mp.last_activity_at = time.monotonic()
+
+    def _is_game_busy(self, game_id: str) -> bool:
+        cb = self._game_busy_callback
+        if cb is None:
+            return False
+        try:
+            return bool(cb(game_id))
+        except Exception as err:
+            logger.debug("Game busy check failed for %s: %s", game_id, err)
+            return True
 
     def _lock_for(self, game_id: str) -> asyncio.Lock:
         lock = self._locks.get(game_id)
@@ -212,6 +234,8 @@ class ProcessManager:
         mp.healthy = False
 
     async def _check_auto_restart_tick(self) -> None:
+        idle_timeout_min = max(0, int(getattr(self.settings_store.get(), "game_idle_timeout_minutes", 15) or 0))
+        idle_timeout_sec = idle_timeout_min * 60.0
         for game_id, mp in list(self._procs.items()):
             instance = self.instance_store.get(game_id)
             if instance is None:
@@ -219,9 +243,25 @@ class ProcessManager:
             alive = mp.process.returncode is None
             if alive:
                 mp.healthy = await self._probe_health(instance)
-                if mp.healthy and (time.monotonic() - mp.started_at) >= 60.0:
+                now = time.monotonic()
+                if mp.healthy and (now - mp.started_at) >= 60.0:
                     self._restart_attempts[game_id] = 0
                     self._restart_cap_warned.discard(game_id)
+                if idle_timeout_sec > 0 and not self._stopping:
+                    if self._is_game_busy(game_id):
+                        mp.last_activity_at = now
+                    elif (now - mp.last_activity_at) >= idle_timeout_sec:
+                        logger.info(
+                            "Game backend %s (pid=%d) idle for %d min; stopping to reclaim RAM",
+                            game_id,
+                            mp.process.pid,
+                            idle_timeout_min,
+                        )
+                        try:
+                            await self.stop(game_id)
+                        except Exception as err:
+                            logger.warning("Failed to idle-stop game backend %s: %s", game_id, err)
+                        continue
             else:
                 mp.healthy = False
                 if not mp.intentional_stop and instance.auto_restart and not self._stopping:
@@ -334,10 +374,12 @@ class ProcessManager:
                 kwargs["start_new_session"] = True
 
             proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
+            now_mono = time.monotonic()
             mp = _ManagedProc(
                 game_id=game_id,
                 process=proc,
-                started_at=time.monotonic(),
+                started_at=now_mono,
+                last_activity_at=now_mono,
                 restart_attempts=self._restart_attempts.get(game_id, 0),
             )
             mp.stdout_task = asyncio.create_task(self._pipe_output(game_id, proc.stdout, "stdout"))
@@ -388,6 +430,7 @@ class ProcessManager:
             raise ProcessManagerError(f"游戏 {game_id} 未安装")
         mp = self._procs.get(game_id)
         if mp is not None and mp.process.returncode is None:
+            mp.last_activity_at = time.monotonic()
             if mp.healthy or await self._probe_health(instance):
                 mp.healthy = True
                 return instance
@@ -470,12 +513,16 @@ class ProcessManager:
             "memory_mb": 0.0,
             "cpu_percent": 0.0,
         }
+        idle_timeout_min = max(0, int(getattr(self.settings_store.get(), "game_idle_timeout_minutes", 15) or 0))
         if alive:
+            now_mono = time.monotonic()
             state = "running" if mp.healthy else "starting"
-            uptime = round(time.monotonic() - mp.started_at, 1)
+            uptime = round(now_mono - mp.started_at, 1)
+            idle_seconds = round(max(0.0, now_mono - mp.last_activity_at), 1)
         else:
             state = "error" if (mp.process.returncode not in (0, None) and not mp.intentional_stop) else "stopped"
             uptime = 0.0
+            idle_seconds = 0.0
         return {
             "game_id": game_id,
             "installed": True,
@@ -484,6 +531,8 @@ class ProcessManager:
             "healthy": alive and mp.healthy,
             "port": instance.port,
             "uptime_seconds": uptime,
+            "idle_seconds": idle_seconds,
+            "idle_timeout_minutes": idle_timeout_min,
             "last_error": mp.last_error,
             "exit_code": mp.process.returncode,
             **metrics,
