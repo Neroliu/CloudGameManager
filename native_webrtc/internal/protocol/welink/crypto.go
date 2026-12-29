@@ -182,6 +182,32 @@ func NewOneSDKResponderFromWeLink(cfg *session.WeLinkConfig) *OneSDKResponder {
 	return nil
 }
 
+// BuildDeviceInfoReply builds a synthetic onesdkGetDeviceInfo response payload
+// (AES-128-CBC encrypted when encrypted=true, matching live NTE OneSDK wire format).
+// Used to proactively re-deliver PC deviceInfo (platformOS=22) when NTE hot-update
+// restarts skip requesting onesdkGetDeviceInfo and otherwise fall back to Touch HUD.
+func (r *OneSDKResponder) BuildDeviceInfoReply(encrypted bool) ([]byte, error) {
+	if r == nil {
+		return nil, errors.New("onesdk: nil responder")
+	}
+	result := make(map[string]any, len(r.deviceInfo))
+	for k, v := range r.deviceInfo {
+		result[k] = v
+	}
+	envelope := map[string]any{
+		"type":   "onesdkGetDeviceInfo",
+		"result": result,
+	}
+	replyJSON, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, err
+	}
+	if !encrypted {
+		return replyJSON, nil
+	}
+	return EncryptAES128CBC(replyJSON, r.key, r.iv)
+}
+
 // HandleGameData decrypts an incoming raw AES-128-CBC BusinessData payload and produces a raw AES-128-CBC
 // encrypted RPC reply using the live {"type": ..., "result": ...} wire schema.
 func (r *OneSDKResponder) HandleGameData(raw []byte) (reply []byte, handled bool, decoded map[string]any, err error) {

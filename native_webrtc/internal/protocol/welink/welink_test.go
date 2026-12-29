@@ -1345,3 +1345,187 @@ func TestWeLink_WSProxyRejectsEmptyGSURL(t *testing.T) {
 		t.Fatalf("expected fast ws-proxy empty gs_url error, got: %v", err)
 	}
 }
+
+func TestOneSDK_ProactiveDeviceInfoPushAfterHotUpdateRestart(t *testing.T) {
+	// Verify state machine across:
+	// 1) Boot 1 (normal): onesdkGetDeviceInfo -> activitySDK_setupSDK -> no extra push
+	// 2) Boot 2 (post hot-update restart, skips onesdkGetDeviceInfo):
+	//    activitySDK_setupSDK -> proactively pushes onesdkGetDeviceInfo (platformOS=22)
+	//    onesdkLogin -> proactively pushes onesdkGetDeviceInfo once more
+	var (
+		mu             sync.Mutex
+		sentTypes      []string
+		sentPlatformOS []float64
+	)
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+		if err != nil {
+			return
+		}
+		defer pc.Close()
+
+		var dc *webrtc.DataChannel
+		dcReady := make(chan struct{})
+		pc.OnDataChannel(func(inDC *webrtc.DataChannel) {
+			if inDC.Label() != "welink" {
+				return
+			}
+			dc = inDC
+			inDC.OnMessage(func(msg webrtc.DataChannelMessage) {
+				if msg.IsString && string(msg.Data) == "READY" {
+					_ = inDC.Send((&SimpleCmd{Cmd: "protoVersion", Arg: "2.2"}).Marshal())
+					return
+				}
+				cmd, err := UnmarshalSimpleCmd(msg.Data)
+				if err != nil {
+					return
+				}
+				if cmd.Cmd == "PackedData" {
+					select {
+					case <-dcReady:
+					default:
+						close(dcReady)
+					}
+					return
+				}
+				if cmd.Cmd == "SendDataToGame" {
+					ack := NewBusinessDataConfirmCmd(cmd.Arg1)
+					_ = inDC.Send(ack.Marshal())
+					plain, derr := DecryptAES128CBC([]byte(cmd.Arg), DefaultOneSDKAESKey, DefaultOneSDKAESIV)
+					if derr != nil {
+						return
+					}
+					var env struct {
+						Type   string         `json:"type"`
+						Result map[string]any `json:"result"`
+					}
+					if json.Unmarshal(plain, &env) == nil {
+						mu.Lock()
+						sentTypes = append(sentTypes, env.Type)
+						if env.Type == "onesdkGetDeviceInfo" {
+							if v, ok := env.Result["platformOS"].(float64); ok {
+								sentPlatformOS = append(sentPlatformOS, v)
+							}
+						}
+						mu.Unlock()
+					}
+				}
+			})
+		})
+
+		go func() {
+			<-dcReady
+			sendRPC := func(seq string, typ string) {
+				enc, _ := EncryptAES128CBC([]byte(`{"type":"`+typ+`"}`), DefaultOneSDKAESKey, DefaultOneSDKAESIV)
+				_ = dc.Send((&SimpleCmd{Cmd: "BusinessData", Arg: seq, Data: enc}).Marshal())
+				time.Sleep(40 * time.Millisecond)
+			}
+			// Boot 1 (before restart): requests onesdkGetDeviceInfo before activitySDK_setupSDK
+			sendRPC("1", "onesdkGetDeviceInfo")
+			sendRPC("2", "activitySDK_setupSDK")
+			// Boot 2 (after hot-update restart): omits onesdkGetDeviceInfo!
+			sendRPC("3", "activitySDK_setupSDK")
+			sendRPC("4", "onesdkLogin")
+		}()
+
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var m map[string]any
+			if json.Unmarshal(raw, &m) != nil {
+				continue
+			}
+			if m["type"] == "offer" {
+				sdpStr, _ := m["sdp"].(string)
+				_ = pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: sdpStr})
+				ans, _ := pc.CreateAnswer(nil)
+				gatherDone := webrtc.GatheringCompletePromise(pc)
+				_ = pc.SetLocalDescription(ans)
+				<-gatherDone
+				_ = conn.WriteJSON(map[string]any{
+					"code":   0,
+					"answer": map[string]any{"type": "answer", "sdp": pc.LocalDescription().SDP},
+				})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	sess, err := NewSession("wl-hotupdate-devinfo", session.CreateRequest{
+		GameID:   "oknte",
+		Protocol: "welink",
+		WeLink: &session.WeLinkConfig{
+			WSURL: wsURL,
+			OneSDKLogin: &session.OneSDKLoginConfig{
+				AESKey:   DefaultOneSDKAESKey,
+				AESIV:    DefaultOneSDKAESIV,
+				Token:    "tok-123",
+				UserID:   "uid-123",
+				UserIP:   "127.0.0.1",
+				DeviceID: "yhweb_test",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := sess.Start(ctx); err != nil {
+		t.Fatalf("sess.Start: %v", err)
+	}
+
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(sentTypes)
+		mu.Unlock()
+		if n >= 6 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	mu.Lock()
+	gotTypes := append([]string(nil), sentTypes...)
+	gotOS := append([]float64(nil), sentPlatformOS...)
+	mu.Unlock()
+
+	want := []string{
+		"onesdkGetDeviceInfo",  // Boot 1 explicit request
+		"activitySDK_setupSDK", // Boot 1 setup (no duplicate push)
+		"activitySDK_setupSDK", // Boot 2 setup (post-restart)
+		"onesdkGetDeviceInfo",  // Boot 2 proactive push #1
+		"onesdkLogin",          // Boot 2 login
+		"onesdkGetDeviceInfo",  // Boot 2 proactive push #2
+	}
+	if len(gotTypes) != len(want) {
+		t.Fatalf("sentTypes mismatch: got %v, want %v", gotTypes, want)
+	}
+	for i := range want {
+		if gotTypes[i] != want[i] {
+			t.Fatalf("sentTypes[%d]=%q, want %q (full got=%v)", i, gotTypes[i], want[i], gotTypes)
+		}
+	}
+	if len(gotOS) != 3 {
+		t.Fatalf("expected 3 onesdkGetDeviceInfo deliveries with platformOS=22, got %v", gotOS)
+	}
+	for i, osVal := range gotOS {
+		if osVal != 22 {
+			t.Fatalf("platformOS[%d]=%v, want 22", i, osVal)
+		}
+	}
+}

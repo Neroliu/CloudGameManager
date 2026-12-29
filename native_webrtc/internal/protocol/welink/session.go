@@ -72,6 +72,9 @@ type Session struct {
 	lastCurY     int32
 	closed       bool
 
+	oneSDKSetupCount   int
+	oneSDKDevInfoFresh bool
+
 	pendingBizMu     sync.Mutex
 	pendingBiz       map[string]chan struct{}
 	bizSeq           atomic.Uint64
@@ -1105,6 +1108,7 @@ func (s *Session) handleUnkeyedGameData(raw []byte) {
 			if len(reply) > 0 {
 				_ = s.sendDataToGameReliable(reply)
 			}
+			s.maybeProactivelyPushOneSDKDeviceInfo(rpcType, len(reply) > 0 && reply[0] != '{')
 		}
 	}
 	s.events.Publish(session.Event{
@@ -1112,6 +1116,41 @@ func (s *Session) handleUnkeyedGameData(raw []byte) {
 		Payload: string(raw),
 		Data:    decoded,
 	})
+}
+
+// maybeProactivelyPushOneSDKDeviceInfo works around an NTE hot-update ("需要重启应用 -> 重启")
+// bug where the restarted game process invokes activitySDK_setupSDK and onesdkLogin without
+// re-requesting onesdkGetDeviceInfo, losing platformOS=22 and falling back to Mobile Touch HUD
+// (breaking PC hotkeys like F1/F2/F5/WASD).
+func (s *Session) maybeProactivelyPushOneSDKDeviceInfo(rpcType string, encrypted bool) {
+	if s.oneSDK == nil {
+		return
+	}
+	var shouldPush bool
+	s.mu.Lock()
+	switch rpcType {
+	case "onesdkGetDeviceInfo":
+		s.oneSDKDevInfoFresh = true
+	case "activitySDK_setupSDK":
+		shouldPush = !s.oneSDKDevInfoFresh
+		s.oneSDKSetupCount++
+		s.oneSDKDevInfoFresh = false
+	case "onesdkLogin":
+		shouldPush = s.oneSDKSetupCount >= 2 && !s.oneSDKDevInfoFresh
+	}
+	setupCount := s.oneSDKSetupCount
+	s.mu.Unlock()
+
+	if !shouldPush {
+		return
+	}
+	devReply, err := s.oneSDK.BuildDeviceInfoReply(encrypted)
+	if err != nil || len(devReply) == 0 {
+		return
+	}
+	log.Printf("[welink:%s] OneSDK proactive onesdkGetDeviceInfo push after %q (setup_count=%d reply_len=%d)",
+		s.id, rpcType, setupCount, len(devReply))
+	_ = s.sendDataToGameReliable(devReply)
 }
 
 func (s *Session) ackPendingBiz(seqArg string) {
