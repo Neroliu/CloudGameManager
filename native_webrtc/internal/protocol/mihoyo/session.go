@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -26,6 +27,7 @@ import (
 	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
+	"github.com/pion/transport/v3/packetio"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -262,6 +264,13 @@ func (s *Session) Start(ctx context.Context) error {
 		return fmt.Errorf("mihoyo: register interceptors: %w", err)
 	}
 	se := webrtc.SettingEngine{}
+	se.BufferFactory = func(packetType packetio.BufferPacketType, _ uint32) io.ReadWriteCloser {
+		buf := packetio.NewBuffer()
+		if packetType == packetio.RTPBufferPacket {
+			buf.SetLimitSize(4 * 1024 * 1024)
+		}
+		return buf
+	}
 	if udpBridge != nil {
 		se.SetIncludeLoopbackCandidate(true)
 	}
@@ -1480,7 +1489,9 @@ func (s *Session) readVideoTrack(pc *webrtc.PeerConnection, track *webrtc.TrackR
 	defer s.wg.Done()
 	ssrc := uint32(track.SSRC())
 	var lastPLINano atomic.Int64
-	sendPLI := func(minInterval time.Duration) {
+	var lastPLILogNano atomic.Int64
+	var firSeq atomic.Uint32
+	sendPLI := func(minInterval time.Duration, reason string) {
 		now := time.Now().UnixNano()
 		prev := lastPLINano.Load()
 		if prev != 0 && time.Duration(now-prev) < minInterval {
@@ -1489,9 +1500,22 @@ func (s *Session) readVideoTrack(pc *webrtc.PeerConnection, track *webrtc.TrackR
 		if !lastPLINano.CompareAndSwap(prev, now) {
 			return
 		}
+		seq := uint8(firSeq.Add(1))
 		_ = pc.WriteRTCP([]rtcp.Packet{
 			&rtcp.PictureLossIndication{MediaSSRC: ssrc},
+			&rtcp.FullIntraRequest{
+				MediaSSRC: ssrc,
+				FIR:       []rtcp.FIREntry{{SSRC: ssrc, SequenceNumber: seq}},
+			},
 		})
+		if reason != "" {
+			prevLog := lastPLILogNano.Load()
+			if prevLog == 0 || time.Duration(now-prevLog) >= 5*time.Second {
+				if lastPLILogNano.CompareAndSwap(prevLog, now) {
+					log.Printf("[mihoyo:%s] requested keyframe (PLI+FIR seq=%d reason=%s)", s.id, seq, reason)
+				}
+			}
+		}
 	}
 
 	pliDone := make(chan struct{})
@@ -1509,27 +1533,41 @@ func (s *Session) readVideoTrack(pc *webrtc.PeerConnection, track *webrtc.TrackR
 				if seq > 0 {
 					return
 				}
-				sendPLI(900 * time.Millisecond)
+				sendPLI(900*time.Millisecond, "")
 			}
 		}
 	}()
 	defer close(pliDone)
 
+	// Decouple network RTP reading from CGO FFmpeg decoding / sws_scale so
+	// high-bitrate bursts never stall track.ReadRTP() and drop packets.
+	rtpCh := make(chan *rtp.Packet, 1024)
+	go func() {
+		defer close(rtpCh)
+		for {
+			pkt, _, err := track.ReadRTP()
+			if err != nil {
+				return
+			}
+			select {
+			case rtpCh <- pkt:
+			case <-s.stopCh:
+				return
+			}
+		}
+	}()
+
 	firstFrameLogged := false
 	decodeErrCount := 0
 	lastDecodedAt := time.Now()
-	for {
-		pkt, _, err := track.ReadRTP()
-		if err != nil {
-			return
-		}
+	for pkt := range rtpCh {
 		n, err := s.videoDec.ProcessRTP(pkt)
 		if err != nil {
 			if decodeErrCount < 3 {
 				decodeErrCount++
 				log.Printf("[mihoyo:%s] video decode error (%d/3): %v", s.id, decodeErrCount, err)
 			}
-			sendPLI(1 * time.Second)
+			sendPLI(500*time.Millisecond, "decode_error")
 			continue
 		}
 		if n > 0 {
@@ -1545,11 +1583,11 @@ func (s *Session) readVideoTrack(pc *webrtc.PeerConnection, track *webrtc.TrackR
 			}
 			s.mu.Unlock()
 		}
-		if s.videoDec.ConsumeNeedPLI() || (firstFrameLogged && time.Since(lastDecodedAt) >= 2*time.Second) {
-			sendPLI(1 * time.Second)
-			if firstFrameLogged && time.Since(lastDecodedAt) >= 2*time.Second {
-				s.sendKeyFrameReq()
-			}
+		if s.videoDec.ConsumeNeedPLI() {
+			sendPLI(500*time.Millisecond, "rtp_loss_or_corrupt")
+		} else if firstFrameLogged && time.Since(lastDecodedAt) >= 2*time.Second {
+			sendPLI(1*time.Second, "frame_stall")
+			s.sendKeyFrameReq()
 		}
 	}
 }

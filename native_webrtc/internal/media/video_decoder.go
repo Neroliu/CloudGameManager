@@ -80,6 +80,12 @@ static int cgm_h264_send(cgm_h264_dec *d, const uint8_t *data, int size) {
     return avcodec_send_packet(d->ctx, NULL);
 }
 
+static void cgm_h264_flush(cgm_h264_dec *d) {
+    if (d && d->ctx) {
+        avcodec_flush_buffers(d->ctx);
+    }
+}
+
 static int cgm_h264_receive(cgm_h264_dec *d, int *out_w, int *out_h, int *out_cs, int *out_range, int *out_corrupt) {
     int ret = avcodec_receive_frame(d->ctx, d->frame);
     if (ret < 0) {
@@ -198,14 +204,14 @@ import (
 var annexBStartCode = []byte{0x00, 0x00, 0x00, 0x01}
 
 const (
-	maxAwaitingIDRDrops  = 90
+	maxAwaitingIDRDrops  = 240
 	maxCorruptFrameDrops = 60
-	maxAwaitingIDRWait  = 2 * time.Second
-	reorderBufSize      = 256
-	reorderBufMask      = reorderBufSize - 1
-	reorderDefaultHold  = 80 * time.Millisecond
-	reorderMaxSpan      = 128
-	reorderResetJump    = 1000
+	maxAwaitingIDRWait   = 4 * time.Second
+	reorderBufSize       = 512
+	reorderBufMask       = reorderBufSize - 1
+	reorderDefaultHold   = 150 * time.Millisecond
+	reorderMaxSpan       = 256
+	reorderResetJump     = 1000
 )
 
 type rtpReorderSlot struct {
@@ -253,6 +259,7 @@ type VideoDecoder struct {
 	awaitingIDR        bool
 	awaitingIDRDrops   int
 	awaitingIDRSince   time.Time
+	needDecoderFlush   bool
 	consecutiveCorrupt int
 	gotKeyFrame        bool
 	needPLI            bool
@@ -566,6 +573,7 @@ func (v *VideoDecoder) refreshReorderGapTimerLocked() {
 
 func (v *VideoDecoder) armAwaitingIDRLocked(now time.Time) {
 	v.needPLI = true
+	v.needDecoderFlush = true
 	if !v.awaitingIDR {
 		v.awaitingIDR = true
 		v.awaitingIDRDrops = 0
@@ -744,6 +752,10 @@ func (v *VideoDecoder) flushAULocked(now time.Time) (int, error) {
 	}
 
 	if v.auHasIDR {
+		if v.needDecoderFlush && v.dec != nil {
+			C.cgm_h264_flush(v.dec)
+			v.needDecoderFlush = false
+		}
 		v.awaitingIDR = false
 		v.awaitingIDRDrops = 0
 		v.awaitingIDRSince = time.Time{}

@@ -762,11 +762,93 @@ func TestVideoDecoder_SafetyValveDoesNotResetOnRepeatedLoss(t *testing.T) {
 	if dec.awaitingIDRDrops < 50 {
 		t.Fatalf("repeated loss reset awaitingIDRDrops to %d (want >=50)", dec.awaitingIDRDrops)
 	}
-	// Remaining 40 drops + 1 clean frame must trigger safety valve and resume decoding!
+	// Remaining drops + 1 clean frame must trigger safety valve and resume decoding!
 	for i := 0; i < maxAwaitingIDRDrops-50; i++ {
 		_ = sendAU(blueNonIDR, -1)
 	}
 	if n := sendAU(blueNonIDR, -1); n != 1 {
 		t.Fatalf("expected safety valve to resume decoding despite intermittent loss, got decoded=%d", n)
+	}
+}
+
+func TestVideoDecoder_FlushesDecoderOnRecoveryIDRAfterLoss(t *testing.T) {
+	fb := NewFrameBuffer()
+	defer fb.Close()
+
+	dec, err := NewVideoDecoder(fb)
+	if err != nil {
+		t.Fatalf("NewVideoDecoder: %v", err)
+	}
+	defer dec.Close()
+	dec.SetReorderMaxHold(0)
+
+	const w, h = 64, 64
+	redIDR := BuildTestH264IPCMFrame(w, h, 220, 40, 40, 1, false, 0)
+	greenIDR := BuildTestH264IPCMFrame(w, h, 40, 220, 40, 1, false, 0)
+	blueNonIDR := BuildTestH264NonIDRSlice(w, h, 40, 40, 220, 1, false, 1)
+
+	var payloader codecs.H264Payloader
+	seq := uint16(100)
+	ts := uint32(90000)
+	sendAU := func(annexB []byte, dropIdx int) int {
+		pls := payloader.Payload(400, annexB)
+		decoded := 0
+		for i, pl := range pls {
+			s := seq
+			seq++
+			if i == dropIdx {
+				continue
+			}
+			n, _ := dec.ProcessRTP(&rtp.Packet{
+				Header: rtp.Header{
+					Version:        2,
+					PayloadType:    102,
+					SequenceNumber: s,
+					Timestamp:      ts,
+					SSRC:           777,
+					Marker:         i == len(pls)-1,
+				},
+				Payload: pl,
+			})
+			decoded += n
+		}
+		ts += 3000
+		return decoded
+	}
+
+	if n := sendAU(redIDR, -1); n != 1 {
+		t.Fatalf("initial IDR decoded=%d, want 1", n)
+	}
+	if dec.needDecoderFlush {
+		t.Fatal("needDecoderFlush should be false after clean IDR")
+	}
+
+	// Simulate unrecovered packet loss -> must arm awaitingIDR and needDecoderFlush.
+	if n := sendAU(blueNonIDR, 1); n != 0 {
+		t.Fatalf("corrupted AU decoded=%d, want 0", n)
+	}
+	if !dec.needDecoderFlush || !dec.awaitingIDR {
+		t.Fatalf("expected needDecoderFlush=true and awaitingIDR=true after loss, got flush=%v awaiting=%v",
+			dec.needDecoderFlush, dec.awaitingIDR)
+	}
+
+	// Recovery IDR must flush stale DPB, clear needDecoderFlush, and decode clean Green frame.
+	if n := sendAU(greenIDR, -1); n != 1 {
+		t.Fatalf("recovery IDR decoded=%d, want 1", n)
+	}
+	if dec.needDecoderFlush || dec.awaitingIDR {
+		t.Fatalf("expected needDecoderFlush=false and awaitingIDR=false after recovery IDR, got flush=%v awaiting=%v",
+			dec.needDecoderFlush, dec.awaitingIDR)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	snap, err := fb.WaitFrame(ctx, 0, true)
+	if err != nil {
+		t.Fatalf("WaitFrame: %v", err)
+	}
+	idx := ((h/2)*w + (w / 2)) * 3
+	gotB, gotG, gotR := int(snap.Data[idx+0]), int(snap.Data[idx+1]), int(snap.Data[idx+2])
+	if absInt(gotR-40) > 3 || absInt(gotG-220) > 3 || absInt(gotB-40) > 3 {
+		t.Fatalf("unexpected Green frame after flushed recovery IDR: rgb=(%d,%d,%d)", gotR, gotG, gotB)
 	}
 }
