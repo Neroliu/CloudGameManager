@@ -522,6 +522,25 @@ class NativeStreamHub:
                 return True
         return False
 
+    def has_active_lease_for_game(self, game_id: str) -> bool:
+        """Return True if any active native sidecar lease belongs to *game_id*."""
+        target = sanitize_account_tag(game_id, default="default")
+        for lease in self._leases.values():
+            if sanitize_account_tag(lease.game_id, default="default") == target:
+                return True
+        return False
+
+    def get_active_leases(self, game_id: str | None = None) -> list[NativeLease]:
+        """Return active native sidecar leases, optionally filtered by *game_id*."""
+        if game_id is None:
+            return list(self._leases.values())
+        target = sanitize_account_tag(game_id, default="default")
+        return [
+            lease
+            for lease in self._leases.values()
+            if sanitize_account_tag(lease.game_id, default="default") == target
+        ]
+
     def start_background_monitor(self) -> None:
         if self._monitor_task is None or self._monitor_task.done():
             self._stopping = False

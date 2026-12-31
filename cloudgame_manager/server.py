@@ -147,8 +147,7 @@ class ManagerRuntime:
             lease = self.browser_hub.get_active_lease(pool=pool)
             if lease is not None and lease.game_id == game_id:
                 return True
-        native_lease = self.native_hub.get_active_lease()
-        if native_lease is not None and native_lease.game_id == game_id:
+        if self.native_hub.has_active_lease_for_game(game_id):
             return True
         return False
 

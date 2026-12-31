@@ -29,6 +29,7 @@ const form = reactive<ManagerSettings>({
   login_browser_cdp_port: 9223,
   native_sidecar_port: 9225,
   native_sidecar_idle_timeout_minutes: 10,
+  game_idle_timeout_minutes: 15,
   browser_idle_timeout_sec: 300,
   browser_window_width: 1280,
   browser_window_height: 720,
@@ -445,14 +446,18 @@ onMounted(async () => {
         <h3 class="mb-3 text-xs font-semibold uppercase tracking-wider text-muted">
           原生协议流媒体侧车（NativeStreamHub / cgm-webrtc）
         </h3>
-        <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <div class="grid grid-cols-1 gap-4 md:grid-cols-3">
           <div>
             <label class="mb-1 block text-xs text-muted">原生侧车监听端口 (127.0.0.1)</label>
             <input v-model.number="form.native_sidecar_port" type="number" class="input-field" />
           </div>
           <div>
-            <label class="mb-1 block text-xs text-muted">空闲自动关闭时间（分钟，0 表示常驻）</label>
+            <label class="mb-1 block text-xs text-muted">原生侧车空闲关闭时间（分钟，0 表示常驻）</label>
             <input v-model.number="form.native_sidecar_idle_timeout_minutes" type="number" min="0" class="input-field" />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs text-muted">游戏后端空闲关闭时间（分钟，0 表示常驻）</label>
+            <input v-model.number="form.game_idle_timeout_minutes" type="number" min="0" class="input-field" />
           </div>
         </div>
       </div>

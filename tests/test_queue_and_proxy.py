@@ -1372,14 +1372,28 @@ async def test_process_manager_idle_auto_stop_and_native_worker_isolation(tmp_pa
         )
         runtime.process_manager._procs["okww"] = mp
 
-        # Busy game must NOT be stopped and its last_activity_at is refreshed
-        runtime.process_manager.set_game_busy_callback(lambda gid: gid == "okww")
+        # Verify the REAL ManagerRuntime._is_game_busy_for_idle_stop callback (without monkeypatching it!)
+        # 1. Active native sidecar lease keeps its owning game busy, while other games stay unbusy.
+        from cloudgame_manager.models import NativeLease
+
+        runtime.native_hub._leases["lease-okww"] = NativeLease(
+            lease_id="lease-okww",
+            game_id="okww",
+            account_tag="acc1",
+            purpose="task",
+            sidecar_url="http://127.0.0.1:9225",
+            expires_at="",
+        )
+        assert runtime._is_game_busy_for_idle_stop("okww") is True
+        assert runtime._is_game_busy_for_idle_stop("okef") is False
         await runtime.process_manager._check_auto_restart_tick()
         assert stopped_games == []
         assert "okww" in runtime.process_manager._procs
 
-        # Once unbusy and idle >= timeout (60s), ProcessManager stops it to reclaim RAM
-        runtime.process_manager.set_game_busy_callback(lambda _gid: False)
+        # 2. Once native lease is released and idle >= timeout (60s), the REAL busy callback returns False
+        #    and ProcessManager automatically stops the game backend to reclaim RAM.
+        runtime.native_hub._leases.clear()
+        assert runtime._is_game_busy_for_idle_stop("okww") is False
         mp.last_activity_at = _time.monotonic() - 90.0
         await runtime.process_manager._check_auto_restart_tick()
         assert stopped_games == ["okww"]

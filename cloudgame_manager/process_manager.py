@@ -92,7 +92,7 @@ class ProcessManager:
         try:
             return bool(cb(game_id))
         except Exception as err:
-            logger.debug("Game busy check failed for %s: %s", game_id, err)
+            logger.warning("Game busy check failed for %s: %s", game_id, err)
             return True
 
     def _lock_for(self, game_id: str) -> asyncio.Lock:

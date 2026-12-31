@@ -269,6 +269,7 @@ export interface ManagerSettings {
   login_browser_cdp_port: number
   native_sidecar_port: number
   native_sidecar_idle_timeout_minutes: number
+  game_idle_timeout_minutes: number
   browser_idle_timeout_sec: number
   browser_window_width: number
   browser_window_height: number
